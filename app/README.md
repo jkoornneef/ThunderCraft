@@ -200,7 +200,8 @@ cargo test
 
 ## What's in this repository
 
-Check in only the program itself:
+The Rust application lives in this `app/` directory of the
+repository. Check in only the program itself:
 
 - `src/` — the Rust source code
 - `Cargo.toml` and `Cargo.lock` — the project and its exact
@@ -210,5 +211,8 @@ Check in only the program itself:
 Leave out everything personal or generated: build leftovers in
 `target/`, screenshots in `shots/`, the photo cache database, saved
 settings files, logs, and any of your own photos or description
-sidecars. The `.gitignore` already keeps those out; run
-`git status` before committing and give the list a quick glance.
+sidecars. The `.gitignore` files (repository root and this
+directory) already keep those out; run `git status` before
+committing and give the list a quick glance.
+
+Licensed under the MIT License — see the repository-root `LICENSE`.

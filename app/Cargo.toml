@@ -2,6 +2,9 @@
 name = "thundercraft"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+description = "Photo viewer and batch image tools with CLI and MCP automation"
+repository = "https://github.com/jkoornneef/ThunderCraft"
 
 [dependencies]
 eframe = { version = "0.27.2", features = ["glow"] }

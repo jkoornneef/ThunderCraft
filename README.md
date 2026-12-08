@@ -164,61 +164,50 @@ photo-description sidecars, and face recognition.
 
 ## Continuing development in Craft Anything
 
-This repository folder is a Craft Anything project
-(`craft.json`: project `ACDSeeUltimate2020`, status `ready`,
-Rust + egui stack, target ACDSee Ultimate 2020). `app/` holds the
-Rust application; `capture/`, `checks/`, `inbox/`, `pinned/`, and
+ThunderCraft was built with [Craft Anything](https://github.com/storytold/craft-anything),
+and this folder can also serve as a Craft Anything project:
+`craft.json` describes the project, `app/` holds the Rust
+application, and `capture/`, `checks/`, `inbox/`, `pinned/`, and
 `investigation.cany/` hold its study data. Those Craft Anything
 data files are local working data excluded from Git by `.gitignore`
-— keep them on this machine to resume the same project.
-
-> **Two copies exist on this machine.** `D:\code\Craft Anything`
-> holds a second copy of this same project (status `building`);
-> `D:\code\ThunderCraft` is the Git checkout (status `ready`).
-> Continue development in the Git checkout so changes land in the
-> repo, and treat the other folder as a stale copy.
+— keep them on your machine to resume the same project.
 
 ### Open it in the Craft Anything app
 
-1. Craft Anything is installed at
-   `C:\Program Files\Craft Anything\craft-anything.exe`. Its CLI
-   (`craft-anything-cli.exe`, v0.6.1) sits beside it but is **not on
-   `PATH`** — call it by full path, or add that folder to `PATH`.
-2. `craft-anything-cli doctor` reports healthy on this machine:
-   GitHub Copilot, Ollama, and OpenCode backends answer, and the
-   Chromium engine (Chrome) is found. Agents are installed but not
-   "connected" (`setup`) — the app works through Settings → AI
-   regardless; `--backend "GitHub Copilot"` selects one for CLI runs.
-3. In the app, open project `ACDSeeUltimate2020` from
-   `D:\code\ThunderCraft` (add `D:\code` under Settings → General →
-   project folders if it is not listed). No `--existing` question
-   is needed: the folder already holds a project, so Craft Anything
-   keeps its saved target, settings, and stack, and your prompt
-   becomes a follow-up.
-4. Describe the next change in the project's prompt box. Approve
+1. Install Craft Anything from its
+   [releases](https://github.com/storytold/craft-anything/releases)
+   and sign in to your coding agent under Settings → AI (Claude Code,
+   GitHub Copilot CLI, Codex, and others are supported). Run
+   `craft-anything-cli doctor` to see what is missing.
+2. Open this folder as the project (add its parent under
+   Settings → General → project folders, or use **Choose a folder…**
+   under Start). Because the folder already holds a project, Craft
+   Anything keeps its saved target, settings, and stack, and your
+   prompt becomes a follow-up — no "existing files" question needed.
+3. Describe the next change in the project's prompt box. Approve
    commands as needed — Craft Anything asks before running a new
    kind of command such as `cargo`.
 
 ### Continue from the CLI
 
 ```powershell
-& "C:\Program Files\Craft Anything\craft-anything-cli.exe" rebuild - "Describe the next change" --continue-in "D:\code\ThunderCraft" --backend "GitHub Copilot"
+craft-anything-cli rebuild - "Describe the next change" --continue-in "<path-to-this-folder>"
 ```
 
 To resume where the last run stopped instead (the request is
 ignored), add `--resume`. Useful checks:
 
 ```powershell
-& "C:\Program Files\Craft Anything\craft-anything-cli.exe" project-show --project "D:\code\ThunderCraft" --limit 5
-& "C:\Program Files\Craft Anything\craft-anything-cli.exe" project-list
-& "C:\Program Files\Craft Anything\craft-anything-cli.exe" ai list
+craft-anything-cli project-show --project "<path-to-this-folder>" --limit 5
+craft-anything-cli project-list
+craft-anything-cli ai list
 ```
 
 If you clone only the Git source (no `craft.json` data), create the
 project around the existing code instead:
 
 ```powershell
-& "C:\Program Files\Craft Anything\craft-anything-cli.exe" rebuild - "Describe the next change" --project-folder "D:\code\ThunderCraft" --existing edit
+craft-anything-cli rebuild - "Describe the next change" --project-folder "<path-to-this-folder>" --existing edit
 ```
 
 Clean room mode (the default) does not read the original target's
@@ -226,3 +215,18 @@ internals; Deep mode (`--deep`) is required for tools that inspect
 local files and executables. Because ThunderCraft's own source is
 already here, continuing development normally means editing `app/`
 in place rather than rebuilding the application from captures.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Security reports:
+[SECURITY.md](SECURITY.md). Changes: [CHANGELOG.md](CHANGELOG.md).
+
+> **Note:** Craft Anything project data (`craft.json`, `capture/`,
+> `checks/`, `inbox/`, `investigation.cany/`, `pinned/`, and the
+> `feed.json` / `transcript.json` / `usage.json` activity files) is
+> local working data and intentionally not committed — see
+> `.gitignore`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
