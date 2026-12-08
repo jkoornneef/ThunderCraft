@@ -1,5 +1,58 @@
 # ThunderCraft
-Imageviewer similar to ACDSee 2020
+
+A photo viewer and manager for Windows, in the spirit of ACDSee 2020 —
+folder browsing, a selection basket, and bulk operations — with
+built-in face recognition, an OpenStreetMap view, a time-progression
+timeline, and AI-generated photo descriptions you can search.
+
+![ThunderCraft Manage view: folder tree, thumbnail grid, preview pane with an AI description, and the basket](docs/images/manage.jpg)
+
+## Features
+
+- **Face recognition (People tab)** — everything stays on your
+  computer. Faces are fingerprinted once and stored in a local
+  `faces.db`; teach people by naming face boxes, review suggestions
+  (never auto-confirmed), group unknowns in Discover mode, and track
+  children growing up with dated eras (Infant, Child, Teen…).
+  Confirmed names can optionally be written back to XMP sidecars.
+  See the [app README](app/README.md#face-recognition-people) for details.
+- **Map view** — real OpenStreetMap tiles with clustered pins exactly
+  where each photo's GPS was recorded (photos without GPS are
+  approximated). Scope the map to your selection, your basket, or the
+  whole folder, then jump back into View or send the basket to the
+  timeline.
+  ![Map view: clustered photo pins on OpenStreetMap tiles](docs/images/map.jpg)
+- **Timeline** — a time-progression scrubber that walks your photos
+  in taken-date order; drag along the timeline, click a thumbnail to
+  select, double-click to view, or press Play.
+  ![Timeline view: photos arranged along a time-progression axis](docs/images/timeline.jpg)
+- **AI photo descriptions** — generate descriptions with the
+  companion [Bulk-Photo-Descriptor](https://github.com/jkoornneef/Bulk-Photo-Descriptor):
+  locally via [Ollama](https://ollama.com/) (full privacy, default) or
+  through a cloud vision API with an OpenAI-compatible interface
+  (OpenAI, OpenRouter, vLLM…). Descriptions live in same-name `.txt`
+  sidecars next to each photo; ThunderCraft shows them in the
+  Preview pane, hover text, and View caption, searches their words
+  (`church`, `blurry:8`, `has-description`…), shows
+  **Blurry**/**Subjectless** quality badges from the descriptor's
+  tags, and keeps sidecars attached through copy/move/rename/delete.
+- **Batch operations** — rotate, flip/mirror, resize, convert,
+  rename (templates with counters, dates, and placeholders), copy,
+  move, duplicate, and delete the selection or basket. Transforms
+  write new files by default.
+- **Automation** — the same jobs are available headlessly from the
+  command line and through an MCP server (stdio or loopback HTTP)
+  for AI helpers, plus a live window control channel. See below.
+
+## Screenshots
+
+| Manage — grid, preview with AI description, basket | Map — GPS pins on OpenStreetMap tiles |
+| --- | --- |
+| ![Manage view](docs/images/manage.jpg) | ![Map view](docs/images/map.jpg) |
+
+| Timeline — time progression | |
+| --- | --- |
+| ![Timeline view](docs/images/timeline.jpg) | |
 
 ## Building
 
@@ -160,7 +213,8 @@ default port 8791) to expose the same tools over loopback HTTP at
 the current folder, selection, and basket.
 
 See the [app README](app/README.md) for feature details,
-photo-description sidecars, and face recognition.
+photo-description sidecars, face recognition, and the face
+demo launch flags (`--faces-demo`, `--faces-person-demo`).
 
 ## Continuing development in Craft Anything
 
