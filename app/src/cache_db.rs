@@ -1,0 +1,1467 @@
+//! Local file-based photo cache (SQLite): one row per photo with its
+//! cached thumbnail (JPEG blob) and the basic metadata the person
+//! asked for — file name/path, width/height, taken and edited dates,
+//! ISO, GPS + altitude, city/province/country, EXIF orientation, a
+//! SHA-256 file hash, and text description. The description and
+//! the blurry / subjectless scores come from the photo's
+//! Bulk-Photo-Descriptor sidecar (`IMG_0001.txt` beside
+//! `IMG_0001.jpg`, see descriptions.rs) when one is there — stored
+//! with the sidecar's own stamp so an edited or deleted text file
+//! is noticed even when the photo file itself is untouched — or
+//! from the photo's embedded IPTC/EXIF description otherwise.
+//! The people field (face pass) still stays unknown for now.
+//!
+//! Freshness is by the file's own stamps *and* content: a cached
+//! entry is reused only while the file's modified time (nanosecond
+//! precision, so an in-place rotate/resize/convert within the same
+//! second is still caught) and size both match *and* the stored
+//! full-file SHA-256 still matches the bytes on disk — so an edit
+//! that preserves the date stamp (same time, even same size) is
+//! still caught and the row + thumbnail are rebuilt. Entering a
+//! folder prunes rows for files that no longer exist there, and
+//! every move / delete / rename / convert / resize path in the app
+//! updates the rows. The same hash is stored per photo so a future
+//! duplicate finder can group identical files by it (not built yet).
+//!
+//! The database file defaults to the per-user app-data folder
+//! (`thundercraft/photo_cache.db`). Its location is changeable:
+//! Cache Maintenance → "Change Database Location…" stores the
+//! choice in `cache-location.txt` next to the default database
+//! (see `default_db_path` for the full precedence, including the
+//! `THUNDERCRAFT_CACHE_DB` override and the portable-mode marker
+//! file that a later portable build will use). "Compact" is
+//! SQLite's VACUUM.
+
+use rusqlite::{params, Connection};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+/// One cached photo's metadata (thumbnail blob is stored alongside,
+/// fetched separately so folder listings stay light).
+#[derive(Clone, Debug, Default)]
+pub struct CachedPhoto {
+    pub path: String,
+    pub filename: String,
+    pub folder: String,
+    pub width: i64,
+    pub height: i64,
+    pub taken_secs: i64,
+    pub modified_secs: i64,
+    /// Filesystem modified time in nanoseconds since the epoch — the
+    /// exact value the freshness check compares against the file.
+    pub modified_nanos: i64,
+    pub file_size: i64,
+    pub iso: Option<i64>,
+    /// EXIF orientation 1-8 (the camera's intended rotation).
+    pub orientation: i64,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub alt: Option<f64>,
+    pub city: String,
+    pub province: String,
+    pub country: String,
+    pub description: String,
+    /// Which sidecar the description came from (empty when it was
+    /// read from the photo's own metadata), with that file's
+    /// (modified-nanos, size) stamp: a changed or deleted sidecar
+    /// makes the row stale even when the photo is untouched.
+    pub description_path: String,
+    pub description_nanos: i64,
+    pub description_size: i64,
+    /// Quality scores from the description's leading tags
+    /// (Bulk-Photo-Descriptor): None = not tagged / not known.
+    pub blurry: Option<i64>,
+    pub subjectless: Option<i64>,
+    /// Prepared for the face pass (names/text); empty = none known.
+    pub people: String,
+    pub file_hash: String,
+    /// The photo's EXIF/IPTC values ("group:property" keys) as
+    /// `key<TAB>value` lines, so Properties / rename tokens keep
+    /// working when a photo is built from the cache.
+    pub meta_kv: String,
+}
+
+/// Normalised key for path comparisons (Windows paths are
+/// case-insensitive and separator-agnostic): lower-case, forward
+/// slashes become backslashes, trailing separators dropped (a drive
+/// root like `c:\` keeps its separator).
+pub fn norm_key(s: &str) -> String {
+    let mut out: String = s.trim().replace('/', "\\").to_lowercase();
+    while out.len() > 3 && out.ends_with('\\') {
+        out.pop();
+    }
+    out
+}
+
+pub fn path_key(p: &Path) -> String {
+    norm_key(&p.display().to_string())
+}
+
+/// True when `child` (a normalised key) is `branch` itself or lives
+/// underneath it.
+pub fn is_same_or_under(child: &str, branch: &str) -> bool {
+    if child == branch {
+        return true;
+    }
+    if branch.ends_with('\\') {
+        // Drive root: everything on that drive is under it.
+        return child.starts_with(branch);
+    }
+    child.starts_with(&format!("{}\\{}", branch, ""))
+}
+
+/// The file's (modified-nanos, size) stamp, for freshness checks.
+pub fn fs_stamp(path: &Path) -> Option<(i64, i64)> {
+    let meta = fs::metadata(path).ok()?;
+    let nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    Some((nanos, meta.len().min(i64::MAX as u64) as i64))
+}
+
+impl CachedPhoto {
+    /// Fresh = the file on disk still has exactly the stamps this
+    /// entry was built from *and* its content still hashes to the
+    /// stored value. The stamps catch ordinary edits; the hash
+    /// catches an edit whose tool preserved the modified date
+    /// (and possibly the size). Rows written before hashes existed
+    /// (empty) fall back to the stamps alone; rows with a legacy
+    /// short hash read as stale once, so they are rebuilt with a
+    /// full SHA-256.
+    pub fn is_fresh_for(&self, path: &Path) -> bool {
+        match fs_stamp(path) {
+            Some((nanos, size)) if nanos == self.modified_nanos && size == self.file_size => {
+                if self.file_hash.is_empty() {
+                    true
+                } else if self.file_hash.len() != 64 {
+                    false
+                } else {
+                    file_hash_hex(path).map(|h| h == self.file_hash).unwrap_or(false)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Stamp-only freshness (modified nanos + size): one `stat`, no
+    /// file read. This is what the folder listing and the thumbnail
+    /// cache lookup use so opening a folder never hashes every
+    /// photo's whole file before anything can be drawn — that
+    /// full-file hashing was the folder-switch freeze (seconds of
+    /// locked UI while every photo, often a few MB each, was read
+    /// and hashed twice). The full hash check (`is_fresh_for`) still
+    /// runs, but on the background folder loader: it verifies each
+    /// stamp-fresh entry's hash off the UI thread and rebuilds (and
+    /// invalidates the thumbnail of) any photo whose content changed
+    /// under identical stamps.
+    pub fn is_stamp_fresh_for(&self, path: &Path) -> bool {
+        match fs_stamp(path) {
+            Some((nanos, size)) => nanos == self.modified_nanos && size == self.file_size,
+            None => false,
+        }
+    }
+
+    /// Is the stored description still the one the sidecar file on
+    /// disk would give? Compares stamps only (one or two stats, no
+    /// file read): no sidecar now + none stored = current (the
+    /// description came from the photo's own metadata); a sidecar
+    /// added, edited or deleted since the row was written = stale,
+    /// so the loader re-reads it even though the photo is untouched.
+    pub fn description_is_current_for(&self, path: &Path) -> bool {
+        match crate::descriptions::find_sidecar(path) {
+            None => self.description_nanos == 0 && self.description_size == 0,
+            Some(sidecar) => {
+                let (nanos, size) = fs_stamp(&sidecar).unwrap_or((0, 0));
+                nanos == self.description_nanos && size == self.description_size
+            }
+        }
+    }
+}
+
+/// Full-file SHA-256 over the file bytes, hex coded (64 chars).
+/// Computed when a row is (re)built and whenever freshness is
+/// checked against a stored hash; a changed hash means changed
+/// content even if a tool preserved the timestamps. Identical
+/// files always produce the identical hash, which is what a
+/// future duplicate finder will group on (the finder itself is
+/// not built yet). Pure-Rust SHA-256 (FIPS 180-4), streamed in
+/// 64 KiB reads so large photos never sit whole in memory.
+pub fn file_hash_hex(path: &Path) -> Option<String> {
+    let mut f = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finish_hex())
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    block_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            block: [0u8; 64],
+            block_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) =
+            (state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g; g = f; f = e;
+            e = d.wrapping_add(t1);
+            d = c; c = b; b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.block_len > 0 {
+            let take = (64 - self.block_len).min(data.len());
+            self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+            self.block_len += take;
+            data = &data[take..];
+            if self.block_len == 64 {
+                let block = self.block;
+                Self::compress(&mut self.state, &block);
+                self.block_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            Self::compress(&mut self.state, &data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.block_len = data.len();
+        }
+    }
+
+    fn finish_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.block_len != 56 {
+            self.update(&[0]);
+        }
+        // Append the message length without counting it in total_len:
+        // feed the 8 length bytes straight into the block buffer.
+        self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.block;
+        Self::compress(&mut self.state, &block);
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            out.push_str(&format!("{:08x}", word));
+        }
+        out
+    }
+}
+
+/// Encode a metadata map as sorted `key<TAB>value` lines.
+pub fn meta_kv_encode(meta: &HashMap<String, String>) -> String {
+    let mut keys: Vec<&String> = meta.keys().collect();
+    keys.sort();
+    let mut out = String::new();
+    for k in keys {
+        let v = meta[k].replace(['\n', '\r'], " ");
+        out.push_str(k);
+        out.push('\t');
+        out.push_str(&v);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn meta_kv_decode(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('\t') {
+            if !k.is_empty() {
+                out.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub struct PhotoCache {
+    conn: Connection,
+    path: PathBuf,
+    /// Normalised excluded-branch keys, kept in memory for fast
+    /// lookups (thumbnail workers ask on every job).
+    exclusions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CacheStats {
+    pub photos: i64,
+    pub thumb_bytes: i64,
+    pub db_bytes: u64,
+}
+
+/// One branch of the maintenance tree: a folder, how many photos sit
+/// directly in it and in total underneath it, and its sub-branches.
+#[derive(Clone, Debug)]
+pub struct BranchNode {
+    pub folder: PathBuf,
+    pub direct: i64,
+    pub total: i64,
+    pub children: Vec<BranchNode>,
+}
+
+/// Build the maintenance tree from per-folder direct counts:
+/// every ancestor folder appears (even with no direct photos), and
+/// totals count all descendants.
+pub fn build_branch_tree(counts: &[(PathBuf, i64)]) -> Vec<BranchNode> {
+    let mut direct: BTreeMap<PathBuf, i64> = BTreeMap::new();
+    for (folder, n) in counts {
+        *direct.entry(folder.clone()).or_insert(0) += *n;
+        let mut cur = folder.parent().map(|p| p.to_path_buf());
+        while let Some(p) = cur {
+            direct.entry(p.clone()).or_insert(0);
+            cur = p.parent().map(|x| x.to_path_buf());
+        }
+    }
+    fn build(folder: &PathBuf, direct: &BTreeMap<PathBuf, i64>) -> BranchNode {
+        let mut children: Vec<BranchNode> = direct
+            .keys()
+            .filter(|k| k.parent() == Some(folder.as_path()))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|c| build(&c, direct))
+            .collect();
+        children.sort_by_key(|c| c.folder.display().to_string().to_lowercase());
+        let own = direct.get(folder).copied().unwrap_or(0);
+        let total = own + children.iter().map(|c| c.total).sum::<i64>();
+        BranchNode { folder: folder.clone(), direct: own, total, children }
+    }
+    let roots: Vec<PathBuf> = direct
+        .keys()
+        .filter(|k| match k.parent() {
+            Some(p) => !direct.contains_key(p),
+            None => true,
+        })
+        .cloned()
+        .collect();
+    let mut nodes: Vec<BranchNode> = roots.iter().map(|r| build(r, &direct)).collect();
+    nodes.sort_by_key(|n| n.folder.display().to_string().to_lowercase());
+    nodes
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS photos(
+    path TEXT PRIMARY KEY,
+    filename TEXT,
+    folder TEXT,
+    width INTEGER,
+    height INTEGER,
+    taken_secs INTEGER,
+    modified_secs INTEGER,
+    modified_nanos INTEGER,
+    file_size INTEGER,
+    iso INTEGER,
+    orientation INTEGER,
+    lat REAL,
+    lon REAL,
+    alt REAL,
+    city TEXT,
+    province TEXT,
+    country TEXT,
+    description TEXT,
+    blurry INTEGER,
+    subjectless INTEGER,
+    people TEXT,
+    file_hash TEXT,
+    meta_kv TEXT,
+    thumb_jpeg BLOB,
+    cached_at_secs INTEGER,
+    description_path TEXT,
+    description_nanos INTEGER,
+    description_size INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_photos_folder ON photos(folder);
+CREATE TABLE IF NOT EXISTS excluded_folders(path TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+";
+
+impl PhotoCache {
+    pub fn open_default() -> Result<Self, String> {
+        Self::open_at(default_db_path())
+    }
+
+    pub fn open_at(path: PathBuf) -> Result<Self, String> {
+        if let Some(par) = path.parent() {
+            fs::create_dir_all(par).map_err(|e| format!("cache folder: {}", e))?;
+        }
+        let conn = Connection::open(&path).map_err(|e| format!("open cache {}: {}", path.display(), e))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+        conn.execute_batch(SCHEMA).map_err(|e| format!("cache schema: {}", e))?;
+        // v2: the description sidecar's path + stamp columns, added
+        // to databases created before descriptions were stored
+        // (CREATE TABLE IF NOT EXISTS above does not add columns).
+        {
+            let mut cols: Vec<String> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(photos)") {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+                    cols = rows.filter_map(|r| r.ok()).collect();
+                }
+            }
+            for (name, ddl) in [
+                ("description_path", "ALTER TABLE photos ADD COLUMN description_path TEXT"),
+                ("description_nanos", "ALTER TABLE photos ADD COLUMN description_nanos INTEGER"),
+                ("description_size", "ALTER TABLE photos ADD COLUMN description_size INTEGER"),
+            ] {
+                if !cols.iter().any(|c| c == name) {
+                    conn.execute(ddl, []).map_err(|e| format!("cache schema v2: {}", e))?;
+                }
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('version', '2')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute("UPDATE meta SET value = '2' WHERE key = 'version'", [])
+            .map_err(|e| e.to_string())?;
+        let mut cache = Self { conn, path, exclusions: Vec::new() };
+        cache.exclusions = cache.load_exclusions()?;
+        Ok(cache)
+    }
+
+    fn load_exclusions(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM excluded_folders")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            let p = r.map_err(|e| e.to_string())?;
+            out.push(norm_key(&p));
+        }
+        Ok(out)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        let (photos, thumb_bytes) = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(thumb_jpeg)), 0) FROM photos",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap_or((0, 0));
+        let db_bytes = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        CacheStats { photos, thumb_bytes, db_bytes }
+    }
+
+    fn row_to_cached(row: &rusqlite::Row) -> rusqlite::Result<CachedPhoto> {
+        Ok(CachedPhoto {
+            path: row.get(0)?,
+            filename: row.get(1)?,
+            folder: row.get(2)?,
+            width: row.get(3)?,
+            height: row.get(4)?,
+            taken_secs: row.get(5)?,
+            modified_secs: row.get(6)?,
+            modified_nanos: row.get(7)?,
+            file_size: row.get(8)?,
+            iso: row.get(9)?,
+            orientation: row.get(10)?,
+            lat: row.get(11)?,
+            lon: row.get(12)?,
+            alt: row.get(13)?,
+            city: row.get(14)?,
+            province: row.get(15)?,
+            country: row.get(16)?,
+            description: row.get(17)?,
+            blurry: row.get(18)?,
+            subjectless: row.get(19)?,
+            people: row.get(20)?,
+            file_hash: row.get(21)?,
+            meta_kv: row.get(22)?,
+            description_path: row.get::<_, Option<String>>(23)?.unwrap_or_default(),
+            description_nanos: row.get::<_, Option<i64>>(24)?.unwrap_or(0),
+            description_size: row.get::<_, Option<i64>>(25)?.unwrap_or(0),
+        })
+    }
+
+    const SELECT_COLS: &'static str = "path, filename, folder, width, height, taken_secs, modified_secs, modified_nanos, file_size, iso, orientation, lat, lon, alt, city, province, country, description, blurry, subjectless, people, file_hash, meta_kv, COALESCE(description_path,''), COALESCE(description_nanos,0), COALESCE(description_size,0)";
+
+    pub fn get(&self, path: &Path) -> Option<CachedPhoto> {
+        let sql = format!("SELECT {} FROM photos WHERE path = ?1", Self::SELECT_COLS);
+        self.conn.query_row(&sql, params![path.display().to_string()], Self::row_to_cached).ok()
+    }
+
+    pub fn thumbnail_jpeg(&self, path: &Path) -> Option<Vec<u8>> {
+        self.conn
+            .query_row(
+                "SELECT thumb_jpeg FROM photos WHERE path = ?1",
+                params![path.display().to_string()],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .ok()
+            .flatten()
+    }
+
+    pub fn has_thumbnail(&self, path: &Path) -> bool {
+        self.thumbnail_jpeg(path).map(|b| !b.is_empty()).unwrap_or(false)
+    }
+
+    /// Insert or refresh a photo's metadata. Any previously cached
+    /// thumbnail is dropped: this is called when the entry was
+    /// missing or stale, and the fresh thumbnail is stored
+    /// separately once the thumbnail workers render it.
+    pub fn put_metadata(&self, e: &CachedPhoto) -> Result<(), String> {
+        let now = now_secs();
+        self.conn
+            .execute(
+                "INSERT INTO photos(path, filename, folder, width, height, taken_secs, modified_secs, modified_nanos, file_size, iso, orientation, lat, lon, alt, city, province, country, description, blurry, subjectless, people, file_hash, meta_kv, thumb_jpeg, cached_at_secs, description_path, description_nanos, description_size)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,NULL,?24,?25,?26,?27)
+                 ON CONFLICT(path) DO UPDATE SET
+                   filename=excluded.filename, folder=excluded.folder, width=excluded.width, height=excluded.height,
+                   taken_secs=excluded.taken_secs, modified_secs=excluded.modified_secs, modified_nanos=excluded.modified_nanos,
+                   file_size=excluded.file_size, iso=excluded.iso, orientation=excluded.orientation,
+                   lat=excluded.lat, lon=excluded.lon, alt=excluded.alt, city=excluded.city,
+                   province=excluded.province, country=excluded.country, description=excluded.description,
+                   blurry=excluded.blurry, subjectless=excluded.subjectless, people=excluded.people,
+                   file_hash=excluded.file_hash, meta_kv=excluded.meta_kv, thumb_jpeg=NULL,
+                   cached_at_secs=excluded.cached_at_secs,
+                   description_path=excluded.description_path, description_nanos=excluded.description_nanos,
+                   description_size=excluded.description_size",
+                params![
+                    e.path, e.filename, e.folder, e.width, e.height, e.taken_secs, e.modified_secs,
+                    e.modified_nanos, e.file_size, e.iso, e.orientation, e.lat, e.lon, e.alt, e.city,
+                    e.province, e.country, e.description, e.blurry, e.subjectless, e.people,
+                    e.file_hash, e.meta_kv, now, e.description_path, e.description_nanos, e.description_size
+                ],
+            )
+            .map_err(|x| x.to_string())?;
+        Ok(())
+    }
+
+    /// Refresh only the description fields (sidecar edited, added
+    /// or removed while the photo itself is unchanged): unlike
+    /// `put_metadata` this keeps the cached thumbnail.
+    pub fn update_description(
+        &self,
+        path: &Path,
+        description_path: &str,
+        description_nanos: i64,
+        description_size: i64,
+        description: &str,
+        blurry: Option<i64>,
+        subjectless: Option<i64>,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE photos SET description_path = ?1, description_nanos = ?2, description_size = ?3, description = ?4, blurry = ?5, subjectless = ?6 WHERE path = ?7",
+                params![
+                    description_path,
+                    description_nanos,
+                    description_size,
+                    description,
+                    blurry,
+                    subjectless,
+                    path.display().to_string()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Store (or replace) the cached thumbnail JPEG for a photo.
+    /// Creates a minimal row when the metadata row is not there yet
+    /// (a refined thumbnail can land before any metadata write).
+    pub fn put_thumbnail(&self, path: &Path, jpeg: &[u8]) -> Result<(), String> {
+        let key = path.display().to_string();
+        let now = now_secs();
+        let n = self
+            .conn
+            .execute(
+                "UPDATE photos SET thumb_jpeg = ?1, cached_at_secs = ?2 WHERE path = ?3",
+                params![jpeg, now, key],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            let filename = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let (nanos, size) = fs_stamp(path).unwrap_or((0, 0));
+            self.conn
+                .execute(
+                    "INSERT OR IGNORE INTO photos(path, filename, folder, width, height, taken_secs, modified_secs, modified_nanos, file_size, iso, orientation, lat, lon, alt, city, province, country, description, people, file_hash, meta_kv, thumb_jpeg, cached_at_secs, description_path, description_nanos, description_size)
+                     VALUES(?1,?2,?3,0,0,0,?4,?5,?6,NULL,1,NULL,NULL,NULL,'','','', '', '', '', '', ?7, ?8, '', 0, 0)",
+                    params![key, filename, folder, nanos / 1_000_000_000, nanos, size, jpeg, now],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn remove(&self, path: &Path) -> usize {
+        self.conn
+            .execute("DELETE FROM photos WHERE path = ?1", params![path.display().to_string()])
+            .unwrap_or(0)
+    }
+
+    fn all_paths(&self) -> Vec<String> {
+        let mut stmt = match self.conn.prepare("SELECT path FROM photos") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    /// Remove every cached photo in or under `folder` (a branch).
+    pub fn clear_branch(&self, folder: &Path) -> usize {
+        let branch = path_key(folder);
+        let mut removed = 0usize;
+        for p in self.all_paths() {
+            if is_same_or_under(&norm_key(&p), &branch) {
+                removed += self.conn.execute("DELETE FROM photos WHERE path = ?1", params![p]).unwrap_or(0);
+            }
+        }
+        removed
+    }
+
+    /// Entering a folder: drop rows for files that were in this
+    /// folder but no longer exist there (present = the image paths
+    /// the folder actually contains now).
+    pub fn prune_missing_in_folder(&self, folder: &Path, present: &HashSet<PathBuf>) -> usize {
+        let branch = norm_key(&folder.display().to_string());
+        let present_keys: HashSet<String> = present.iter().map(|p| path_key(p)).collect();
+        let mut removed = 0usize;
+        for p in self.all_paths() {
+            let key = norm_key(&p);
+            let parent = Path::new(&p).parent().map(|x| norm_key(&x.display().to_string())).unwrap_or_default();
+            if parent == branch && !present_keys.contains(&key) {
+                removed += self.conn.execute("DELETE FROM photos WHERE path = ?1", params![p]).unwrap_or(0);
+            }
+        }
+        removed
+    }
+
+    /// Exclude a branch from the cache: remember the exclusion and
+    /// remove every cached photo in/under it.
+    pub fn exclude_folder(&mut self, folder: &Path) -> Result<usize, String> {
+        let display = folder.display().to_string();
+        self.conn
+            .execute("INSERT OR IGNORE INTO excluded_folders(path) VALUES(?1)", params![display])
+            .map_err(|e| e.to_string())?;
+        let key = path_key(folder);
+        if !self.exclusions.contains(&key) {
+            self.exclusions.push(key);
+        }
+        Ok(self.clear_branch(folder))
+    }
+
+    pub fn include_folder(&mut self, folder: &Path) -> bool {
+        let key = path_key(folder);
+        let n = self
+            .conn
+            .execute("DELETE FROM excluded_folders WHERE path = ?1", params![folder.display().to_string()])
+            .unwrap_or(0);
+        self.exclusions.retain(|k| k != &key);
+        n > 0
+    }
+
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        let key = path_key(path);
+        self.exclusions.iter().any(|b| is_same_or_under(&key, b))
+    }
+
+    pub fn excluded_folders(&self) -> Vec<PathBuf> {
+        let mut stmt = match self.conn.prepare("SELECT path FROM excluded_folders ORDER BY path") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.filter_map(|r| r.ok()).map(PathBuf::from).collect()
+    }
+
+    /// Re-point a cloned row's description at the sidecar now
+    /// beside `new` (read fresh, so its stamp and scores are the
+    /// travelling file's). A description that came from a sidecar
+    /// which did not travel is cleared rather than left pointing
+    /// at the old folder's text.
+    fn refresh_desc_origin(e: &mut CachedPhoto, new: &Path) {
+        let had_sidecar = !e.description_path.is_empty();
+        match crate::descriptions::read_sidecar(new) {
+            Some(info) => {
+                e.description_path = info.path.display().to_string();
+                e.description_nanos = info.modified_nanos;
+                e.description_size = info.size;
+                e.description = info.text;
+                e.blurry = info.blurry;
+                e.subjectless = info.subjectless;
+            }
+            None => {
+                if had_sidecar {
+                    e.description_path.clear();
+                    e.description_nanos = 0;
+                    e.description_size = 0;
+                    e.description.clear();
+                    e.blurry = None;
+                    e.subjectless = None;
+                }
+            }
+        }
+    }
+
+    /// A file moved/renamed: its row follows it, keeping the cached
+    /// thumbnail unless the file's stamps changed in transit.
+    pub fn rename_path(&self, old: &Path, new: &Path) -> bool {
+        let Some(mut e) = self.get(old) else { return false };
+        let stamp_changed = match fs_stamp(new) {
+            Some((nanos, size)) => nanos != e.modified_nanos || size != e.file_size,
+            // Destination not stat-able (should not happen after a
+            // successful move): keep the row and its thumbnail.
+            None => false,
+        };
+        // The hash decides when we have one: identical content keeps
+        // its thumbnail even if the move/copy refreshed the stamps,
+        // and different content rebuilds even if they did not.
+        let changed = if e.file_hash.len() == 64 {
+            match file_hash_hex(new) {
+                Some(h) => h != e.file_hash,
+                None => stamp_changed,
+            }
+        } else {
+            stamp_changed
+        };
+        e.path = new.display().to_string();
+        e.filename = new.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        e.folder = new.parent().map(|p| p.display().to_string()).unwrap_or_default();
+        if let Some((nanos, size)) = fs_stamp(new) {
+            e.modified_nanos = nanos;
+            e.modified_secs = nanos / 1_000_000_000;
+            e.file_size = size;
+        }
+        Self::refresh_desc_origin(&mut e, new);
+        // put_metadata clears the thumbnail, so only use it when the
+        // stamps changed; otherwise update the identity columns and
+        // keep the blob.
+        if changed {
+            let _ = self.put_metadata(&e);
+            if e.path != old.display().to_string() {
+                let _ = self.remove(old);
+            }
+        } else {
+            let _ = self.conn.execute(
+                "UPDATE photos SET path=?1, filename=?2, folder=?3, modified_nanos=?4, modified_secs=?5, file_size=?6, description_path=?7, description_nanos=?8, description_size=?9, description=?10, blurry=?11, subjectless=?12 WHERE path=?13",
+                params![
+                    e.path, e.filename, e.folder, e.modified_nanos, e.modified_secs, e.file_size,
+                    e.description_path, e.description_nanos, e.description_size, e.description,
+                    e.blurry, e.subjectless, old.display().to_string()
+                ],
+            );
+        }
+        true
+    }
+
+    /// A whole folder moved/renamed: every row under the old branch
+    /// gets the new prefix (thumbnails stay — the files only moved).
+    pub fn rename_branch(&self, old: &Path, new: &Path) -> usize {
+        let old_key = norm_key(&old.display().to_string());
+        let new_display = new.display().to_string().trim_end_matches(['\\', '/']).to_string();
+        let mut moved = 0usize;
+        for p in self.all_paths() {
+            let key = norm_key(&p);
+            if !is_same_or_under(&key, &old_key) {
+                continue;
+            }
+            // Same length: norm_key only changed case/separators and
+            // trailing separators, which the stored path shares here
+            // well enough to slice the remainder off.
+            let rest = if key.len() >= old_key.len() { &p[old_key.len().min(p.len())..] } else { "" };
+            let np = format!("{}{}", new_display, rest);
+            let npath = PathBuf::from(&np);
+            let filename = npath.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let folder = npath.parent().map(|x| x.display().to_string()).unwrap_or_default();
+            moved += self
+                .conn
+                .execute(
+                    "UPDATE photos SET path=?1, filename=?2, folder=?3 WHERE path=?4",
+                    params![np, filename, folder, p],
+                )
+                .unwrap_or(0);
+        }
+        moved
+    }
+
+    /// A file copied/duplicated: clone the source row (thumbnail
+    /// included — the content is identical) onto the new path,
+    /// re-stamped from the copy.
+    pub fn duplicate_entry(&self, src: &Path, dst: &Path) -> bool {
+        let Some(mut e) = self.get(src) else { return false };
+        let thumb = self.thumbnail_jpeg(src);
+        e.path = dst.display().to_string();
+        e.filename = dst.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        e.folder = dst.parent().map(|p| p.display().to_string()).unwrap_or_default();
+        if let Some((nanos, size)) = fs_stamp(dst) {
+            e.modified_nanos = nanos;
+            e.modified_secs = nanos / 1_000_000_000;
+            e.file_size = size;
+        }
+        Self::refresh_desc_origin(&mut e, dst);
+        if self.put_metadata(&e).is_err() {
+            return false;
+        }
+        if let Some(t) = thumb {
+            let _ = self.put_thumbnail(dst, &t);
+        }
+        true
+    }
+
+    /// Per-folder direct photo counts (the maintenance tree input).
+    pub fn folder_counts(&self) -> Vec<(PathBuf, i64)> {
+        let mut stmt = match self.conn.prepare("SELECT folder, COUNT(*) FROM photos GROUP BY folder ORDER BY folder") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.filter_map(|r| r.ok())
+            .map(|(f, n)| (PathBuf::from(f), n))
+            .collect()
+    }
+
+    /// Compact the database file (SQLite VACUUM): reclaims the space
+    /// of removed rows/thumbnails. Returns (bytes before, after).
+    pub fn compact(&self) -> Result<(u64, u64), String> {
+        let before = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        self.conn.execute_batch("VACUUM").map_err(|e| format!("compact: {}", e))?;
+        let after = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        Ok((before, after))
+    }
+
+    /// Clear everything (the maintenance window's nuclear option).
+    pub fn clear_all(&self) -> usize {
+        self.conn.execute("DELETE FROM photos", []).unwrap_or(0)
+    }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The per-user app-data folder for this app (`…/thundercraft`):
+/// where the database lives by default and where the
+/// database-location choice is remembered.
+pub fn app_data_dir() -> PathBuf {
+    match dirs::data_dir() {
+        Some(d) => d.join("thundercraft"),
+        None => std::env::temp_dir().join("thundercraft"),
+    }
+}
+
+/// The database path with no overrides at all: app data folder +
+/// `photo_cache.db`. This is the "default" the Cache Maintenance
+/// window's reset button returns to.
+pub fn app_data_db_path() -> PathBuf {
+    #[cfg(test)]
+    {
+        return std::env::temp_dir().join("thundercraft-cache-test").join("photos.db");
+    }
+    #[allow(unreachable_code)]
+    app_data_dir().join("photo_cache.db")
+}
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
+/// Portable-mode hook for a later portable build: when a marker
+/// file `thundercraft-portable.txt` sits next to the executable
+/// (or `THUNDERCRAFT_PORTABLE` is set to something other than
+/// "0"), the database lives in `thundercraft/photo_cache.db`
+/// beside the executable instead of in app data, so the whole
+/// app folder can be carried on a stick. Nothing creates the
+/// marker yet — this only reserves the location so supporting
+/// portable later needs no redesign.
+pub fn portable_db_path() -> Option<PathBuf> {
+    let portable_env = std::env::var("THUNDERCRAFT_PORTABLE")
+        .map(|v| !v.trim().is_empty() && v.trim() != "0")
+        .unwrap_or(false);
+    let dir = exe_dir();
+    if portable_env || dir.join("thundercraft-portable.txt").exists() {
+        Some(dir.join("thundercraft").join("photo_cache.db"))
+    } else {
+        None
+    }
+}
+
+/// Where the chosen database location is remembered: a one-line
+/// text file (`cache-location.txt`) holding the database path,
+/// in the portable folder when portable, else in app data.
+pub fn database_location_file() -> PathBuf {
+    match portable_db_path() {
+        Some(p) => p.parent().map(|x| x.join("cache-location.txt")).unwrap_or_else(|| PathBuf::from("cache-location.txt")),
+        None => app_data_dir().join("cache-location.txt"),
+    }
+}
+
+fn read_location_file(file: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(file).ok()?;
+    let first = text.lines().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))?;
+    let p = first.trim();
+    if p.is_empty() { None } else { Some(PathBuf::from(p)) }
+}
+
+fn write_location_file(file: &Path, path: Option<&Path>) -> Result<(), String> {
+    match path {
+        Some(p) => {
+            if let Some(par) = file.parent() {
+                if !par.as_os_str().is_empty() {
+                    fs::create_dir_all(par).map_err(|e| format!("database location folder: {}", e))?;
+                }
+            }
+            fs::write(file, format!("{}\n", p.display())).map_err(|e| format!("save database location: {}", e))
+        }
+        None => {
+            let _ = fs::remove_file(file);
+            Ok(())
+        }
+    }
+}
+
+/// The database path the user last chose in Cache Maintenance
+/// (if any), from the location file.
+pub fn configured_database_path() -> Option<PathBuf> {
+    read_location_file(&database_location_file())
+}
+
+/// Remember (or, with `None`, forget) the user's database
+/// location choice. Returns the path that will be used next
+/// start. The live switch to the new database is the caller's
+/// job (see the Cache Maintenance window).
+pub fn set_configured_database_path(path: Option<&Path>) -> Result<PathBuf, String> {
+    write_location_file(&database_location_file(), path)?;
+    Ok(match path {
+        Some(p) => p.to_path_buf(),
+        None => default_db_path(),
+    })
+}
+
+/// Pure precedence for `default_db_path` (split out for tests):
+/// environment override, then a portable folder, then the
+/// user's saved choice, then the app-data default.
+fn resolve_db_path(
+    env_override: Option<String>,
+    portable: Option<PathBuf>,
+    configured: Option<PathBuf>,
+    app_data: PathBuf,
+) -> PathBuf {
+    if let Some(p) = env_override {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p.trim());
+        }
+    }
+    if let Some(p) = portable {
+        // A saved choice made *inside* portable mode still wins
+        // within it; the app-data choice is not read there.
+        return configured.unwrap_or(p);
+    }
+    configured.unwrap_or(app_data)
+}
+
+/// The database file to open at startup. Precedence:
+/// `THUNDERCRAFT_CACHE_DB` environment variable, then portable
+/// mode (marker next to the executable), then the location the
+/// user chose in Cache Maintenance, then the app-data default
+/// (`thundercraft/photo_cache.db` in the per-user app-data
+/// folder) — so the location is changeable now and portable
+/// later without touching call sites.
+pub fn default_db_path() -> PathBuf {
+    #[cfg(test)]
+    {
+        if let Ok(p) = std::env::var("THUNDERCRAFT_CACHE_DB") {
+            if !p.trim().is_empty() {
+                return PathBuf::from(p);
+            }
+        }
+        return std::env::temp_dir().join("thundercraft-cache-test").join("photos.db");
+    }
+    #[allow(unreachable_code)]
+    resolve_db_path(
+        std::env::var("THUNDERCRAFT_CACHE_DB").ok(),
+        portable_db_path(),
+        configured_database_path(),
+        app_data_db_path(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "thundercraft-cache-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir.join("photos.db")
+    }
+
+    fn sample(path: &str) -> CachedPhoto {
+        let p = Path::new(path);
+        CachedPhoto {
+            path: path.to_string(),
+            filename: p.file_name().unwrap().to_string_lossy().to_string(),
+            folder: p.parent().unwrap().display().to_string(),
+            width: 800,
+            height: 600,
+            taken_secs: 1_700_000_000,
+            modified_secs: 1_700_000_100,
+            modified_nanos: 1_700_000_100_000_000_000,
+            file_size: 12345,
+            iso: Some(200),
+            orientation: 6,
+            lat: Some(43.6532),
+            lon: Some(-79.3832),
+            alt: Some(76.5),
+            city: "Toronto".to_string(),
+            province: "Ontario".to_string(),
+            country: "Canada".to_string(),
+            description: "Downtown".to_string(),
+            description_path: String::new(),
+            description_nanos: 0,
+            description_size: 0,
+            blurry: None,
+            subjectless: None,
+            people: String::new(),
+            file_hash: "0123456789abcdef".to_string(),
+            meta_kv: meta_kv_encode(&HashMap::from([("exif:iso".to_string(), "200".to_string())])),
+        }
+    }
+
+    #[test]
+    fn metadata_and_thumbnail_roundtrip_and_freshness() {
+        let file = std::env::temp_dir().join(format!("thundercraft-cache-file-{}.jpg", std::process::id()));
+        fs::write(&file, b"fake jpeg bytes").unwrap();
+        let db = temp_db("roundtrip");
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        let mut e = sample(&file.display().to_string());
+        let (nanos, size) = fs_stamp(&file).unwrap();
+        e.modified_nanos = nanos;
+        e.file_size = size;
+        e.file_hash = file_hash_hex(&file).expect("hash of written file");
+        cache.put_metadata(&e).unwrap();
+        cache.put_thumbnail(&file, b"THUMBJPEG").unwrap();
+
+        let got = cache.get(&file).expect("row present");
+        assert_eq!(got.filename, e.filename);
+        assert_eq!(got.width, 800);
+        assert_eq!(got.iso, Some(200));
+        assert_eq!(got.orientation, 6);
+        assert_eq!(got.lat, Some(43.6532));
+        assert_eq!(got.city, "Toronto");
+        assert_eq!(got.blurry, None, "AI fields stay unknown this pass");
+        assert_eq!(cache.thumbnail_jpeg(&file).unwrap(), b"THUMBJPEG");
+        assert!(got.is_fresh_for(&file), "unchanged file is fresh");
+        assert_eq!(meta_kv_decode(&got.meta_kv).get("exif:iso").map(String::as_str), Some("200"));
+
+        // Rewrite the file (same size, different bytes, later mtime):
+        // the entry must now read stale so the thumb is rebuilt.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        fs::write(&file, b"FAKE JPEG BYTES").unwrap();
+        assert!(!got.is_fresh_for(&file), "edited file must not read fresh");
+        let _ = fs::remove_file(&file);
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn description_and_scores_roundtrip_and_update_keeps_thumbnail() {
+        let dir = std::env::temp_dir().join(format!("thundercraft-desc-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("IMG_0001.jpg");
+        fs::write(&file, b"fake jpeg bytes").unwrap();
+        let sidecar = dir.join("IMG_0001.txt");
+        fs::write(&sidecar, "**Blurry Photo**-9\n\nA soft shot.").unwrap();
+        let db = temp_db("descs");
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        let mut e = sample(&file.display().to_string());
+        let info = crate::descriptions::read_sidecar(&file).expect("sidecar");
+        e.description = info.text.clone();
+        e.description_path = info.path.display().to_string();
+        e.description_nanos = info.modified_nanos;
+        e.description_size = info.size;
+        e.blurry = info.blurry;
+        e.subjectless = info.subjectless;
+        cache.put_metadata(&e).unwrap();
+        cache.put_thumbnail(&file, b"THUMBJPEG").unwrap();
+
+        let got = cache.get(&file).expect("row present");
+        assert_eq!(got.blurry, Some(9));
+        assert_eq!(got.subjectless, None);
+        assert!(got.description.contains("A soft shot."));
+        assert_eq!(got.description_path, sidecar.display().to_string());
+        assert_eq!(got.description_nanos, info.modified_nanos);
+        assert_eq!(got.description_size, info.size);
+
+        // A regenerated sidecar (same photo, new text): the stamp
+        // differs and update_description refreshes the row without
+        // dropping the cached thumbnail.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        fs::write(&sidecar, "**Subjectless Photo**-7\n\nNothing discernible.").unwrap();
+        let info2 = crate::descriptions::read_sidecar(&file).expect("sidecar v2");
+        assert_ne!(info2.modified_nanos, info.modified_nanos);
+        cache
+            .update_description(&file, &info2.path.display().to_string(), info2.modified_nanos, info2.size, &info2.text, info2.blurry, info2.subjectless)
+            .unwrap();
+        let got2 = cache.get(&file).expect("row present");
+        assert_eq!(got2.blurry, None);
+        assert_eq!(got2.subjectless, Some(7));
+        assert!(got2.description.contains("Nothing discernible."));
+        assert_eq!(cache.thumbnail_jpeg(&file).unwrap(), b"THUMBJPEG", "thumbnail survives a description-only update");
+
+        // An old (v1-shaped) database opened again keeps working:
+        // the v2 columns are added in place, rows intact.
+        drop(cache);
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        let got3 = cache.get(&file).expect("row present after reopen");
+        assert_eq!(got3.subjectless, Some(7));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn prune_missing_in_folder_only_touches_that_folder() {
+        let db = temp_db("prune");
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        let a = sample(r"C:\Photos\Holiday\a.jpg");
+        let b = sample(r"C:\Photos\Holiday\b.jpg");
+        let c = sample(r"C:\Photos\Other\c.jpg");
+        for e in [&a, &b, &c] {
+            cache.put_metadata(e).unwrap();
+        }
+        let present: HashSet<PathBuf> = [PathBuf::from(r"C:\Photos\Holiday\a.jpg")].into_iter().collect();
+        let removed = cache.prune_missing_in_folder(Path::new(r"C:\Photos\Holiday"), &present);
+        assert_eq!(removed, 1, "b.jpg no longer exists in Holiday");
+        assert!(cache.get(Path::new(&a.path)).is_some());
+        assert!(cache.get(Path::new(&b.path)).is_none());
+        assert!(cache.get(Path::new(&c.path)).is_some(), "other folders untouched");
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn exclude_branch_removes_rows_and_blocks_the_branch() {
+        let db = temp_db("exclude");
+        let mut cache = PhotoCache::open_at(db.clone()).unwrap();
+        cache.put_metadata(&sample(r"C:\Photos\Temp\x.jpg")).unwrap();
+        cache.put_metadata(&sample(r"C:\Photos\Temp\sub\y.jpg")).unwrap();
+        cache.put_metadata(&sample(r"C:\Photos\Keep\z.jpg")).unwrap();
+        assert!(!cache.is_excluded(Path::new(r"C:\Photos\Temp\x.jpg")));
+
+        let removed = cache.exclude_folder(Path::new(r"C:\Photos\Temp")).unwrap();
+        assert_eq!(removed, 2);
+        assert!(cache.is_excluded(Path::new(r"C:\Photos\Temp\x.jpg")));
+        assert!(cache.is_excluded(Path::new(r"c:\photos\temp\sub\y.jpg")), "case-insensitive, subfolders too");
+        assert!(!cache.is_excluded(Path::new(r"C:\Photos\Keep\z.jpg")));
+        assert!(cache.get(Path::new(r"C:\Photos\Keep\z.jpg")).is_some());
+        assert!(cache.excluded_folders().iter().any(|p| p == Path::new(r"C:\Photos\Temp")));
+
+        assert!(cache.include_folder(Path::new(r"C:\Photos\Temp")));
+        assert!(!cache.is_excluded(Path::new(r"C:\Photos\Temp\x.jpg")));
+
+        assert_eq!(cache.clear_branch(Path::new(r"C:\Photos")), 1);
+        assert_eq!(cache.stats().photos, 0);
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn rename_file_branch_and_duplicate_follow_the_files() {
+        let db = temp_db("rename");
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        cache.put_metadata(&sample(r"C:\Photos\old\a.jpg")).unwrap();
+        cache.put_metadata(&sample(r"C:\Photos\old\sub\b.jpg")).unwrap();
+        cache.put_thumbnail(Path::new(r"C:\Photos\old\a.jpg"), b"THUMB").unwrap();
+
+        // File rename keeps the row (and its thumbnail).
+        assert!(cache.rename_path(Path::new(r"C:\Photos\old\a.jpg"), Path::new(r"C:\Photos\old\renamed.jpg")));
+        assert!(cache.get(Path::new(r"C:\Photos\old\a.jpg")).is_none());
+        assert_eq!(cache.thumbnail_jpeg(Path::new(r"C:\Photos\old\renamed.jpg")).unwrap(), b"THUMB");
+
+        // Folder rename moves the whole branch prefix.
+        let moved = cache.rename_branch(Path::new(r"C:\Photos\old"), Path::new(r"D:\Moved"));
+        assert_eq!(moved, 2);
+        assert!(cache.get(Path::new(r"D:\Moved\renamed.jpg")).is_some());
+        assert!(cache.get(Path::new(r"D:\Moved\sub\b.jpg")).is_some());
+
+        // Duplicate clones the row + thumbnail onto the copy.
+        assert!(cache.duplicate_entry(Path::new(r"D:\Moved\renamed.jpg"), Path::new(r"D:\Moved\copy.jpg")));
+        assert_eq!(cache.thumbnail_jpeg(Path::new(r"D:\Moved\copy.jpg")).unwrap(), b"THUMB");
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn compact_reclaims_space_from_removed_thumbnails() {
+        let db = temp_db("compact");
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        let e = sample(r"C:\Photos\big.jpg");
+        cache.put_metadata(&e).unwrap();
+        cache.put_thumbnail(Path::new(&e.path), &vec![7u8; 300_000]).unwrap();
+        let big = fs::metadata(&db).unwrap().len();
+        assert!(big > 300_000, "blob stored, db is {big}");
+        cache.remove(Path::new(&e.path));
+        let (before, after) = cache.compact().unwrap();
+        assert!(after < before, "VACUUM shrinks the file ({before} -> {after})");
+        assert_eq!(cache.stats().photos, 0);
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        let dir = std::env::temp_dir().join(format!("thundercraft-sha-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("abc.bin");
+        fs::write(&f, b"abc").unwrap();
+        assert_eq!(
+            file_hash_hex(&f).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "SHA-256(\"abc\") test vector"
+        );
+        fs::write(&f, b"").unwrap();
+        assert_eq!(
+            file_hash_hex(&f).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "SHA-256(\"\") test vector"
+        );
+        // Multi-block + padding edge: 56-byte message (FIPS example).
+        fs::write(&f, b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").unwrap();
+        assert_eq!(
+            file_hash_hex(&f).unwrap(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Padding/block boundaries around 55..65 and 119..129 bytes,
+        // plus a 200,000-byte file (several 64 KiB streamed reads):
+        // the person's hash must catch a silent edit in a real photo
+        // and serve a later duplicate finder, so every length hashes
+        // exactly like reference SHA-256 of "a" repeated (computed
+        // independently with Python hashlib).
+        for (n, want) in [
+            (55usize, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"),
+            (56, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"),
+            (57, "f13b2d724659eb3bf47f2dd6af1accc87b81f09f59f2b75e5c0bed6589dfe8c6"),
+            (63, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"),
+            (64, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"),
+            (65, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"),
+            (119, "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb"),
+            (120, "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c"),
+            (127, "c57e9278af78fa3cab38667bef4ce29d783787a2f731d4e12200270f0c32320a"),
+            (128, "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e"),
+            (129, "c12cb024a2e5551cca0e08fce8f1c5e314555cc3fef6329ee994a3db752166ae"),
+            (1000, "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"),
+            (200000, "2287d207f24a941ff3b56c04c8a25ad56b63e3023207b3bb5b4ac0c9869d74be"),
+        ] {
+            fs::write(&f, vec![b'a'; n]).unwrap();
+            assert_eq!(file_hash_hex(&f).unwrap(), want, "SHA-256 of {n} x 'a'");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stamp_preserving_edit_is_caught_by_the_hash() {
+        let dir = std::env::temp_dir().join(format!("thundercraft-stamp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("photo.jpg");
+        fs::write(&f, b"same-size-content-A").unwrap();
+        let (nanos, size) = fs_stamp(&f).unwrap();
+        let mut e = sample(&f.display().to_string());
+        e.modified_nanos = nanos;
+        e.file_size = size;
+        e.file_hash = file_hash_hex(&f).unwrap();
+        assert!(e.is_fresh_for(&f), "unchanged file is fresh");
+        // Same size, different bytes — and pretend the tool kept
+        // the original stamps (that is the point of the hash):
+        fs::write(&f, b"same-size-content-B").unwrap();
+        let (nanos2, size2) = fs_stamp(&f).unwrap();
+        e.modified_nanos = nanos2;
+        e.file_size = size2;
+        assert!(!e.is_fresh_for(&f), "content change under identical stamps must read stale");
+        fs::write(&f, b"same-size-content-A").unwrap();
+        let (nanos3, size3) = fs_stamp(&f).unwrap();
+        e.modified_nanos = nanos3;
+        e.file_size = size3;
+        assert!(e.is_fresh_for(&f), "identical bytes hash identical again");
+        // A legacy short (pre-SHA-256) hash never reads fresh, so
+        // the row is rebuilt once with a full hash.
+        e.file_hash = "0123456789abcdef".to_string();
+        assert!(!e.is_fresh_for(&f));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stamp_only_freshness_is_cheap_and_hash_check_stays_available() {
+        // The folder listing/thumbnail lookup use stamp-only
+        // freshness so opening a folder never hashes whole files
+        // on the spot; the full hash check still exists for the
+        // background loader's verification pass.
+        let dir = std::env::temp_dir().join(format!("thundercraft-stamponly-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("photo.jpg");
+        fs::write(&f, b"content-A-bytes").unwrap();
+        let (nanos, size) = fs_stamp(&f).unwrap();
+        let mut e = sample(&f.display().to_string());
+        e.modified_nanos = nanos;
+        e.file_size = size;
+        e.file_hash = "0".repeat(64); // hash of something else entirely
+        assert!(e.is_stamp_fresh_for(&f), "stamps match: cheap check passes without reading the file");
+        assert!(!e.is_fresh_for(&f), "full-hash check still catches the content mismatch");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn database_path_precedence_and_location_file() {
+        let appdata = PathBuf::from(r"C:\Users\user\AppData\Roaming\thundercraft\photo_cache.db");
+        let portable = PathBuf::from(r"E:\Apps\thundercraft\photo_cache.db");
+        let chosen = PathBuf::from(r"D:\PhotoCache\photo_cache.db");
+        assert_eq!(
+            resolve_db_path(Some(r"D:\Env\photo_cache.db".to_string()), Some(portable.clone()), Some(chosen.clone()), appdata.clone()),
+            PathBuf::from(r"D:\Env\photo_cache.db"),
+            "environment override wins over everything"
+        );
+        assert_eq!(
+            resolve_db_path(None, Some(portable.clone()), None, appdata.clone()),
+            portable,
+            "portable folder next when no choice was saved inside it"
+        );
+        assert_eq!(
+            resolve_db_path(None, None, Some(chosen.clone()), appdata.clone()),
+            chosen,
+            "the user's saved location wins over the app-data default"
+        );
+        assert_eq!(resolve_db_path(None, None, None, appdata.clone()), appdata, "app-data default last");
+
+        // The location file round-trips (temp file, never the real one).
+        let dir = std::env::temp_dir().join(format!("thundercraft-loc-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sub").join("cache-location.txt");
+        assert!(read_location_file(&file).is_none());
+        write_location_file(&file, Some(Path::new(r"D:\PhotoCache\photo_cache.db"))).unwrap();
+        assert_eq!(read_location_file(&file), Some(PathBuf::from(r"D:\PhotoCache\photo_cache.db")));
+        write_location_file(&file, None).unwrap();
+        assert!(read_location_file(&file).is_none(), "forgetting the choice returns to the default");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_hash_changes_with_content_and_branch_totals_add_up() {
+        let dir = std::env::temp_dir().join(format!("thundercraft-hash-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("one.jpg");
+        let f2 = dir.join("two.jpg");
+        fs::write(&f1, b"same-size-content-A").unwrap();
+        fs::write(&f2, b"same-size-content-B").unwrap();
+        assert_ne!(file_hash_hex(&f1), file_hash_hex(&f2));
+        assert_eq!(file_hash_hex(&f1).unwrap().len(), 64, "SHA-256 hex is 64 chars (duplicate-finder ready)");
+        fs::write(&f2, b"same-size-content-A").unwrap();
+        assert_eq!(file_hash_hex(&f1), file_hash_hex(&f2));
+
+        let counts = vec![
+            (PathBuf::from(r"C:\Photos\Holiday"), 3_i64),
+            (PathBuf::from(r"C:\Photos\Family"), 2),
+            (PathBuf::from(r"D:\Archive\2024"), 5),
+        ];
+        let roots = build_branch_tree(&counts);
+        assert_eq!(roots.len(), 2, "C: and D: roots");
+        let c_root = roots.iter().find(|n| n.folder == PathBuf::from("C:\\")).expect("C root");
+        assert_eq!(c_root.total, 5);
+        let photos = c_root.children.iter().find(|n| n.folder == PathBuf::from(r"C:\Photos")).expect("Photos node");
+        assert_eq!((photos.direct, photos.total), (0, 5));
+        let holiday = photos.children.iter().find(|n| n.folder == PathBuf::from(r"C:\Photos\Holiday")).unwrap();
+        assert_eq!((holiday.direct, holiday.total), (3, 3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn norm_keys_treat_drive_roots_and_separators_consistently() {
+        assert_eq!(norm_key(r"C:\Photos\Holiday\\"), r"c:\photos\holiday");
+        assert_eq!(norm_key("C:/Photos/Holiday"), r"c:\photos\holiday");
+        assert_eq!(norm_key("C:\\"), r"c:\");
+        assert!(is_same_or_under(r"c:\anything\x.jpg", r"c:\"));
+        assert!(is_same_or_under(r"c:\photos2\x.jpg", r"c:\photos") == false);
+        assert!(is_same_or_under(r"c:\photos\x.jpg", r"c:\photos"));
+    }
+}

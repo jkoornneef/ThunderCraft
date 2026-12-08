@@ -1,0 +1,17 @@
+/target/
+**/target/
+/shots/
+*.pdb
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+*.tmp
+.DS_Store
+.idea/
+.vscode/
+thundercraft-portable.txt
+cache-location.txt
+settings.txt
+*_options.txt

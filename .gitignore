@@ -1,0 +1,38 @@
+# Rust build output
+/target/
+**/target/
+
+# Local screenshots and debug artifacts
+/shots/
+*.pdb
+
+# Local databases and logs
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+*.tmp
+
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
+
+# ThunderCraft local settings
+thundercraft-portable.txt
+cache-location.txt
+settings.txt
+*_options.txt
+
+# Repository-local agent and task data
+/capture/
+/checks/
+/inbox/
+/investigation.cany/
+/pinned/
+/build-activity.log
+/craft.json
+/feed.json
+/transcript.json
+/usage.json
