@@ -1,3 +1,9 @@
+// Release builds on Windows are GUI-subsystem apps: launching
+// thundercraft.exe opens only the app window, never a leftover
+// Command Window/terminal beside it (the person's report). Debug
+// builds keep a console so `cargo run` / test output stays visible.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod autodescribe;
 mod automation;
 mod cache_db;
