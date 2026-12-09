@@ -1,3 +1,4 @@
+mod autodescribe;
 mod automation;
 mod cache_db;
 mod descriptions;
@@ -13,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     time::{Duration, Instant, UNIX_EPOCH},
@@ -35,6 +36,20 @@ const ORANGE: Color32 = Color32::from_rgb(232, 126, 58);
 const YELLOW_TOP: Color32 = Color32::from_rgb(250, 226, 138);
 const YELLOW_BOT: Color32 = Color32::from_rgb(232, 197, 92);
 const BADGE: Color32 = Color32::from_rgb(122, 116, 52);
+
+fn app_icon() -> egui::IconData {
+    let image = image::load_from_memory(include_bytes!(
+        "../assets/thundercraft-256.png"
+    ))
+    .expect("ThunderCraft icon PNG should decode")
+    .into_rgba8();
+    let (width, height) = image.dimensions();
+    egui::IconData {
+        width,
+        height,
+        rgba: image.into_raw(),
+    }
+}
 
 /// The largest rect with the image's own aspect ratio that fits inside
 /// `space`, centred in it. A portrait photo in a wide tile gets a tall,
@@ -141,6 +156,18 @@ fn hold_pan_for_point(rect_center: egui::Pos2, old_center: egui::Pos2, old_zoom:
     let image_offset = (point - old_center) / old_zoom.max(0.01);
     let new_center = point - image_offset;
     new_center - rect_center
+}
+
+/// Whether the press-and-hold peek (jump to actual pixels at 100% while
+/// the mouse is held down) may engage this frame. It must NEVER engage
+/// while the person is drawing a face box ("Add a missed face"): that
+/// drag is also a mouse hold, so at a custom zoom like 32% on a 4000px
+/// photo the peek used to fire ~150ms into the drag and the photo
+/// jumped to 100% mid-draw (the person's bug report). Drawing a box
+/// keeps the resting zoom for the whole drag; a plain hold on the
+/// photo still peeks after 150ms.
+fn hold_peek_due(drawing_face: bool, held_for: Option<Duration>) -> bool {
+    !drawing_face && held_for.map_or(false, |d| d >= Duration::from_millis(150))
 }
 
 /// Clamp a pan offset (image centre relative to the viewport centre):
@@ -785,14 +812,49 @@ fn save_resize_options(o: &ResizeOptions) {
 // badge — the scores stay stored, the description text stays, and
 // searching for `blurry` / `subjectless` still works. Saved beside
 // the other per-user settings (settings.txt), like Resize/Convert.
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// Seconds per slide in a slideshow: the range the Settings screen
+/// offers, and the default (3s — the stepping the app has always
+/// done before the setting existed).
+const SLIDESHOW_SECS_MIN: u64 = 1;
+const SLIDESHOW_SECS_MAX: u64 = 120;
+const SLIDESHOW_SECS_DEFAULT: u64 = 3;
+fn clamp_slideshow_secs(secs: u64) -> u64 {
+    secs.clamp(SLIDESHOW_SECS_MIN, SLIDESHOW_SECS_MAX)
+}
+/// Whether a slide has been on screen long enough to step to the
+/// next one. Pure, so the timing (including the clamped range) can
+/// be tested without waiting real seconds.
+fn slideshow_due(elapsed: Duration, secs_per_slide: u64) -> bool {
+    elapsed >= Duration::from_secs(clamp_slideshow_secs(secs_per_slide))
+}
+#[derive(Clone, PartialEq, Debug)]
 struct AppSettings {
     show_blurry_nudges: bool,
     show_subjectless_nudges: bool,
+    /// Show the photo's description strip in the big View. Off by
+    /// default (the person: the always-on description gets in the
+    /// way of looking at a large image); the Description switch at
+    /// the top turns it on for as long as they want it.
+    show_view_description: bool,
+    /// Seconds each photo stays on screen during a slideshow
+    /// (Tools > Settings... > Slideshow). Default 3, matching the
+    /// stepping the app has always done; kept in settings.txt so
+    /// the choice is remembered next time.
+    slideshow_secs_per_slide: u64,
+    /// Auto Describe service choice (autodescribe.rs): local
+    /// Ollama or an OpenAI-compatible endpoint, its address,
+    /// model and key.
+    describe: autodescribe::DescribeSettings,
 }
 impl Default for AppSettings {
     fn default() -> Self {
-        AppSettings { show_blurry_nudges: true, show_subjectless_nudges: true }
+        AppSettings {
+            show_blurry_nudges: true,
+            show_subjectless_nudges: true,
+            show_view_description: false,
+            slideshow_secs_per_slide: SLIDESHOW_SECS_DEFAULT,
+            describe: autodescribe::DescribeSettings::default(),
+        }
     }
 }
 fn app_settings_path() -> Option<PathBuf> {
@@ -805,6 +867,23 @@ fn parse_app_settings(txt: &str) -> AppSettings {
         match (kv.next().unwrap_or(""), kv.next().unwrap_or("")) {
             ("show_blurry_nudges", v) => o.show_blurry_nudges = v.trim() != "0",
             ("show_subjectless_nudges", v) => o.show_subjectless_nudges = v.trim() != "0",
+            ("show_view_description", v) => o.show_view_description = v.trim() != "0",
+            ("slideshow_secs_per_slide", v) | ("slideshow_seconds_per_slide", v) => {
+                if let Ok(n) = v.trim().parse::<u64>() {
+                    o.slideshow_secs_per_slide = clamp_slideshow_secs(n);
+                }
+            }
+            ("describe_openai", v) => o.describe.openai = v.trim() == "1",
+            ("describe_ollama_url", v) => o.describe.ollama_url = v.trim().to_string(),
+            ("describe_ollama_model", v) => o.describe.ollama_model = v.trim().to_string(),
+            ("describe_openai_url", v) => o.describe.openai_url = v.trim().to_string(),
+            ("describe_openai_model", v) => o.describe.openai_model = v.trim().to_string(),
+            ("describe_openai_key", v) => o.describe.openai_key = v.trim().to_string(),
+            ("describe_timeout_secs", v) => {
+                if let Ok(n) = v.trim().parse::<u64>() {
+                    o.describe.timeout_secs = n.clamp(10, 3600);
+                }
+            }
             _ => {}
         }
     }
@@ -818,9 +897,20 @@ fn load_app_settings() -> AppSettings {
 fn save_app_settings(o: &AppSettings) {
     let Some(p) = app_settings_path() else { return };
     if let Some(par) = p.parent() { let _ = fs::create_dir_all(par); }
+    let one_line = |s: &str| s.replace(['\n', '\r'], " ");
     let txt = format!(
-        "show_blurry_nudges={}\nshow_subjectless_nudges={}\n",
-        o.show_blurry_nudges as u8, o.show_subjectless_nudges as u8,
+        "show_blurry_nudges={}\nshow_subjectless_nudges={}\nshow_view_description={}\nslideshow_secs_per_slide={}\ndescribe_openai={}\ndescribe_ollama_url={}\ndescribe_ollama_model={}\ndescribe_openai_url={}\ndescribe_openai_model={}\ndescribe_openai_key={}\ndescribe_timeout_secs={}\n",
+        o.show_blurry_nudges as u8,
+        o.show_subjectless_nudges as u8,
+        o.show_view_description as u8,
+        clamp_slideshow_secs(o.slideshow_secs_per_slide),
+        o.describe.openai as u8,
+        one_line(&o.describe.ollama_url),
+        one_line(&o.describe.ollama_model),
+        one_line(&o.describe.openai_url),
+        one_line(&o.describe.openai_model),
+        one_line(&o.describe.openai_key),
+        o.describe.timeout_secs.clamp(10, 3600),
     );
     let _ = fs::write(&p, txt);
 }
@@ -3709,6 +3799,12 @@ struct ImageApp {
     // "Office Parking". The request is held here and applied by
     // `apply_pending_navigation` once the grid frame is finished.
     pending_navigation: Option<PathBuf>,
+    /// Folder each Manage grid (flat / grouped) last showed. When
+    /// it differs from the current folder, that grid starts at the
+    /// top (see `gallery_scroll_reset`); reloading the same folder
+    /// after an edit keeps the scroll position.
+    gallery_scroll_seen: Option<PathBuf>,
+    gallery_grouped_scroll_seen: Option<PathBuf>,
     thumbnails: thumbnails::Thumbnails,
     // On-screen thumbnail boxes in points (the largest regular-tile
     // picture box, including the left Preview pane, and one folder-tile
@@ -3788,6 +3884,14 @@ struct ImageApp {
     // ---- face recognition (faces.rs) ----
     face_store: Option<Arc<Mutex<faces::FaceStore>>>,
     face_ui: faces::FaceUiState,
+    // ---- Auto Describe (autodescribe.rs) ----
+    // The background worker's events, its cancel flag, the modal's
+    // state, and a pending "replace this description?" question
+    // for a single-photo run over an already-described photo.
+    describe_rx: Option<mpsc::Receiver<autodescribe::DescribeEvent>>,
+    describe_cancel: Option<Arc<AtomicBool>>,
+    describe_ui: Option<autodescribe::DescribeProgress>,
+    describe_replace_for: Option<PathBuf>,
 }
 
 /// Whole APP1 (EXIF), APP2 (ICC) and APP13 (Photoshop/IPTC) JPEG
@@ -4031,6 +4135,7 @@ impl ImageApp {
             folder_loading: false, folder_load_total: 0, folder_load_done: 0,
             pending_select_paths: None, pending_focus_path: None, pending_delete_landing: None,
             pending_navigation: None,
+            gallery_scroll_seen: None, gallery_grouped_scroll_seen: None,
             thumbnails: thumbnails::Thumbnails::new(), display_box_pts: (236.0, 134.0), folder_box_pts: (96.0, 64.0), visible_thumbnails: Vec::new(), visible_folder_thumbnails: Vec::new(),
             tree_expanded: HashSet::new(), tree_synced_for: None,
             tree_children_cache: HashMap::new(),
@@ -4046,6 +4151,7 @@ impl ImageApp {
             op_progress_last_w: 368.0, op_progress_last_h: 118.0, op_progress_last_finished: false,
             rename_finals: Vec::new(),
             face_store, face_ui,
+            describe_rx: None, describe_cancel: None, describe_ui: None, describe_replace_for: None,
         };
         // Share the cache with the thumbnail workers (see
         // `install_thumbnail_cache`).
@@ -4361,6 +4467,21 @@ impl ImageApp {
         if let Some(p) = self.folder.parent().map(|x| x.to_path_buf()) { self.navigate_to(p); }
     }
 
+    /// Whether a Manage grid should start at the top this frame:
+    /// true exactly when the folder on screen differs from the one
+    /// that grid last showed, so opening another folder (tree,
+    /// breadcrumb, double-click, Back/Forward/Up) never inherits
+    /// the previous folder's scroll offset, while reloading the
+    /// same folder after an edit keeps the place. The flat and
+    /// grouped grids track separately, so toggling Group mid-folder
+    /// doesn't lose (or repeat) the reset.
+    fn gallery_scroll_reset(&mut self, grouped: bool) -> bool {
+        let seen = if grouped { &mut self.gallery_grouped_scroll_seen } else { &mut self.gallery_scroll_seen };
+        let reset = seen.as_deref() != Some(self.folder.as_path());
+        *seen = Some(self.folder.clone());
+        reset
+    }
+
     /// Clicking the empty space right of the last breadcrumb chip (the
     /// person: "if you click to the right of the last chip, you get an
     /// editable path text that can be typed, copied, pasted") swaps the
@@ -4429,12 +4550,29 @@ impl ImageApp {
     }
 
     fn visible_indices(&self) -> Vec<usize> {
+        // Skin-tone search (`deep-skin` = brown-or-deep measured
+        // skin tone): the text match lets the word through, and
+        // this is the real test — the photo must hold a face
+        // whose stored tone band matches. One database query for
+        // the whole view, only while such a word is in the Search
+        // box; photos not yet scanned for faces have no tone
+        // stored and so do not match (the Filter menu entry starts
+        // that scan). The band names the skin tone visible in the
+        // photo, never anyone's race or nationality.
+        let tone_paths: Option<std::collections::HashSet<PathBuf>> =
+            self.filter.split_whitespace()
+                .find_map(|w| faces::skin_tone_bands_for_query_word(w))
+                .map(|bands| match &self.face_store {
+                    Some(arc) => arc.lock().map(|s| s.paths_with_skin_tones(bands)).unwrap_or_default(),
+                    None => std::collections::HashSet::new(),
+                });
         self.photos.iter().enumerate().filter(|(_, p)| {
             // Search: file name, the description text (sidecar or
             // embedded), and the quality words — `blurry`,
             // `blurry:8`, `subjectless`, `has-description` (see
             // descriptions::matches_query).
             descriptions::matches_query(&p.name, &p.description, p.blurry, p.subjectless, &self.filter)
+                && tone_paths.as_ref().map_or(true, |paths| paths.contains(&p.path))
                 && (self.ext_filter.is_empty() || p.ext == self.ext_filter)
                 // Face filter (design 11.6): only photos containing
                 // the chosen person, set from the People page.
@@ -6280,6 +6418,7 @@ impl ImageApp {
         if ui.button("New Folder").clicked() { self.create_new_folder(); ui.close_menu(); }
         ui.separator();
         if ui.button("Select All    Ctrl+A").clicked() { self.select_all(); ui.close_menu(); }
+        if ui.button("Auto Describe Folder...").clicked() { self.start_auto_describe_folder(); ui.close_menu(); }
         if ui.button("Refresh").clicked() { self.load_folder(); ui.close_menu(); }
     }
     fn select_all(&mut self) {
@@ -6477,6 +6616,50 @@ impl ImageApp {
         self.view_press_since = None; self.view_hold_saved = None; self.view_hold_pan = Vec2::ZERO;
     }
 
+    /// The top-row Slideshow switch: a true toggle. Turning it on
+    /// opens the current photo in the big View (from anywhere) and
+    /// starts stepping every few seconds; turning it off stops in
+    /// place. The switch itself shows the state (lit while on), so
+    /// a running slideshow is visible at a glance — including from
+    /// the folder view if the person steps back there mid-show.
+    fn toggle_slideshow(&mut self) {
+        if self.slideshow {
+            self.slideshow = false;
+        } else {
+            if self.mode != Mode::View {
+                if let Some(i) = self.current_photo() { self.open_in_view(i); }
+            }
+            self.slideshow = true;
+            self.slideshow_last = Instant::now();
+        }
+    }
+
+    /// How long each slide stays on screen (Settings > Slideshow).
+    fn slideshow_interval(&self) -> Duration {
+        Duration::from_secs(clamp_slideshow_secs(self.settings.slideshow_secs_per_slide))
+    }
+
+    /// Set seconds per slide (Settings screen / presets): clamped
+    /// to the offered range, remembered in settings.txt at once,
+    /// and the running show restarts its current slide's wait so
+    /// the new timing applies cleanly from the photo on screen.
+    fn set_slideshow_secs_per_slide(&mut self, secs: u64) {
+        let secs = clamp_slideshow_secs(secs);
+        if secs != self.settings.slideshow_secs_per_slide {
+            self.settings.slideshow_secs_per_slide = secs;
+            save_app_settings(&self.settings);
+        }
+        self.slideshow_last = Instant::now();
+    }
+
+    /// The top-row Description switch: the big View's caption strip
+    /// only, remembered in the saved settings. Off means the photo
+    /// fills the window with nothing laid over it.
+    fn set_view_description(&mut self, on: bool) {
+        self.settings.show_view_description = on;
+        save_app_settings(&self.settings);
+    }
+
     /// The blurry/subjectless badges to actually show for a photo,
     /// honouring Tools > Settings... (the switches only hide the
     /// nudge — scores, description text and quality-word search
@@ -6535,8 +6718,11 @@ impl ImageApp {
                     if ui.button("View Image    Enter").clicked() { if let Some(i) = self.current_photo() { self.open_in_view(i); } ui.close_menu(); }
                     if ui.button("Map").clicked() { self.mode = Mode::Map; ui.close_menu(); }
                     if ui.button("Timeline").clicked() { self.mode = Mode::Timeline; ui.close_menu(); }
-                    if ui.button(if self.face_pending_label().starts_with("People") && self.face_ui.pending_total > 0 { "People (face recognition)" } else { "People (face recognition)" }).clicked() { self.mode = Mode::People; ui.close_menu(); }
-                    if ui.button(if self.face_ui.faces_on { "Faces overlay: on" } else { "Faces overlay: off" }).clicked() { self.face_ui.faces_on = !self.face_ui.faces_on; ui.close_menu(); }
+                    if ui.button(if self.face_pending_label().starts_with("People") && self.face_ui.pending_total > 0 { "People (face recognition)" } else { "People (face recognition)" }).clicked() { self.go_to_people_all(); ui.close_menu(); }
+                    if ui.button(if self.slideshow { "✓ Slideshow: on" } else { "Slideshow: off" }).clicked() { self.toggle_slideshow(); ui.close_menu(); }
+                    if ui.button(format!("Slideshow Settings... ({} sec per slide)", clamp_slideshow_secs(self.settings.slideshow_secs_per_slide))).clicked() { self.show_settings = true; ui.close_menu(); }
+                    if ui.button(if self.faces_effective_on() { "✓ Faces: on" } else { "Faces: off" }).clicked() { let on = self.faces_effective_on(); self.set_faces_on(!on); ui.close_menu(); }
+                    if ui.button(if self.settings.show_view_description { "✓ Description: on" } else { "Description: off" }).clicked() { let d = self.settings.show_view_description; self.set_view_description(!d); ui.close_menu(); }
                     ui.separator();
                     if ui.button(if self.fullscreen { "Exit Full Screen" } else { "Full Screen    F" }).clicked() { self.fullscreen = !self.fullscreen; ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen)); ui.close_menu(); }
                     if ui.button("Fit to Window    Num *").clicked() { self.view_zoom_mode = ZoomMode::FitImage; self.view_zoom = None; self.view_pan = Vec2::ZERO; ui.close_menu(); }
@@ -6552,9 +6738,21 @@ impl ImageApp {
                     if ui.button("Flip Vertically").clicked() { self.flip_selected(false); ui.close_menu(); }
                     if ui.button("Resize...").clicked() { self.open_resize(); ui.close_menu(); }
                     if ui.button("Convert File Format...").clicked() { self.open_convert(false); ui.close_menu(); }
+                    ui.menu_button("Auto Describe", |ui| {
+                        if ui.button("Describe Folder...").clicked() { self.start_auto_describe_folder(); ui.close_menu(); }
+                        if ui.button("Describe This Photo...").clicked() {
+                            match self.current_photo().and_then(|i| self.photos.get(i)).map(|p| p.path.clone()) {
+                                Some(p) => self.start_auto_describe_photo(p),
+                                None => self.set_status("Open a photo first, then describe it".to_string()),
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Describe Settings...").clicked() { self.show_settings = true; ui.close_menu(); }
+                    });
                     ui.separator();
                     if ui.button("Cache Maintenance...").clicked() { self.show_cache_maintenance = true; self.cache_maint_msg.clear(); ui.close_menu(); }
-                    if ui.button("Face Recognition — People...").clicked() { self.mode = Mode::People; ui.close_menu(); }
+                    if ui.button("Face Recognition — People...").clicked() { self.go_to_people_all(); ui.close_menu(); }
                     if ui.button("Automation: CLI and MCP...").clicked() { self.show_automation = true; ui.close_menu(); }
                     ui.separator();
                     if ui.button("Settings...").clicked() { self.show_settings = true; ui.close_menu(); }
@@ -6582,27 +6780,40 @@ impl ImageApp {
         });
     }
 
+    /// One of the top-row switches (Slideshow / Faces /
+    /// Description): lit like the selected tab while on, plain
+    /// while off, with a tick so the state reads at a glance.
+    fn view_switch(&self, ui: &mut egui::Ui, on: bool, label: &str, hint: &str) -> egui::Response {
+        let text = if on { format!("✓ {label}") } else { label.to_string() };
+        let fill = if on { TAB_SEL } else { Color32::from_rgb(48, 48, 48) };
+        let btn = egui::Button::new(
+            RichText::new(text).color(if on { Color32::WHITE } else { TXT }).size(12.5).strong(),
+        ).fill(fill);
+        ui.add(btn).on_hover_text(hint.to_string())
+    }
+
     fn tab_row(&mut self, ctx: &Context) {
         egui::TopBottomPanel::top("tabbar").frame(egui::Frame::none().fill(BAR_BG)).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
-                ui.menu_button(RichText::new("Workspaces").color(TXT).size(12.5), |ui| {
-                    if ui.button("Manage workspace").clicked() { self.mode = Mode::Manage; ui.close_menu(); }
-                });
-                if ui.button(RichText::new("Import").color(TXT)).clicked() { if let Some(p) = rfd::FileDialog::new().pick_folder() { self.navigate_to(p); } }
-                ui.menu_button(RichText::new("Batch").color(TXT), |ui| {
-                    if ui.button("Convert File Format...").clicked() { self.open_convert(false); ui.close_menu(); }
-                    if ui.button("Rotate / Flip  Ctrl+J").clicked() { self.rotate_selected(true); ui.close_menu(); }
-                    if ui.button("Resize...  Ctrl+R").clicked() { self.open_resize(); ui.close_menu(); }
-                    if ui.button("Rename...").clicked() { self.open_batch_rename(); ui.close_menu(); }
-                });
-                if ui.button(RichText::new("Create").color(TXT)).clicked() { let t = self.target_paths(); self.duplicate_paths(t); }
-                if ui.button(RichText::new("Slideshow").color(TXT)).clicked() {
-                    if let Some(i) = self.current_photo() { self.open_in_view(i); }
-                    self.slideshow = true; self.slideshow_last = Instant::now();
+                // The old Workspaces / Import / Batch / Create / Send
+                // buttons are gone (they never made sense here, and
+                // Batch & friends are already in the Tools menu).
+                // In their place, three honest switches for the big
+                // View: Slideshow, Faces, Description — each lit
+                // while it is on, so its state shows at a glance.
+                let slideshow_hint = format!("Slideshow: show each photo for {} seconds in the big view, then move to the next. Click again to stop. Change the timing in Tools > Settings... > Slideshow.", clamp_slideshow_secs(self.settings.slideshow_secs_per_slide));
+                if self.view_switch(ui, self.slideshow, "Slideshow", &slideshow_hint).clicked() {
+                    self.toggle_slideshow();
                 }
-                if ui.button(RichText::new("Send").color(TXT)).clicked() { self.copy_to_folder(self.target_paths()); }
-                ui.label(RichText::new("»").color(MUTED));
+                let faces_on = self.faces_effective_on();
+                if self.view_switch(ui, faces_on, "Faces", "Faces: show face boxes on the photo in the big view. Click again to hide them.").clicked() {
+                    self.set_faces_on(!faces_on);
+                }
+                let desc_on = self.settings.show_view_description;
+                if self.view_switch(ui, desc_on, "Description", "Description: show the photo's description under the big view. Off keeps the photo clean.").clicked() {
+                    self.set_view_description(!desc_on);
+                }
                 // center tabs
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     // spacer handled by allocate below
@@ -6623,7 +6834,11 @@ impl ImageApp {
                     let btn = egui::Button::new(RichText::new(label).color(if sel { Color32::WHITE } else { TXT }).size(14.5).strong())
                         .fill(fill).min_size(Vec2::new(120.0, 26.0));
                     if ui.add(btn).clicked() {
-                        self.mode = m;
+                        // Clicking People always lands on the
+                        // all-people list, even when a person's page
+                        // is open — the way back, no hunting for a
+                        // small button (see go_to_people_all).
+                        if m == Mode::People { self.go_to_people_all(); } else { self.mode = m; }
                         if m == Mode::View { self.view_zoom_mode = ZoomMode::FitImage; self.view_zoom = None; }
                     }
                 }
@@ -7598,7 +7813,7 @@ impl ImageApp {
             if ui.button(RichText::new("↻").color(MUTED)).clicked() { self.load_folder(); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(165.0).hint_text("Search"))
-                    .on_hover_text("Search file names and descriptions. Quality words: blurry, blurry:8, subjectless, subjectless:8, has-description");
+                    .on_hover_text("Search file names and descriptions. Quality words: blurry, blurry:8, subjectless, subjectless:8, has-description. Skin-tone word: deep-skin (brown-or-deep skin tone on a detected face; scan the folder for faces first)");
             });
         });
         if let Some(p) = nav { self.navigate_to(p); }
@@ -7625,8 +7840,23 @@ impl ImageApp {
                     ("Subjectless (any score)", "subjectless"),
                     ("Subjectless 8+", "subjectless:8"),
                     ("Has a description", "has-description"),
+                    // Measured skin tone on a detected face, as
+                    // it appears in the photo — brown-or-deep —
+                    // never a race/nationality label (see
+                    // faces::skin_tone_bands_for_query_word).
+                    ("Brown/deep skin tone faces", "deep-skin"),
                 ] {
-                    if ui.selectable_label(self.filter == word, label).clicked() { self.filter = word.to_string(); ui.close_menu(); }
+                    if ui.selectable_label(self.filter == word, label).clicked() {
+                        self.filter = word.to_string();
+                        ui.close_menu();
+                        if word == "deep-skin" {
+                            // The search needs measured tones:
+                            // start the folder's face scan (in
+                            // the background) so unscanned photos
+                            // gain tones, and say so.
+                            self.face_scan_folder_for_skin_tone();
+                        }
+                    }
                 }
                 if ui.selectable_label(self.filter.is_empty(), "Clear search").clicked() { self.filter.clear(); ui.close_menu(); }
             });
@@ -7918,9 +8148,10 @@ impl ImageApp {
             if ui.button(RichText::new("Flip Horizontal").color(TXT).size(12.0)).clicked() { self.flip_selected(true); }
             if ui.button(RichText::new("Flip Vertical").color(TXT).size(12.0)).clicked() { self.flip_selected(false); }
             if ui.button(RichText::new("Resize...").color(TXT).size(12.0)).clicked() { self.open_resize(); }
-            if ui.button(RichText::new("Slideshow").color(TXT).size(12.0)).clicked() {
-                if let Some(i) = self.current_photo() { self.open_in_view(i); }
-                self.slideshow = true; self.slideshow_last = Instant::now();
+            if ui.button(RichText::new(if self.slideshow { "✓ Slideshow (on)" } else { "Slideshow" }).color(TXT).size(12.0))
+                .on_hover_text(format!("Slideshow: each photo stays for {} seconds (change in Tools > Settings... > Slideshow).", clamp_slideshow_secs(self.settings.slideshow_secs_per_slide)))
+                .clicked() {
+                self.toggle_slideshow();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new("Thumbnail size").color(MUTED).size(12.0));
@@ -8016,7 +8247,12 @@ impl ImageApp {
         // reserved height (blank space inside the scroll area,
         // above the toolbar) instead of shrinking to its rows and
         // leaving the leftover space outside — below the toolbar.
-        egui::ScrollArea::vertical().id_source("gallery_scroll").max_height(scroll_h).auto_shrink([false, false]).show_rows(ui, thumb_h + 4.0, rows, |ui, row_range| {
+        // A folder change starts at the top (the previous folder's
+        // offset used to carry over); a same-folder reload keeps it.
+        let scroll_reset = self.gallery_scroll_reset(false);
+        let mut gallery_sa = egui::ScrollArea::vertical().id_source("gallery_scroll").max_height(scroll_h).auto_shrink([false, false]);
+        if scroll_reset { gallery_sa = gallery_sa.vertical_scroll_offset(0.0); }
+        gallery_sa.show_rows(ui, thumb_h + 4.0, rows, |ui, row_range| {
             for r in row_range {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
@@ -8422,6 +8658,11 @@ impl ImageApp {
             ui.separator();
             if ui.button("Add to Image Basket    Ctrl+B").clicked() { self.add_selected_to_basket(); ui.close_menu(); }
             if ui.button("Remove from Image Basket    Alt+X").clicked() { self.remove_selected_from_basket(); ui.close_menu(); }
+            if ui.button("Auto Describe Photo...").clicked() {
+                let p = self.photos.get(idx).map(|ph| ph.path.clone());
+                ui.close_menu();
+                if let Some(p) = p { self.start_auto_describe_photo(p); }
+            }
             ui.separator();
             if ui.button("Rotate Right").clicked() { self.rotate_selected(true); ui.close_menu(); }
             if ui.button("Rotate Left").clicked() { self.rotate_selected(false); ui.close_menu(); }
@@ -8465,8 +8706,12 @@ impl ImageApp {
         // like the flat grid: a short grouped folder keeps its
         // blank space inside the scroll area (above the bottom
         // toolbar pinned by gallery()) instead of shrinking up
-        // under its last group.
-        egui::ScrollArea::vertical().id_source("gallery_grouped").max_height(max_h).auto_shrink([false, false]).show(ui, |ui| {
+        // under its last group. A folder change starts at the top,
+        // like the flat grid.
+        let scroll_reset = self.gallery_scroll_reset(true);
+        let mut gallery_sa = egui::ScrollArea::vertical().id_source("gallery_grouped").max_height(max_h).auto_shrink([false, false]);
+        if scroll_reset { gallery_sa = gallery_sa.vertical_scroll_offset(0.0); }
+        gallery_sa.show(ui, |ui| {
             if !folders.is_empty() {
                 ui.label(RichText::new("Folders").color(TXT).strong());
                 let mut fs = folders.to_vec();
@@ -8522,6 +8767,19 @@ impl ImageApp {
             return;
         }};
         let photo = self.photos[idx].clone();
+        // Drawing a missed-face box is a mouse drag on this same view:
+        // while it is on, the photo must sit completely still — no
+        // press-and-hold jump to 100%, no pan, no wheel/double-click/
+        // slideshow photo steps (all gated on `drawing_face` below).
+        // If a peek were somehow active when drawing starts, cancel it
+        // and restore the resting view right away.
+        let drawing_face = self.face_ui.add_face_mode;
+        if drawing_face {
+            self.view_press_since = None;
+            if let Some((saved_zoom, saved_pan, saved_mode)) = self.view_hold_saved.take() {
+                self.view_zoom = saved_zoom; self.view_pan = saved_pan; self.view_zoom_mode = saved_mode;
+            }
+        }
         // background
         let avail = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
@@ -8563,11 +8821,11 @@ impl ImageApp {
             // view_mode (after the caption strip), when the view's
             // own painter borrow has ended.
             face_img_rect = Some(img_rect);
-            // nav hint arrows
-            if ui.available_width() > 300.0 {
-                painter.text(egui::pos2(rect.left() + 20.0, rect.center().y), Align2::CENTER_CENTER, "‹", FontId::proportional(34.0), MUTED);
-                painter.text(egui::pos2(rect.right() - 20.0, rect.center().y), Align2::CENTER_CENTER, "›", FontId::proportional(34.0), MUTED);
-            }
+            // No ‹ › arrows over the photo (the person: they get in
+            // the way of viewing a large image). Previous/next are
+            // the arrow keys, the mouse wheel, and the right-click
+            // menu — all discoverable without painting over the
+            // picture.
             // The scale lives in the bottom status bar (as in the
             // person's pictures), not floating over the photo. The
             // bottom bar is drawn before this panel, so it picks this
@@ -8575,7 +8833,7 @@ impl ImageApp {
             self.view_scale_pct = view_percent(zoom);
             if holding {
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            } else if resp.hovered() {
+            } else if resp.hovered() && !drawing_face {
                 ctx.set_cursor_icon(egui::CursorIcon::ZoomIn);
             }
 
@@ -8586,8 +8844,11 @@ impl ImageApp {
             let pointer_down = resp.is_pointer_button_down_on();
             if pointer_down && self.view_hold_saved.is_none() {
                 match self.view_press_since {
-                    None => { self.view_press_since = Some(Instant::now()); }
-                    Some(since) if since.elapsed() >= Duration::from_millis(150) => {
+                    // Never even start the peek timer while drawing a
+                    // face box: that drag is a hold too, and the peek
+                    // jumping to 100% mid-draw was the reported bug.
+                    None => { if !drawing_face { self.view_press_since = Some(Instant::now()); } }
+                    Some(since) if hold_peek_due(drawing_face, Some(since.elapsed())) => {
                         if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                             self.view_hold_saved = Some((self.view_zoom, self.view_pan, self.view_zoom_mode));
                             self.view_hold_pan = clamp_pan(
@@ -8612,8 +8873,10 @@ impl ImageApp {
         // Description caption strip along the bottom of the big
         // view: the quality badges, then the photo's description
         // (Bulk-Photo-Descriptor sidecar when there is one) wrapped
-        // to three lines. It stays out of the way of the ‹ › hints.
-        {
+        // to three lines. Only when the Description switch at the
+        // top is on (off by default): with it off, nothing is laid
+        // over the photo at all.
+        if self.settings.show_view_description {
             let badges = self.visible_quality_badges(&photo);
             let body_flat: String = clean_description(&photo)
                 .split_whitespace()
@@ -8682,11 +8945,14 @@ impl ImageApp {
         }
         // Dragging pans: the temporary 100% hold view first (its pan is
         // discarded on release), otherwise an explicit wheel zoom.
-        if resp.dragged() {
+        // Never while drawing a face box — that drag must leave the
+        // photo exactly where it is (at a custom zoom, panning here
+        // would drag the image along with the box being drawn).
+        if resp.dragged() && !drawing_face {
             if self.view_hold_saved.is_some() { self.view_hold_pan += resp.drag_delta(); }
             else if self.view_zoom.is_some() { self.view_pan += resp.drag_delta(); }
         }
-        if resp.double_clicked() {
+        if resp.double_clicked() && !drawing_face {
             self.view_press_since = None; self.view_hold_saved = None; self.view_hold_pan = Vec2::ZERO;
             self.mode = Mode::Manage;
         }
@@ -8695,14 +8961,14 @@ impl ImageApp {
         // Zooming is the Num-pad keys and the Zoom menu. A half-finished
         // wheel gesture is forgotten when the pointer leaves the photo.
         let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
-        if resp.hovered() && scroll.abs() > 0.01 && self.view_hold_saved.is_none() {
+        if resp.hovered() && scroll.abs() > 0.01 && self.view_hold_saved.is_none() && !drawing_face {
             let (steps, remaining) = wheel_step(self.view_wheel_acc, scroll);
             self.view_wheel_acc = remaining;
             if steps != 0 {
                 let dir = if steps > 0 { 1isize } else { -1isize };
                 for _ in 0..steps.unsigned_abs() { self.step_photo(dir); }
             }
-        } else if !resp.hovered() {
+        } else if !resp.hovered() || drawing_face {
             self.view_wheel_acc = 0.0;
         }
         let _ = effective_zoom;
@@ -8733,13 +8999,37 @@ impl ImageApp {
             ui.separator();
             if ui.button("Previous Image").clicked() { self.step_photo(-1); ui.close_menu(); }
             if ui.button("Next Image").clicked() { self.step_photo(1); ui.close_menu(); }
-            if ui.button(if self.slideshow { "Stop Slideshow" } else { "Slideshow" }).clicked() { self.slideshow = !self.slideshow; self.slideshow_last = Instant::now(); ui.close_menu(); }
+            if ui.button(format!("{}Slideshow ({} sec per slide)", if self.slideshow { "✓ " } else { "" }, clamp_slideshow_secs(self.settings.slideshow_secs_per_slide))).clicked() { self.toggle_slideshow(); ui.close_menu(); }
+            if ui.button("Slideshow Settings...").clicked() { self.show_settings = true; ui.close_menu(); }
             ui.separator();
-            if ui.button(if self.face_ui.faces_on { "✓ Faces (on)" } else { "Faces" }).clicked() { self.face_ui.faces_on = !self.face_ui.faces_on; if self.face_ui.faces_on { self.face_ui.show_unrecognised = true; } ui.close_menu(); }
-            if ui.button("People (face recognition)...").clicked() { self.mode = Mode::People; ui.close_menu(); }
+            // The same three switches as the top row, plus the two
+            // faces helpers that used to sit in the floating
+            // toolbar over the photo.
+            let faces_on = self.faces_effective_on();
+            if ui.button(if faces_on { "✓ Faces (on)" } else { "Faces" }).clicked() { self.set_faces_on(!faces_on); ui.close_menu(); }
+            if faces_on {
+                let unrec = self.face_ui.show_unrecognised;
+                if ui.button(format!("{}Show unrecognised faces", if unrec { "✓ " } else { "  " })).clicked() { self.face_ui.show_unrecognised = !unrec; ui.close_menu(); }
+                // The same actions as the face picker in the window
+                // (top-left of the big View, while Faces is on):
+                // scan again, or draw a rect for a missed face.
+                if ui.button("Scan this photo for faces").clicked() { let p = photo.clone(); ui.close_menu(); self.face_scan_photo(&p, true); }
+                if ui.button("Scan folder for faces").clicked() { ui.close_menu(); if self.face_ui.index_rx.is_none() { self.face_index_current_folder(); } }
+                let drawing = self.face_ui.add_face_mode;
+                if ui.button(if drawing { "Stop drawing a face" } else { "Add a missed face..." }).clicked() {
+                    self.face_toggle_draw_mode();
+                    ui.close_menu();
+                }
+            }
+            {
+                let d = self.settings.show_view_description;
+                if ui.button(format!("{}Description", if d { "✓ " } else { "  " })).clicked() { self.set_view_description(!d); ui.close_menu(); }
+            }
+            if ui.button("People (face recognition)...").clicked() { self.go_to_people_all(); ui.close_menu(); }
             ui.separator();
             if ui.button("Add to Image Basket    Ctrl+B").clicked() { self.add_selected_to_basket(); ui.close_menu(); }
             if ui.button("Remove from Image Basket    Alt+X").clicked() { self.remove_selected_from_basket(); ui.close_menu(); }
+            if ui.button("Auto Describe Photo...").clicked() { let p = photo.path.clone(); ui.close_menu(); self.start_auto_describe_photo(p); }
             ui.separator();
             if ui.button("Rotate Right").clicked() { self.rotate_selected(true); ui.close_menu(); }
             if ui.button("Flip Horizontally").clicked() { self.flip_selected(true); ui.close_menu(); }
@@ -8763,16 +9053,19 @@ impl ImageApp {
         // No in-view button strip: as in the person's pictures the
         // photo fills the window down to the bottom status bar (which
         // carries position, format, size, dimensions, date, scale and
-        // load time). Prev/Next are the ‹ › hints, arrow keys and the
-        // right-click menu; Enter/Esc or double-click returns to the
-        // folder view.
+        // load time). Prev/Next are the arrow keys, the mouse wheel
+        // and the right-click menu (no arrows painted over the
+        // photo any more); Enter/Esc or double-click returns to
+        // the folder view.
         if let Some(ir) = face_img_rect {
             // Face boxes over the photo (faces.rs, design 11.1):
             // confirmed / suggested / unknown styling, click a box
             // to name or confirm it in the strip below-left.
             self.face_overlay(ui, ctx, rect, ir, &photo);
         }
-        if self.slideshow && self.slideshow_last.elapsed().as_secs() >= 3 {
+        // Never step to the next photo mid-draw either: the box being
+        // dragged is measured against this photo's rect.
+        if !drawing_face && self.slideshow && slideshow_due(self.slideshow_last.elapsed(), self.settings.slideshow_secs_per_slide) {
             self.slideshow_last = Instant::now();
             self.step_photo(1);
         }
@@ -9744,7 +10037,264 @@ impl ImageApp {
         }
     }
 
+    // ---- Auto Describe (autodescribe.rs) ----
+    // Folder runs recognise faces first, then describe (2 steps
+    // per photo, skipping photos that already have a description);
+    // single-photo runs read the faces already recognised and ask
+    // before replacing an existing description. The work itself
+    // is on the worker thread; here we start it, fold in its
+    // events, and paint the modal progress box with its Cancel.
+    fn describe_item_for(&self, path: &Path) -> autodescribe::DescribeItem {
+        let (taken, modified) = self.photos.iter().find(|p| p.path == path)
+            .map(|p| (p.taken, p.modified))
+            .unwrap_or((0, 0));
+        autodescribe::DescribeItem {
+            path: path.to_path_buf(),
+            capture_secs: if taken > 0 { Some(taken as i64) } else { None },
+            date_reliable: taken > 0 && taken != modified,
+        }
+    }
+    fn describe_busy(&self) -> bool {
+        self.describe_rx.is_some() || self.op_job.is_some() || self.convert_rx.is_some()
+    }
+    fn spawn_auto_describe(&mut self, items: Vec<autodescribe::DescribeItem>, recognize_faces: bool, overwrite: bool) -> bool {
+        if self.describe_busy() {
+            let running = if self.describe_rx.is_some() { "Auto Describe" } else { "the current operation" };
+            self.set_status(format!("Please wait for {running} to finish first"));
+            return false;
+        }
+        if items.is_empty() {
+            self.set_status("No photos to describe here yet.".to_string());
+            return false;
+        }
+        let face_settings = match &self.face_store {
+            Some(s) => s.lock().map(|g| g.settings()).unwrap_or_default(),
+            None => faces::FaceSettings::default(),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let current = items[0].path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        self.describe_rx = Some(autodescribe::spawn_describe(
+            self.face_ui.db_path.clone(),
+            face_settings,
+            self.settings.describe.clone(),
+            items.clone(),
+            recognize_faces,
+            overwrite,
+            cancel.clone(),
+        ));
+        self.describe_cancel = Some(cancel);
+        self.describe_ui = Some(autodescribe::DescribeProgress::new(items.len() * 2, current));
+        true
+    }
+    /// Tools → Auto Describe → Describe Folder: every photo in the
+    /// open folder that has no description yet.
+    pub fn start_auto_describe_folder(&mut self) {
+        if self.describe_busy() {
+            self.set_status("Please wait for the current operation to finish first".to_string());
+            return;
+        }
+        let paths: Vec<PathBuf> = self.photos.iter().map(|p| p.path.clone()).collect();
+        let todo = autodescribe::undescribed(&paths);
+        if todo.is_empty() {
+            if self.photos.is_empty() {
+                self.set_status("No photos in this folder to describe.".to_string());
+            } else {
+                self.set_status(format!("Every photo in this folder already has a description ({} photos) — nothing to do.", self.photos.len()));
+            }
+            return;
+        }
+        let items: Vec<autodescribe::DescribeItem> = todo.iter().map(|p| self.describe_item_for(p)).collect();
+        self.spawn_auto_describe(items, true, false);
+    }
+    /// A single photo (the big View's menu, or a thumbnail's):
+    /// faces are read as already recognised; an existing
+    /// description asks first (`describe_replace_for`).
+    pub fn start_auto_describe_photo(&mut self, path: PathBuf) {
+        if self.describe_busy() {
+            self.set_status("Please wait for the current operation to finish first".to_string());
+            return;
+        }
+        if descriptions::find_sidecar(&path).is_some() {
+            self.describe_replace_for = Some(path);
+            return;
+        }
+        let item = self.describe_item_for(&path);
+        self.spawn_auto_describe(vec![item], false, false);
+    }
+    fn start_auto_describe_photo_replace(&mut self, path: PathBuf) {
+        let item = self.describe_item_for(&path);
+        self.spawn_auto_describe(vec![item], false, true);
+    }
+    /// Fold the worker's events into the modal (called each frame
+    /// from update, like the convert worker poll).
+    pub fn poll_auto_describe(&mut self, ctx: &Context) {
+        let Some(rx) = self.describe_rx.take() else { return };
+        let mut finished: Option<autodescribe::DescribeEvent> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(autodescribe::DescribeEvent::Progress { done_steps, total_steps, current, stage, detail, described, skipped, failed, last_error }) => {
+                    if let Some(p) = &mut self.describe_ui {
+                        p.done_steps = done_steps;
+                        p.total_steps = total_steps.max(1);
+                        p.current = current;
+                        if !stage.is_empty() {
+                            p.stage = stage;
+                        }
+                        if !detail.is_empty() {
+                            p.detail = detail;
+                        }
+                        p.described = described;
+                        p.skipped = skipped;
+                        p.failed = failed;
+                        if !last_error.is_empty() {
+                            p.last_error = last_error;
+                        }
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                Ok(ev @ autodescribe::DescribeEvent::Finished { .. }) => {
+                    finished = Some(ev);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished = Some(autodescribe::DescribeEvent::Finished {
+                        described: 0,
+                        skipped: 0,
+                        failed: 0,
+                        cancelled: false,
+                        last_error: "the describe worker stopped unexpectedly".to_string(),
+                    });
+                    break;
+                }
+            }
+        }
+        if let Some(autodescribe::DescribeEvent::Finished { described, skipped, failed, cancelled, last_error }) = finished {
+            self.describe_cancel = None;
+            let summary = if cancelled {
+                format!("Auto Describe cancelled — {described} described, {skipped} already had one, {failed} failed.")
+            } else if failed > 0 && described == 0 && skipped == 0 {
+                format!("Auto Describe could not describe any photo ({failed} failed).")
+            } else {
+                format!("Auto Describe finished — {described} described, {skipped} already had a description, {failed} failed.")
+            };
+            if let Some(p) = &mut self.describe_ui {
+                p.described = described;
+                p.skipped = skipped;
+                p.failed = failed;
+                p.last_error = last_error;
+                p.finished = Some(summary.clone());
+                p.done_steps = p.total_steps;
+            }
+            // Ingest: the descriptions live in the sidecar files the
+            // worker wrote (and in them alone, by design, so they
+            // survive a lost database); reloading the folder picks
+            // them up by their new stamps. Refresh the people pages
+            // too — the folder run may have stored new faces.
+            self.face_refresh();
+            let before = self.selected_paths();
+            self.reload_keep_selection(before);
+            self.set_status(summary);
+            ctx.request_repaint();
+        } else {
+            self.describe_rx = Some(rx);
+        }
+    }
+    /// The modal progress box: dimmed screen behind, step count
+    /// (2 per photo), the photo and stage in hand, and Cancel
+    /// while the worker runs. Cancel takes effect after the
+    /// photo in hand (its description is kept).
+    fn auto_describe_window(&mut self, ctx: &Context) {
+        // The "replace?" question for a single-photo run.
+        if let Some(path) = self.describe_replace_for.clone() {
+            let mut replace = false;
+            let mut keep = false;
+            egui::Window::new("Replace description?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_min_width(360.0);
+                    ui.label(RichText::new(format!("{} already has a description beside it.", path.file_name().unwrap_or_default().to_string_lossy())).color(TXT));
+                    ui.label(RichText::new("Describe it again and replace that text file?").color(TXT));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Replace description").clicked() { replace = true; }
+                        if ui.button("Keep the existing one").clicked() { keep = true; }
+                    });
+                });
+            if replace {
+                self.describe_replace_for = None;
+                self.start_auto_describe_photo_replace(path);
+            } else if keep {
+                self.describe_replace_for = None;
+            }
+        }
+        let Some(p) = self.describe_ui.clone() else { return };
+        ctx.request_repaint_after(Duration::from_millis(80));
+        // Dim everything behind: the modal owns the screen while
+        // it is up (the progress box itself is drawn over it).
+        let screen = ctx.screen_rect();
+        let mut cancel = false;
+        let mut close = false;
+        egui::Area::new(egui::Id::new("describe_modal_dim"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.interact(screen, egui::Id::new("describe_modal_block"), Sense::click_and_drag());
+                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(110));
+            });
+        egui::Area::new(egui::Id::new("describe_progress_box"))
+            .fixed_pos(screen.center() - Vec2::new(195.0, 105.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::window(&ctx.style()).show(ui, |ui| {
+                    ui.set_width(390.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("Auto Describe").color(TXT).size(14.0).strong());
+                    });
+                    ui.add_space(4.0);
+                    if let Some(msg) = &p.finished {
+                        ui.label(RichText::new(msg).color(TXT).size(12.5));
+                    } else {
+                        ui.label(RichText::new(format!("{} — {}", p.stage, shorten(&p.current, 42))).color(TXT).size(12.5));
+                        if !p.detail.is_empty() {
+                            ui.label(RichText::new(&p.detail).color(MUTED).size(11.5));
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.add(egui::ProgressBar::new(p.fraction()).show_percentage().desired_width(366.0));
+                    ui.label(RichText::new(format!("Step {} of {} (2 per photo) · described {} · skipped {} · failed {}", p.done_steps.min(p.total_steps), p.total_steps, p.described, p.skipped, p.failed)).color(MUTED).size(11.5));
+                    if !p.last_error.is_empty() {
+                        ui.label(RichText::new(shorten(&p.last_error, 110)).color(Color32::from_rgb(230, 130, 110)).size(11.0));
+                    }
+                    ui.add_space(6.0);
+                    if p.finished.is_some() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                            if ui.button("Close").clicked() { close = true; }
+                        });
+                    } else if p.cancel_requested {
+                        ui.label(RichText::new("Cancelling after the photo in hand…").color(MUTED).size(12.0));
+                    } else if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            if let Some(flag) = &self.describe_cancel {
+                flag.store(true, Ordering::Relaxed);
+            }
+            if let Some(p) = &mut self.describe_ui {
+                p.cancel_requested = true;
+            }
+        }
+        if close {
+            self.describe_ui = None;
+        }
+    }
+
     fn dialogs(&mut self, ctx: &Context) {
+        self.auto_describe_window(ctx);
         if self.show_settings {
             // Settings: the blurry/subjectless nudges. Each tick
             // saves at once (remembered in settings.txt), so the
@@ -9763,7 +10313,72 @@ impl ImageApp {
                     if ui.checkbox(&mut self.settings.show_blurry_nudges, "Show Blurry badges").changed() { changed = true; }
                     if ui.checkbox(&mut self.settings.show_subjectless_nudges, "Show Subjectless badges").changed() { changed = true; }
                     ui.add_space(4.0);
+                    ui.label(RichText::new("Big photo view").strong().color(TXT));
+                    if ui.checkbox(&mut self.settings.show_view_description, "Show the photo's description in the big view").changed() { changed = true; }
+                    ui.label(RichText::new("This is the same switch as Description at the top. Off (the default) keeps the big photo completely clear.").size(11.5).color(MUTED));
+                    ui.add_space(4.0);
                     ui.label(RichText::new("Hiding a badge hides only the nudge: the description text, the scores, and searching for “blurry” or “subjectless” still work.").size(11.5).color(MUTED));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Slideshow").strong().color(TXT));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("How long each photo stays on screen when the Slideshow switch (top of the window) is on.").color(MUTED));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Seconds per slide").color(TXT).size(12.5));
+                        if ui.add(egui::DragValue::new(&mut self.settings.slideshow_secs_per_slide)
+                            .clamp_range(SLIDESHOW_SECS_MIN..=SLIDESHOW_SECS_MAX)
+                            .suffix(" sec")
+                            .speed(0.5))
+                            .changed()
+                        {
+                            self.settings.slideshow_secs_per_slide = clamp_slideshow_secs(self.settings.slideshow_secs_per_slide);
+                            self.slideshow_last = Instant::now();
+                            changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Quick choices:").color(MUTED).size(12.0));
+                        for secs in [2u64, 3, 5, 10, 30, 60] {
+                            let on = clamp_slideshow_secs(self.settings.slideshow_secs_per_slide) == secs;
+                            let label = if on { format!("✓ {secs} sec") } else { format!("{secs} sec") };
+                            if ui.selectable_label(on, label).clicked() {
+                                self.settings.slideshow_secs_per_slide = secs;
+                                self.slideshow_last = Instant::now();
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.label(RichText::new("The choice is remembered for next time. Changing it while a slideshow is running applies from the photo on screen.").size(11.5).color(MUTED));
+                    ui.separator();
+                    // ---- Auto Describe service ----
+                    ui.label(RichText::new("Auto Describe (Tools menu, Auto Describe)").strong().color(TXT));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Describing uses a vision model: local Ollama on this computer, or an OpenAI-compatible service. The photo and the recognised face names (with their boxes) are sent to whichever address is set here — with Ollama nothing leaves this computer.").color(MUTED));
+                    ui.add_space(4.0);
+                    let d = &mut self.settings.describe;
+                    if ui.radio_value(&mut d.openai, false, "Ollama — local, on this computer").changed() { changed = true; }
+                    if ui.radio_value(&mut d.openai, true, "OpenAI-compatible service (OpenAI, OpenRouter, a local server, …)").changed() { changed = true; }
+                    ui.add_space(4.0);
+                    if d.openai {
+                        ui.label(RichText::new("Service address").color(TXT).size(12.0));
+                        if ui.add(egui::TextEdit::singleline(&mut d.openai_url).desired_width(400.0)).changed() { changed = true; }
+                        ui.label(RichText::new("Model name").color(TXT).size(12.0));
+                        if ui.add(egui::TextEdit::singleline(&mut d.openai_model).desired_width(240.0)).changed() { changed = true; }
+                        ui.label(RichText::new("API key (blank = the OPENAI_API_KEY environment variable)").color(TXT).size(12.0));
+                        if ui.add(egui::TextEdit::singleline(&mut d.openai_key).password(true).desired_width(400.0)).changed() { changed = true; }
+                        ui.label(RichText::new("The key is kept in this app's settings file on this computer, in plain text.").size(11.0).color(MUTED));
+                    } else {
+                        ui.label(RichText::new("Ollama address").color(TXT).size(12.0));
+                        if ui.add(egui::TextEdit::singleline(&mut d.ollama_url).desired_width(400.0)).changed() { changed = true; }
+                        ui.label(RichText::new("Model name (a vision model that follows the face names, e.g. gemma4:e4b)").color(TXT).size(12.0));
+                        if ui.add(egui::TextEdit::singleline(&mut d.ollama_model).desired_width(240.0)).changed() { changed = true; }
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Wait up to (seconds) per photo").color(TXT).size(12.0));
+                        if ui.add(egui::DragValue::new(&mut d.timeout_secs).clamp_range(10..=3600)).changed() { changed = true; }
+                    });
+                    ui.label(RichText::new("A local model can take several seconds per photo. Descriptions are written beside each photo as a .txt file, even if the settings here are later lost.").size(11.5).color(MUTED));
                     ui.separator();
                     if ui.button("Close").clicked() { close_settings = true; }
                 });
@@ -12090,6 +12705,8 @@ impl eframe::App for ImageApp {
         // Background convert worker: fold in its progress/finish
         // events so the box paints while it encodes.
         self.poll_convert_worker();
+        // Auto Describe worker: fold in progress/finish (autodescribe.rs).
+        self.poll_auto_describe(ctx);
         // Face indexing worker: fold in progress/finish (faces.rs).
         self.face_poll(ctx);
         self.publish_control_snapshot();
@@ -12102,7 +12719,7 @@ impl eframe::App for ImageApp {
         // decoded the first file before the launching menu could be
         // seen dismissed or the progress box centred. Here we only
         // keep the frames coming while a job/box is alive.
-        if self.op_job.is_some() || self.op_progress.is_some() || self.convert_rx.is_some() {
+        if self.op_job.is_some() || self.op_progress.is_some() || self.convert_rx.is_some() || self.describe_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.handle_keys(ctx);
@@ -12189,7 +12806,7 @@ impl eframe::App for ImageApp {
         // progress box included) fully drawn — may a job touch its
         // first file, and only if it is not brand-new this frame.
         self.step_op_job_after_paint();
-        if self.op_job.is_some() || self.op_progress.is_some() || self.convert_rx.is_some() {
+        if self.op_job.is_some() || self.op_progress.is_some() || self.convert_rx.is_some() || self.describe_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
@@ -13325,6 +13942,19 @@ fn main() -> Result<(), eframe::Error> {
         }
         return Ok(());
     }
+    // `--faces-check <photo>` times the face search on one photo and
+    // prints plain numbers (stage times, boxes found) without showing
+    // the photo — for answering "that took 20 seconds and found
+    // nothing" reports with measurements.
+    if let Some(pos) = args.iter().position(|a| a == "--faces-check") {
+        match args.get(pos + 1) {
+            Some(p) => match faces::faces_check(Path::new(p)) {
+                Ok(report) => { print!("{report}"); return Ok(()); }
+                Err(m) => { eprintln!("{m}"); std::process::exit(1); }
+            },
+            None => { eprintln!("--faces-check needs a photo path"); std::process::exit(2); }
+        }
+    }
     // ArtCraft-style automation comes first: `--cli …`, a `*-cli`
     // binary name, or a known subcommand runs headlessly (CLI / MCP /
     // batch / run) and exits; anything else opens the window as usual.
@@ -13375,6 +14005,7 @@ fn main() -> Result<(), eframe::Error> {
     // (Paste / New Folder…) with a copied photo on the internal
     // clipboard, so it can be photographed for checking.
     let mut start_blank_menu = false;
+    let mut start_describe_demo = false;
     // --drag-copy-demo / --drag-move-demo stage a folder drag in
     // progress (Ctrl copy / plain move) over the first subfolder, so
     // the Copy [+] cursor and the Move cursor can be photographed.
@@ -13412,6 +14043,9 @@ fn main() -> Result<(), eframe::Error> {
     // --descriptions-view is the same demo opening the first
     // described photo in the big View (caption strip check).
     let mut start_descriptions_view = false;
+    // --view-description-on stages the big View with the Description
+    // switch on (this run only), so both states can be photographed.
+    let mut start_view_description_on = false;
     // --settings-demo opens the Settings screen for checking;
     // --descriptions-demo-nudges-off is the described-photos demo
     // with both quality nudges switched off (this run only — the
@@ -13424,6 +14058,18 @@ fn main() -> Result<(), eframe::Error> {
     // queue and the coverage timeline can be seen working.
     let mut start_faces_demo = false;
     let mut start_faces_person_demo = false;
+    // --faces-picker-demo stages the big View with Faces on (and
+    // draw-a-rect mode on) over a demo portrait, so the in-window
+    // face picker (Scan / Draw a rect) can be photographed.
+    let mut start_faces_picker_demo = false;
+    // --faces-dismiss-demo is the picker demo with a face selected
+    // instead: the selected-face panel (bottom) and picker bar
+    // (top) both on screen, each with its ✕ Dismiss button.
+    let mut start_faces_dismiss_demo = false;
+    // --faces-delete-demo (alias --faces-remove-demo) is the People
+    // list with one person's Remove confirmation open (every card
+    // shows its Remove button), so the list removal can be photographed.
+    let mut start_faces_delete_demo = false;
     let mut control_requested = false;
     let mut control_port: u16 = 8791;
     let mut i = 1;
@@ -13468,6 +14114,8 @@ fn main() -> Result<(), eframe::Error> {
             start_progress_demo = true;
         } else if args[i] == "--blank-menu" {
             start_blank_menu = true;
+        } else if args[i] == "--describe-demo" {
+            start_describe_demo = true;
         } else if args[i] == "--drag-copy-demo" {
             start_drag_demo = Some(true);
         } else if args[i] == "--drag-move-demo" {
@@ -13504,6 +14152,8 @@ fn main() -> Result<(), eframe::Error> {
         } else if args[i] == "--descriptions-view" {
             start_descriptions_demo = true;
             start_descriptions_view = true;
+        } else if args[i] == "--view-description-on" {
+            start_view_description_on = true;
         } else if args[i] == "--settings-demo" {
             start_settings_demo = true;
         } else if args[i] == "--faces-demo" {
@@ -13512,6 +14162,16 @@ fn main() -> Result<(), eframe::Error> {
         } else if args[i] == "--faces-person-demo" {
             start_faces_demo = true;
             start_faces_person_demo = true;
+            initial_mode = Some(Mode::People);
+        } else if args[i] == "--faces-picker-demo" {
+            start_faces_picker_demo = true;
+            initial_mode = Some(Mode::View);
+        } else if args[i] == "--faces-dismiss-demo" {
+            start_faces_dismiss_demo = true;
+            initial_mode = Some(Mode::View);
+        } else if args[i] == "--faces-delete-demo" || args[i] == "--faces-remove-demo" {
+            start_faces_demo = true;
+            start_faces_delete_demo = true;
             initial_mode = Some(Mode::People);
         } else if args[i] == "--descriptions-demo-nudges-off" {
             start_descriptions_demo = true;
@@ -13556,7 +14216,8 @@ fn main() -> Result<(), eframe::Error> {
     let mut viewport = ViewportBuilder::default()
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([900.0, 600.0])
-        .with_active(!has_shot);
+        .with_active(!has_shot)
+        .with_icon(app_icon());
     #[cfg(target_os = "windows")]
     if has_shot { viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom); }
     let options = NativeOptions { viewport, ..Default::default() };
@@ -13583,11 +14244,72 @@ fn main() -> Result<(), eframe::Error> {
             app.mode = Mode::People;
             app.face_demo_seed(&demo);
             if start_faces_person_demo {
-                if let Some(s) = app.face_ui.summaries.iter().find(|s| s.person.name.starts_with("Maya")) {
+                // Land on the Maya who actually holds faces (the
+                // real database may also contain empty namesakes),
+                // so the Gallery tiles — Open / Remove / Move… /
+                // Flag low quality — are on screen for the photo.
+                if let Some(s) = app.face_ui.summaries.iter()
+                    .filter(|s| s.person.name.starts_with("Maya"))
+                    .max_by_key(|s| s.confirmed)
+                    .or_else(|| app.face_ui.summaries.iter().max_by_key(|s| s.confirmed)) {
                     app.face_ui.selected_person = Some(s.person.id);
                     app.face_ui.edit_for = None;
                 }
             }
+            if start_faces_delete_demo {
+                // People list (every card has Remove) with the
+                // confirmation open on the Maya who actually holds
+                // faces, so the "removes their face rects" wording
+                // is on screen. Nothing is deleted by staging this.
+                if let Some(s) = app.face_ui.summaries.iter()
+                    .filter(|s| s.person.name.starts_with("Maya"))
+                    .max_by_key(|s| s.confirmed)
+                    .or_else(|| app.face_ui.summaries.iter().max_by_key(|s| s.confirmed)) {
+                    app.face_ui.delete_person_confirm_for = Some(s.person.id);
+                    // Bring that card (and its open confirmation)
+                    // to the top of the list for the photograph.
+                    app.face_ui.search = "Maya".to_string();
+                    app.face_ui.sort_mode = 1; // most confirmed first
+                }
+            }
+        }
+        if start_faces_picker_demo {
+            // Big View, Faces on, draw-a-rect on: the demo portrait
+            // with a recognised face, and the in-window picker
+            // (Scan this photo / Scan folder / Stop drawing) on top.
+            let demo = faces::stage_faces_demo();
+            app.navigate_to(demo.clone());
+            app.face_demo_seed(&demo);
+            app.set_faces_on(true);
+            app.face_ui.selected_face = None;
+            if let Some(i) = app.photos.iter().position(|p| p.name.contains("maya_age8")) {
+                app.open_in_view(i);
+            } else if !app.photos.is_empty() {
+                app.open_in_view(0);
+            }
+            app.face_set_draw_mode(true);
+        }
+        if start_faces_dismiss_demo {
+            // Big View, Faces on, one face selected: the face
+            // naming panel at the bottom (with its ✕ Dismiss at
+            // top-right) and the picker bar at the top (with its
+            // own ✕ Dismiss), as in attachments/picture-77.png.
+            let demo = faces::stage_faces_demo();
+            app.navigate_to(demo.clone());
+            app.face_demo_seed(&demo);
+            app.set_faces_on(true);
+            if let Some(i) = app.photos.iter().position(|p| p.name.contains("maya_age8")) {
+                app.open_in_view(i);
+            } else if !app.photos.is_empty() {
+                app.open_in_view(0);
+            }
+            if let Some(path) = app.current_photo().and_then(|i| app.photos.get(i)).map(|p| p.path.clone()) {
+                let faces = app.face_visible_list(&path);
+                if let Some(f) = faces.first() {
+                    app.face_ui.selected_face = Some(f.id);
+                }
+            }
+            app.face_ui.name_entry = "ma".to_string();
         }
         if start_settings_demo {
             app.show_settings = true;
@@ -13596,6 +14318,9 @@ fn main() -> Result<(), eframe::Error> {
             // Screenshot staging only: in-memory, never saved.
             app.settings.show_blurry_nudges = false;
             app.settings.show_subjectless_nudges = false;
+        }
+        if start_view_description_on {
+            app.settings.show_view_description = true;
         }
         if start_descriptions_demo {
             let demo = stage_descriptions_demo();
@@ -13639,6 +14364,18 @@ fn main() -> Result<(), eframe::Error> {
         if start_blank_menu {
             if let Some(p) = app.photos.first() { app.clip_paths = vec![p.path.clone()]; app.clip_cut = false; }
             app.blank_menu_demo = true;
+        }
+        if start_describe_demo {
+            // Stage the Auto Describe modal mid-run for a screenshot:
+            // no worker, just the progress state it would paint.
+            let first = app.photos.first().map(|p| p.name.clone()).unwrap_or_else(|| "IMG_0001.jpg".to_string());
+            let mut p = autodescribe::DescribeProgress::new(24, first);
+            p.done_steps = 7;
+            p.stage = "Describing photo".to_string();
+            p.detail = "Faces: Jack (0.91), Jill (0.88), unknown".to_string();
+            p.described = 2;
+            p.skipped = 1;
+            app.describe_ui = Some(p);
         }
         if let Some(copy) = start_drag_demo {
             // Stage a drag of the first photo, as if its button were
@@ -13867,6 +14604,14 @@ fn main() -> Result<(), eframe::Error> {
 mod folder_selection_tests {
     use super::*;
 
+    #[test]
+    fn app_icon_decodes_to_a_square_rgba_image() {
+        let icon = app_icon();
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+
     fn temp_root(tag: &str) -> PathBuf {
         let root = env::temp_dir().join(format!("craft_photo_folder_test_{}_{}_{}", tag, std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()));
         let _ = fs::remove_dir_all(&root);
@@ -14094,6 +14839,64 @@ mod folder_selection_tests {
     }
 
     #[test]
+    fn people_tab_returns_to_all_people_and_folder_change_resets_scroll() {
+        // The person's two navigation notes: clicking People should
+        // go back to the all-people view (the "‹ All People" button
+        // was easy to miss), and changing folder in Manage should
+        // start at the top of the new folder's list instead of
+        // keeping the last folder's scroll offset — while reloading
+        // the same folder keeps the place.
+        let root = temp_root("navreset");
+        let sub = root.join("Sub");
+        fs::create_dir_all(&sub).unwrap();
+        image::RgbImage::from_pixel(40, 30, image::Rgb([200, 30, 30]))
+            .save(root.join("a.png"))
+            .unwrap();
+        image::RgbImage::from_pixel(40, 30, image::Rgb([30, 200, 30]))
+            .save(sub.join("b.png"))
+            .unwrap();
+        let mut app = ImageApp::new(Some(root.clone()), None, None, None);
+
+        // On a person's page: the People-tab action (top tab and
+        // the People menus all use go_to_people_all) returns to
+        // the all-people list.
+        app.mode = Mode::People;
+        app.face_ui.selected_person = Some(7);
+        app.face_ui.edit_for = Some(7);
+        app.face_ui.review_tab = true;
+        app.go_to_people_all();
+        assert_eq!(app.mode, Mode::People);
+        assert_eq!(app.face_ui.selected_person, None, "People tab clears the open person");
+        assert_eq!(app.face_ui.edit_for, None);
+        assert!(!app.face_ui.review_tab);
+
+        // The People list then starts at the top (the reset is
+        // spent once), and opening a person resets again.
+        assert!(app.people_scroll_reset(), "first People frame starts at the top");
+        assert!(!app.people_scroll_reset(), "staying put does not keep resetting");
+        app.face_ui.selected_person = Some(7);
+        assert!(app.people_scroll_reset(), "opening a person starts at its top");
+        app.go_to_people_all();
+        assert!(app.people_scroll_reset(), "back to all people starts at the top");
+
+        // Manage grids: first showing of a folder resets, staying
+        // in it (same-folder reloads included) does not, and coming
+        // back to a folder resets again. Flat and grouped track
+        // separately.
+        assert!(app.gallery_scroll_reset(false), "first flat frame starts at the top");
+        assert!(!app.gallery_scroll_reset(false), "same folder keeps its scroll place");
+        assert!(app.gallery_scroll_reset(true), "grouped grid has its own first-frame reset");
+        assert!(!app.gallery_scroll_reset(true));
+        app.navigate_to(sub.clone());
+        assert!(app.gallery_scroll_reset(false), "changing folder starts at the top");
+        assert!(!app.gallery_scroll_reset(false));
+        app.navigate_to(root.clone());
+        assert!(app.gallery_scroll_reset(false), "returning to a folder starts at its top again");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn description_sidecars_are_hidden_stored_and_searchable() {
         // Bulk-Photo-Descriptor: `<stem>.txt` beside a photo is
         // its description — hidden from the listing, stored in
@@ -14229,7 +15032,7 @@ mod folder_selection_tests {
         let shot = photo_by_name(&app, "shot.png").clone();
         assert_eq!((shot.blurry, shot.subjectless), (Some(9), Some(7)), "tag scores win, .md ignored");
 
-        app.settings = AppSettings { show_blurry_nudges: true, show_subjectless_nudges: true };
+        app.settings = AppSettings { show_blurry_nudges: true, show_subjectless_nudges: true, show_view_description: false, describe: autodescribe::DescribeSettings::default(), ..AppSettings::default() };
         assert_eq!(app.visible_quality_badges(&shot).len(), 2, "both nudges shown by default");
         app.settings.show_blurry_nudges = false;
         assert_eq!(
@@ -14246,6 +15049,192 @@ mod folder_selection_tests {
         assert_eq!(app.visible_indices().len(), 1, "blurry search still finds it");
         assert!(shot.description.contains("nothing in particular"));
 
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn view_switches_slideshow_faces_description_behave_as_toggles() {
+        // Description in the big View defaults OFF (the person:
+        // the always-on description gets in the way) and the
+        // choice is remembered like the other settings.
+        assert!(!AppSettings::default().show_view_description);
+        assert!(parse_app_settings("show_view_description=1\n").show_view_description);
+        assert!(!parse_app_settings("show_view_description=0\n").show_view_description);
+
+        let root = temp_root("view-switches");
+        image::RgbImage::from_pixel(80, 60, image::Rgb([200, 120, 40]))
+            .save(root.join("shot.png"))
+            .unwrap();
+        let db = env::temp_dir().join(format!(
+            "thundercraft-switches-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
+        ));
+        let mut app = ImageApp::new_with_cache_path(Some(root.clone()), None, None, None, db.clone());
+        poll_until_loaded(&mut app);
+        assert!(!app.photos.is_empty(), "switch test photo listed");
+
+        // Slideshow: on opens the big View and lights the switch;
+        // clicking again stops it where it is.
+        assert!(!app.slideshow);
+        app.toggle_slideshow();
+        assert!(app.slideshow, "slideshow on");
+        assert_eq!(app.mode, Mode::View, "turning the slideshow on opens the big view");
+        app.toggle_slideshow();
+        assert!(!app.slideshow, "slideshow off again");
+        assert_eq!(app.mode, Mode::View, "stopping stays in the big view");
+
+        // Faces: with the store in "Always" viewer mode the switch
+        // reads on even though the per-photo flag never moved;
+        // switching off steps Always back to on-request so the
+        // boxes really stop, and switching on re-enables
+        // recognition and shows unrecognised faces.
+        app.face_store = Some(std::sync::Arc::new(std::sync::Mutex::new(
+            faces::FaceStore::open_at(db.with_file_name("faces-switches.db")).expect("face store"),
+        )));
+        {
+            let sa = app.face_store.as_ref().unwrap();
+            let st = sa.lock().unwrap();
+            let mut s = st.settings();
+            s.viewer_mode = 2;
+            s.enabled = false;
+            st.save_settings(&s).unwrap();
+        }
+        assert!(app.faces_effective_on(), "Always mode reads as Faces on");
+        app.set_faces_on(false);
+        assert!(!app.faces_effective_on(), "switch off stops the boxes even from Always");
+        assert!(!app.face_ui.faces_on);
+        app.set_faces_on(true);
+        assert!(app.faces_effective_on());
+        assert!(app.face_ui.show_unrecognised, "turning Faces on shows unrecognised faces");
+        {
+            let sa = app.face_store.as_ref().unwrap();
+            let st = sa.lock().unwrap();
+            assert!(st.settings().enabled, "turning Faces on enables recognition so the switch is honest");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn face_picker_scan_and_draw_rect_behave() {
+        // The in-window face picker (big View, Faces on) rests on
+        // two actions: scan for faces, and draw a rect for a
+        // missed face. Scanning refuses to double-start while a
+        // scan is running; drawing toggles cleanly (and shows
+        // unrecognised faces so the drawn box can be named).
+        let root = temp_root("face-picker");
+        image::RgbImage::from_pixel(80, 60, image::Rgb([200, 120, 40]))
+            .save(root.join("shot.png"))
+            .unwrap();
+        let db = env::temp_dir().join(format!(
+            "thundercraft-picker-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
+        ));
+        let mut app = ImageApp::new_with_cache_path(Some(root.clone()), None, None, None, db.clone());
+        poll_until_loaded(&mut app);
+        app.face_store = Some(std::sync::Arc::new(std::sync::Mutex::new(
+            faces::FaceStore::open_at(db.with_file_name("faces-picker.db")).expect("face store"),
+        )));
+        app.face_ui.db_path = db.with_file_name("faces-picker.db");
+        app.set_faces_on(true);
+        let photo = app.photos[0].clone();
+
+        // Draw-a-rect toggles on and off, dropping any half-drawn box.
+        assert!(!app.face_ui.add_face_mode);
+        app.face_toggle_draw_mode();
+        assert!(app.face_ui.add_face_mode, "picker draw-a-rect turns drawing on");
+        assert!(app.face_ui.show_unrecognised, "drawing shows unrecognised faces so the new box can be named");
+        app.face_ui.add_drag_start = Some(egui::pos2(1.0, 1.0));
+        app.face_toggle_draw_mode();
+        assert!(!app.face_ui.add_face_mode, "picker stops drawing");
+        assert!(app.face_ui.add_drag_start.is_none(), "half-drawn box dropped when drawing stops");
+
+        // Dismissing the selected-face panel closes it and drops
+        // the half-typed name/date, without touching the face.
+        app.face_ui.selected_face = Some(42);
+        app.face_ui.name_entry = "dar".to_string();
+        app.face_ui.fix_date_text = "2020".to_string();
+        app.face_ui.dismiss_selected_face();
+        assert!(app.face_ui.selected_face.is_none(), "dismiss closes the face panel");
+        assert!(app.face_ui.name_entry.is_empty(), "dismiss drops the half-typed name");
+        assert!(app.face_ui.fix_date_text.is_empty(), "dismiss drops the half-typed date fix");
+
+        // Dismissing the picker bar hides it and cancels a
+        // half-drawn rect; starting Draw-a-rect, or turning Faces
+        // off and on again, brings the bar back.
+        app.face_toggle_draw_mode();
+        app.face_ui.add_drag_start = Some(egui::pos2(2.0, 2.0));
+        app.face_ui.dismiss_picker();
+        assert!(app.face_ui.picker_dismissed, "picker bar dismissed");
+        assert!(!app.face_ui.add_face_mode, "dismiss cancels drawing");
+        assert!(app.face_ui.add_drag_start.is_none(), "dismiss drops the half-drawn box");
+        app.face_set_draw_mode(true);
+        assert!(!app.face_ui.picker_dismissed, "starting Draw-a-rect brings the picker back");
+        app.face_ui.dismiss_picker();
+        app.set_faces_on(true);
+        assert!(!app.face_ui.picker_dismissed, "turning Faces on brings the picker back");
+
+        // A scan already running blocks a second one.
+        let (_tx, rx) = std::sync::mpsc::channel::<faces::IndexMsg>();
+        app.face_ui.index_rx = Some(rx);
+        assert!(!app.face_scan_photo(&photo, true), "scan refused while another scan runs");
+        assert!(app.status_msg.contains("Already scanning"), "status explains: {}", app.status_msg);
+        app.face_ui.index_rx = None;
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn slideshow_seconds_per_slide_setting_is_saved_and_controls_stepping() {
+        // Default preserves the old fixed stepping (3 seconds).
+        assert_eq!(AppSettings::default().slideshow_secs_per_slide, 3);
+        assert_eq!(clamp_slideshow_secs(0), SLIDESHOW_SECS_MIN);
+        assert_eq!(clamp_slideshow_secs(10_000), SLIDESHOW_SECS_MAX);
+        assert_eq!(clamp_slideshow_secs(7), 7);
+        // Saved settings round-trip, with clamping on the way in.
+        assert_eq!(parse_app_settings("slideshow_secs_per_slide=10\n").slideshow_secs_per_slide, 10);
+        assert_eq!(parse_app_settings("slideshow_secs_per_slide=999\n").slideshow_secs_per_slide, SLIDESHOW_SECS_MAX);
+        assert_eq!(parse_app_settings("slideshow_secs_per_slide=0\n").slideshow_secs_per_slide, SLIDESHOW_SECS_MIN);
+        assert_eq!(parse_app_settings("slideshow_seconds_per_slide=5\n").slideshow_secs_per_slide, 5);
+        assert_eq!(parse_app_settings("show_blurry_nudges=1\n").slideshow_secs_per_slide, 3, "missing key keeps the default");
+        // Stepping is due only once the full per-slide wait elapsed.
+        assert!(!slideshow_due(Duration::from_millis(2999), 3));
+        assert!(slideshow_due(Duration::from_secs(3), 3));
+        assert!(!slideshow_due(Duration::from_secs(4), 5));
+        assert!(slideshow_due(Duration::from_secs(5), 5));
+        assert!(!slideshow_due(Duration::from_millis(500), 1));
+        assert!(slideshow_due(Duration::from_secs(1), 1));
+
+        // The app setter clamps, applies at once, and the interval
+        // the slideshow stepper reads follows the setting.
+        let root = temp_root("slideshow-secs");
+        image::RgbImage::from_pixel(80, 60, image::Rgb([200, 120, 40]))
+            .save(root.join("shot.png"))
+            .unwrap();
+        let db = env::temp_dir().join(format!(
+            "thundercraft-slideshow-secs-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
+        ));
+        let mut app = ImageApp::new_with_cache_path(Some(root.clone()), None, None, None, db.clone());
+        poll_until_loaded(&mut app);
+        // The setter saves to the real settings file; remember the
+        // person's value and put it back at the end of the test.
+        let saved_secs = app.settings.slideshow_secs_per_slide;
+        assert_eq!(app.slideshow_interval(), Duration::from_secs(clamp_slideshow_secs(saved_secs)));
+        app.set_slideshow_secs_per_slide(8);
+        assert_eq!(app.settings.slideshow_secs_per_slide, 8);
+        assert_eq!(app.slideshow_interval(), Duration::from_secs(8));
+        app.set_slideshow_secs_per_slide(0);
+        assert_eq!(app.settings.slideshow_secs_per_slide, SLIDESHOW_SECS_MIN, "setter clamps low");
+        app.set_slideshow_secs_per_slide(9999);
+        assert_eq!(app.settings.slideshow_secs_per_slide, SLIDESHOW_SECS_MAX, "setter clamps high");
+        app.set_slideshow_secs_per_slide(saved_secs);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_file(&db);
     }
@@ -14516,6 +15505,85 @@ mod folder_selection_tests {
         let clamped = clamp_pan(Vec2::new(9999.0, -9999.0), Vec2::new(800.0, 600.0), Vec2::new(704.0, 1520.0));
         assert_eq!(clamped.x, 0.0);
         assert!((clamped.y + (1520.0 - 600.0) / 2.0).abs() < 0.01, "clamped {clamped:?}");
+    }
+
+    #[test]
+    fn drawing_a_face_never_engages_the_hold_to_actual_pixels_peek() {
+        // The person's bug: a 4000px photo viewed at ~32%, drawing a
+        // face rectangle — the photo jumped to 100% while drawing.
+        // The draw drag is a mouse hold, exactly what the peek reacts
+        // to, so while drawing the peek must stay off however long
+        // the hold lasts.
+        assert!(!hold_peek_due(true, Some(Duration::from_millis(150))));
+        assert!(!hold_peek_due(true, Some(Duration::from_secs(5))));
+        assert!(!hold_peek_due(true, None));
+        // A plain hold on the photo (not drawing) still peeks at 100%
+        // once the 150ms threshold passes — and not before.
+        assert!(!hold_peek_due(false, None));
+        assert!(!hold_peek_due(false, Some(Duration::from_millis(149))));
+        assert!(hold_peek_due(false, Some(Duration::from_millis(150))));
+        assert!(hold_peek_due(false, Some(Duration::from_secs(2))));
+    }
+
+    #[test]
+    fn view_hold_peek_stays_off_while_drawing_a_face_box() {
+        // End-to-end version of the bug above, through the real View:
+        // a 2000x1000 photo at a custom 32% in a 500x400 window, mouse
+        // held down and moved (the face-box drag). While drawing, the
+        // peek must not engage (zoom stays 32%), the photo must not
+        // pan, and after release the same hold WITHOUT drawing must
+        // engage the peek exactly as before.
+        let root = temp_root("face-draw-zoom");
+        image::RgbImage::from_pixel(2000, 1000, image::Rgb([90, 70, 120]))
+            .save(root.join("big.png")).expect("big test image");
+        let mut app = ImageApp::new(Some(root.clone()), None, None, None);
+        poll_until_loaded(&mut app);
+        app.face_store = None; // the overlay returns at once; the gate reads the flag directly
+        let i = app.photos.iter().position(|p| p.name == "big.png").expect("big photo listed");
+        app.open_in_view(i);
+        app.view_zoom_mode = ZoomMode::Custom;
+        app.view_zoom = Some(0.32);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let pos = egui::pos2(250.0, 200.0);
+        let button = |pressed: bool| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default(),
+        };
+        let mut frame = |app: &mut ImageApp, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.events = events;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| app.view_mode(ui, ctx));
+            });
+        };
+        // Warm frames: texture loads, resting zoom settles at 32%.
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert!((app.view_effective_zoom - 0.32).abs() < 0.001, "resting zoom {}", app.view_effective_zoom);
+        // Drawing phase: hold past the 150ms peek threshold, drag.
+        app.face_ui.add_face_mode = true;
+        frame(&mut app, vec![button(true)]);
+        std::thread::sleep(Duration::from_millis(220));
+        frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(300.0, 230.0))]);
+        frame(&mut app, vec![]);
+        assert!(app.view_hold_saved.is_none(), "peek engaged while drawing a face box");
+        assert!((app.view_effective_zoom - 0.32).abs() < 0.001, "zoom jumped to {} while drawing", app.view_effective_zoom);
+        assert_eq!(app.view_pan, Vec2::ZERO, "photo panned while drawing a face box");
+        frame(&mut app, vec![button(false)]);
+        // Control: the same hold, not drawing, still peeks at 100%.
+        app.face_ui.add_face_mode = false;
+        app.view_press_since = None; app.view_hold_saved = None; app.view_hold_pan = Vec2::ZERO;
+        frame(&mut app, vec![button(true)]);
+        std::thread::sleep(Duration::from_millis(220));
+        frame(&mut app, vec![]);
+        assert!(app.view_hold_saved.is_some(), "plain press-and-hold peek no longer engages");
+        frame(&mut app, vec![]);
+        // While peeking, the on-screen scale reads a true 100% (the
+        // resting effective zoom is kept aside and restored after).
+        assert_eq!(app.view_scale_pct, 100, "peek scale {}", app.view_scale_pct);
+        frame(&mut app, vec![button(false)]);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

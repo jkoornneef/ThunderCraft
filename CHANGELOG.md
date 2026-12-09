@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Built-in Auto Describe: Tools → Auto Describe describes the open
+  folder or a single photo, combining recognised faces, the photo
+  path, and optional folder context. Models run locally via Ollama
+  (default) or through any configured OpenAI-compatible endpoint.
+  Descriptions are written to the same `<stem>.txt` sidecars used
+  by Bulk-Photo-Descriptor, so sidecars from that tool remain
+  fully compatible.
+- Expanded face-recognition People workflows from the latest
+  development tree.
+- Improved face finding: skin-density ratios that work across
+  skin tones, mask opening plus eye/mouth rescue for faces
+  merged into backgrounds, and a second, colour-blind
+  Viola–Jones Haar-cascade finder embedded in the program
+  (embedded `haarcascade_frontalface_default.xml`). Overlapping
+  detections merge; `--faces-check` reports each finder's count.
+- Face skin-tone search (`deep-skin`, `skin-tone:deep/brown/
+  medium/fair`) over measured, brightness-normalised face tones.
+- README screenshots for the Manage, Map, and Timeline views.
+
 ## [0.1.0] - 2026-12-07
 
 First public release.

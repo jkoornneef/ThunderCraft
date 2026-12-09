@@ -440,7 +440,9 @@ fn threshold_after<'a>(word: &'a str, keyword: &str) -> Option<i64> {
 
 /// Does this photo match the Search box text? Every word must
 /// match: quality words (`blurry`, `blurry:8`, `subjectless`,
-/// `has-description`) test the stored scores/description, and any
+/// `has-description`) test the stored scores/description,
+/// skin-tone words (`deep-skin`) pass here and are tested by the
+/// caller against the face database, and any
 /// other word must appear in the file name or the description
 /// (the descriptor's words — "church", "Snowbirds", "KEEPER" —
 /// are searchable exactly like the person's other searches,
@@ -458,6 +460,15 @@ pub fn matches_query(
     }
     let haystack = format!("{} {}", name, description).to_lowercase();
     for word in q.split_whitespace() {
+        // Skin-tone words (`deep-skin` = brown-or-deep skin tone
+        // as measured on a detected face) pass the text stage
+        // here; the caller applies the real test against the
+        // face database (see ImageApp::visible_indices), because
+        // names/descriptions carry no tones. The words name the
+        // visible tone only — never a race or nationality.
+        if crate::faces::skin_tone_bands_for_query_word(word).is_some() {
+            continue;
+        }
         if word == "has-description" || word == "described" {
             if description.trim().is_empty() {
                 return false;
@@ -625,6 +636,11 @@ mod tests {
         assert!(matches_query(lake.0, lake.1, lake.2, lake.3, "blurry>=9"));
         assert!(!matches_query(jets.0, jets.1, jets.2, jets.3, "blurry"));
         assert!(!matches_query(jets.0, jets.1, jets.2, jets.3, "subjectless"));
+
+        // Skin-tone words pass the text stage (the caller tests
+        // the measured face tones in its face database).
+        assert!(matches_query(jets.0, jets.1, jets.2, jets.3, "deep-skin"));
+        assert!(!matches_query(jets.0, jets.1, jets.2, jets.3, "church deep-skin"));
 
         // Name search behaves as before, and described-only works.
         assert!(matches_query(church.0, church.1, church.2, church.3, "img_0001"));

@@ -16,3 +16,6 @@ rfd = "0.14"
 dirs = "5.0"
 ureq = { version = "2", features = ["tls"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
+
+[build-dependencies]
+winres = "0.1"

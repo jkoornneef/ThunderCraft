@@ -1,11 +1,110 @@
 # ThunderCraft — photo descriptions, command line and MCP
 
-## Photo descriptions (Bulk-Photo-Descriptor sidecars)
+## Map and Timeline (already developed)
+
+The **Map** and **Timeline** tabs at the top are finished views,
+not placeholders:
+
+- **Map** plots the selected photos (blue pins), basket photos
+  (orange pins) and the rest of the folder (grey) on real
+  OpenStreetMap tiles at each photo's exact GPS coordinates
+  (photos without GPS get an approximate pin). The first view
+  needs an internet connection; tiles are then cached. Drag to
+  pan, scroll to zoom, and click a pin then press Enter to view
+  that photo.
+- **Timeline** lays the same photos out in chronological order;
+  drag the slider or press Play to move through them.
+- In **Manage**, opening a different folder always starts at the
+  top of that folder's list; reloading the same folder (after a
+  rename, delete or edit) keeps your scroll place.
+
+## The three switches at the top
+
+**Slideshow**, **Faces** and **Description** sit at the top-left
+of the window (where the old Workspaces/Import/Batch/Create/Send
+buttons were — Batch and the rest are in the Tools menu). Each is
+a switch: lit, with a tick, while it is on.
+
+- **Slideshow** steps through the photos in the big view; click
+  again (or press Esc) to stop. How long each photo stays on
+  screen is set in **Tools → Settings… → Slideshow** ("Seconds
+  per slide", 1–120 seconds, with 2/3/5/10/30/60-second quick
+  choices; 3 seconds by default). The choice is remembered, and
+  changing it mid-show applies from the photo on screen.
+- **Faces** shows face boxes on the photo being viewed. While it
+  is on, the **face picker** sits in the window at the top-left of
+  the big photo: it says how many faces were found, and offers
+  **Scan this photo for faces**, **Scan folder**, and **Draw a
+  rect for a missed face** (drag the rectangle around the face;
+  Esc cancels), plus the *Unrecognised* toggle. Turning Faces off
+  takes the picker away with the boxes. Both the picker bar and
+  the panel for the selected face have a **✕ Dismiss** button at
+  their top-right to close them when finished: the panel's button
+  (or Esc) closes just that panel, changing nothing about the
+  face; the picker's button hides the bar (face boxes stay) until
+  Faces is turned on again or Draw-a-rect is started.
+- **Description** shows the photo's description strip in the big
+  view. Off by default, so a large photo opens completely clear;
+  arrow keys and the mouse wheel still move between photos, with
+  no ‹ › arrows painted over the picture.
+
+## Auto Describe (faces + a vision model)
+
+**Tools → Auto Describe → Describe Folder…** (or right-click the
+folder's blank space) describes every photo in the open folder
+that does not have a description yet. **Describe This Photo…**
+(in the Tools menu, a thumbnail's right-click menu, or the big
+View's right-click menu) describes the one photo on screen,
+reading the faces already recognised for it; if that photo
+already has a description, it asks before replacing it.
+
+- **Two steps per photo**, shown in a progress modal with a
+  Cancel button: first *Recognizing faces*, then *Describing
+  photo*. Cancelling stops after the photo in hand (its
+  description is kept).
+- **Faces:** a photo the face database has not seen yet is
+  detected and stored (already-recognised photos are not
+  rescanned). Only faces matching a person **already in the
+  database** with high confidence are named — the same
+  high-band rule the matcher uses, never a low-confidence
+  guess, and you are never asked. The names and their boxes
+  go into the prompt as JSON, so the model writes "Jack is…"
+  instead of "a boy is…". Unrecognised faces are passed as
+  `unknown` and described generically.
+- **The prompt** also carries the photo's full path (folder
+  names often say the trip, place or date) and the folder
+  context file: a `context.md` (checked first) or `context.txt`
+  **beside the photo**, whose contents (capped at 8,000
+  characters) are included as verified facts about the photo —
+  the same arrangement as Bulk-Photo-Descriptor. Put trip/event
+  notes there and every photo in the folder benefits.
+- **The service is yours to set** (Tools → Settings… → Auto
+  Describe): local **Ollama** (address + model, nothing leaves
+  the computer) or any **OpenAI-compatible** endpoint
+  (address + model + API key, or the `OPENAI_API_KEY`
+  environment variable). Defaults are Ollama at
+  `http://localhost:11434/api/chat` with `gemma4:e4b`, and
+  `gpt-4o` for OpenAI-compatible services.
+- **The answer is written beside the photo** as `<stem>.txt`
+  (atomically, via a temp file) and normalised so blurry /
+  subjectless tags land on the first line in the canonical
+  `**Blurry Photo**-8` form — good photos get no tag. The
+  sidecar is the description (see below): it is ingested into
+  the cache on the next folder load, and it survives a lost or
+  cleared database, so a rescan never needs the model again.
+- A photo that already has a `.txt` is skipped in folder runs;
+  failed photos are reported in the modal and the run moves on
+  (just run it again — finished photos are skipped).
+
+## Photo descriptions (`.txt` sidecars)
 
 If a photo has a text file with the same name beside it —
-`IMG_0001.jpg` + `IMG_0001.txt`, as written by the descriptor —
+`IMG_0001.jpg` + `IMG_0001.txt` — that file **is** the photo's
+description. Auto Describe (above) writes these sidecars, and so
+does the companion
 [Bulk-Photo-Descriptor](https://github.com/jkoornneef/Bulk-Photo-Descriptor)
-— that file **is** the photo's description. Only `.txt` counts:
+script; ThunderCraft reads the same format either way. Only
+`.txt` counts:
 `.md` files are left out (the descriptor does not write them and
 they may get too big), so a `.md` beside a photo is an ordinary
 file of its own — never read, hidden, or carried along:
@@ -23,9 +122,11 @@ file of its own — never read, hidden, or carried along:
   Only the leading tag block counts — the words "blurry" inside
   the description body never flag a photo.
 - Tiles show `Blurry 9` / `Subjectless 7` badges; the Preview
-  pane (left), the big single-photo View (caption strip at the
-  bottom) and Properties… (with the sidecar's file name) show
-  the description with the tags removed.
+  pane (left) and Properties… (with the sidecar's file name) show
+  the description with the tags removed. In the big single-photo
+  View the description only shows when the **Description** switch
+  at the top is on (off by default, so the photo itself is never
+  covered — the switch is lit while it is on).
 - **Tools → Settings…** can hide those badges: untick *Show
   Blurry badges* and/or *Show Subjectless badges* and the nudges
   disappear from tiles, the Preview pane, hover text, the big
@@ -57,10 +158,19 @@ a small database (`faces.db`) in your user profile. Photos are
 never rescanned unless a file changes or you ask for a rebuild,
 and moving or renaming a photo keeps its faces.
 
-- **Teach it people.** Open a photo, press **Faces**, and click a
-  face box to name it (clicking ✓/✗ confirms or rejects a
-  suggestion). Or use **+ Add person** on the People page.
-  Missed a face? **+ Add a missed face** lets you draw the box.
+Clicking the **People** tab at the top always returns to the
+all-people list (never a person's page left open), and so does
+the **People** heading and the **‹ Back to all people** button on
+a person's page — each lands at the top of the list.
+
+- **Teach it people.** Open a photo, turn on the **Faces** switch
+  at the top (lit while it is on; there is no toolbar floating
+  over the photo any more), and click a face box to name it
+  (clicking ✓/✗ confirms or rejects a suggestion). Or use
+  **+ Add person** on the People page.
+  Missed a face? **Draw a rect for a missed face** in the face
+  picker in the window (or **Add a missed face…** on the big
+  photo's right-click menu) lets you draw the box.
 - **Suggestions, never auto-confirmations.** Once a person has a
   few confirmed photos, matching proposes who is who across the
   archive. Strong matches appear in the viewer; the rest wait in
@@ -88,9 +198,20 @@ and moving or renaming a photo keeps its faces.
   The command-line/MCP `info` output also reports each photo's
   confirmed `people`, so the bulk description tool can reuse the
   names instead of duplicating them.
-- **Deleting:** Face settings → *Delete all face data* removes
-  people, faces and fingerprints (never your photos). Per-person
-  deletion is on each person's page.
+- **Removing:** on a person's page, each face photo has a
+  **Remove** button beside Open (next to Move… and Flag low
+  quality): it takes just that face off the person — the photo
+  itself is untouched, the face stays as an unrecognised
+  unknown, and Undo (Ctrl+Z) brings the assignment back. Every
+  card in the People list likewise has a **Remove** button
+  (and each person's page has Remove person…), so a duplicate
+  entry — a second Darlene with 0 faces, a stray “Maya (demo)”
+  — can be removed where it sits. The confirmation offers
+  *remove person & faces* (the person, their face rects,
+  fingerprints, thumbnails, eras and links are removed; your
+  photo files are never touched) or *unlink only* (the faces
+  stay, as unrecognised unknowns). Face settings → *Delete all
+  face data* removes everything for everybody.
 
 The detector and face fingerprinting are built in (no downloads
 needed); every stored face records which model made its
@@ -98,6 +219,74 @@ fingerprint, so models can be swapped later with a background
 re-embed from the originals. Try it without touching your real
 photos: launch with `--faces-demo` for a synthetic family album,
 or `--faces-person-demo` to land on one person's page.
+Finding faces is two stages: on photos over 2000px the search
+runs on a scaled-down copy (1600px long edge) with a fast
+averaging shrink, and each box found there is scaled back up
+so quality and recognition always use the full-size pixels.
+
+**Skin tones:** the built-in finder looks for skin-like
+*colour ratios*, not an absolute brightness, so fair, medium,
+brown and deep skin in ordinary light are all looked for the
+same way (an earlier version demanded a minimum brightness
+that deep skin in good light could fail). It is still a simple
+colour test, not a trained face detector: faces in deep shade,
+under strongly coloured light, or very washed-out can still be
+missed, and beige walls are deliberately excluded so a head
+against one does not merge into the wall. Warm wood panelling
+is the hard case — its colour ratios pass the skin test, so a
+face against it used to merge into the panelling and vanish,
+while bare legs and clasped hands (no eyes, but very
+face-shaped) were boxed as faces. The finder now opens the
+skin mask to break thin bridges to such backgrounds, requires
+a larger blob to contain a dark eye/mouth hole before calling
+it a face, and rescues a merged face from its eyes and mouth
+when the outline is gone, so the Asian and Caribbean crew
+portraits used as tests find the one face in each.
+
+**A second algorithm (Haar cascade):** patching the colour
+test only goes so far — shade and coloured light can move skin
+colours out of the test's window entirely — so the finder now
+also runs a completely different, colour-blind algorithm: a
+trained Viola–Jones Haar cascade (the classic frontal-face
+cascade, embedded in the program) scanned over the photo at
+many sizes. It looks for the light/dark pattern of a frontal
+face (darker eye band, lighter nose bridge and cheeks) rather
+than any particular colour, so it can find a face the colour
+test misses; on the crew portraits it independently clusters
+the frontal and tilted faces, while planes, church pews and
+text produce no clusters. It is frontal-only — a strongly
+turned head still relies on the skin finder — so the two run
+together and overlapping boxes are merged into one face, and
+`--faces-check` reports how many faces each finder contributed.
+Anything still missed can be boxed by hand with **Draw a rect
+for a missed face**. Once
+a face is found, telling people apart compares the pattern of
+the face with its own brightness level removed, so that step
+does not favour one tone over another.
+
+**Finding dark-looking skin (`deep-skin`):** each scanned face
+also has its skin tone *as it appears in the photo* measured
+(median brightness of its skin pixels) and stored as a band —
+fair, medium, brown or deep. Type `deep-skin` in the Search
+box (or pick **Brown/deep skin tone faces** in the Filter
+menu, which starts a background face scan of the folder) to
+show only photos with a brown-or-deep-toned face; narrower
+words are `skin-tone:deep`, `skin-tone:brown`,
+`skin-tone:medium` and `skin-tone:fair`. Photos must have been
+scanned for faces first (folders indexed before this was
+added are re-detected once on their next scan), and
+`--faces-check <photo>` prints each face's band. This is a
+visible tone in the pixels, deliberately *not* a race,
+ancestry or nationality label — skin darkness in a photo
+cannot tell who is African-American (or any other
+identity): deep tones occur in many backgrounds, people of
+African ancestry can have any tone, and strong shade or
+coloured light shifts the measured band, so treat matches as
+“dark-looking skin in this photo” and misses accordingly.
+
+`thundercraft --faces-check <photo>` times the stages and
+prints the boxes found (numbers only, the photo is not shown)
+— handy when a search seems slow or finds nothing.
 
 ThunderCraft follows the ArtCraft pattern: the same photo jobs are
 available in the window, from a headless command line, and through an
@@ -200,8 +389,7 @@ cargo test
 
 ## What's in this repository
 
-The Rust application lives in this `app/` directory of the
-repository. Check in only the program itself:
+Check in only the program itself:
 
 - `src/` — the Rust source code
 - `Cargo.toml` and `Cargo.lock` — the project and its exact
@@ -211,8 +399,5 @@ repository. Check in only the program itself:
 Leave out everything personal or generated: build leftovers in
 `target/`, screenshots in `shots/`, the photo cache database, saved
 settings files, logs, and any of your own photos or description
-sidecars. The `.gitignore` files (repository root and this
-directory) already keep those out; run `git status` before
-committing and give the list a quick glance.
-
-Licensed under the MIT License — see the repository-root `LICENSE`.
+sidecars. The `.gitignore` already keeps those out; run
+`git status` before committing and give the list a quick glance.

@@ -1,9 +1,13 @@
 # ThunderCraft
 
+<p align="center">
+  <img src="docs/images/thundercraft-icon.png" width="180" alt="ThunderCraft app icon">
+</p>
+
 A photo viewer and manager for Windows, in the spirit of ACDSee 2020 —
 folder browsing, a selection basket, and bulk operations — with
-built-in face recognition, an OpenStreetMap view, a time-progression
-timeline, and AI-generated photo descriptions you can search.
+built-in face recognition and AI photo descriptions, an
+OpenStreetMap view, and a time-progression timeline.
 
 ![ThunderCraft Manage view: folder tree, thumbnail grid, preview pane with an AI description, and the basket](docs/images/manage.jpg)
 
@@ -26,16 +30,25 @@ timeline, and AI-generated photo descriptions you can search.
   in taken-date order; drag along the timeline, click a thumbnail to
   select, double-click to view, or press Play.
   ![Timeline view: photos arranged along a time-progression axis](docs/images/timeline.jpg)
-- **AI photo descriptions** — generate descriptions with the
-  companion [Bulk-Photo-Descriptor](https://github.com/jkoornneef/Bulk-Photo-Descriptor):
-  locally via [Ollama](https://ollama.com/) (full privacy, default) or
-  through a cloud vision API with an OpenAI-compatible interface
-  (OpenAI, OpenRouter, vLLM…). Descriptions live in same-name `.txt`
-  sidecars next to each photo; ThunderCraft shows them in the
-  Preview pane, hover text, and View caption, searches their words
-  (`church`, `blurry:8`, `has-description`…), shows
-  **Blurry**/**Subjectless** quality badges from the descriptor's
-  tags, and keeps sidecars attached through copy/move/rename/delete.
+- **AI photo descriptions, built in** — ThunderCraft describes
+  photos itself with **Auto Describe**: it combines recognised
+  faces, the photo path, and any `context.md` / `context.txt`
+  beside the photo (a folder notes file describing the trip,
+  place, or event; `context.md` wins, capped at 8,000
+  characters, and the prompt treats it as verified facts about
+  the photo), then asks a
+  vision model — locally via [Ollama](https://ollama.com/) (full
+  privacy, default) or through any OpenAI-compatible endpoint you
+  configure (OpenAI, OpenRouter, vLLM…). Descriptions live in
+  same-name `.txt` sidecars next to each photo, the same format
+  written by the companion
+  [Bulk-Photo-Descriptor](https://github.com/jkoornneef/Bulk-Photo-Descriptor)
+  project, so sidecars from that tool work too. ThunderCraft
+  shows descriptions in the Preview pane, hover text, and View
+  caption, searches their words (`church`, `blurry:8`,
+  `has-description`…), shows **Blurry**/**Subjectless** quality
+  badges from the description tags, and keeps sidecars attached
+  through copy/move/rename/delete.
 - **Batch operations** — rotate, flip/mirror, resize, convert,
   rename (templates with counters, dates, and placeholders), copy,
   move, duplicate, and delete the selection or basket. Transforms
@@ -213,8 +226,9 @@ default port 8791) to expose the same tools over loopback HTTP at
 the current folder, selection, and basket.
 
 See the [app README](app/README.md) for feature details,
-photo-description sidecars, face recognition, and the face
-demo launch flags (`--faces-demo`, `--faces-person-demo`).
+built-in Auto Describe, photo-description sidecars, face
+recognition, and the face demo launch flags (`--faces-demo`,
+`--faces-person-demo`).
 
 ## Continuing development in Craft Anything
 

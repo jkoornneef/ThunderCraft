@@ -6,15 +6,17 @@
 //!   via `PRAGMA user_version`). One row per image/face/person/era/
 //!   negative/cluster; every embedding carries `model_id` and
 //!   embeddings from different models are never compared.
-//! - Detection + embedding: a built-in, dependency-free pipeline
-//!   (skin-tone blob detection on a bounded long edge, five-landmark
-//!   estimation, similarity alignment to a 112×112 template, quality
-//!   scoring, and a 128-d L2-normalised crop embedding). The store
-//!   keeps `model_id` on every face, so a future ONNX detector/
-//!   embedder (YuNet/SFace or SCRFD/ArcFace via `ort`) drops in
-//!   behind the same tables and a model swap re-embeds from the
-//!   originals (`spawn_index(..., force = true)` carries confirmed
-//!   assignments over by box overlap).
+//! - Detection + embedding: a built-in pipeline (skin-tone blob
+//!   detection on a bounded long edge, plus an independent
+//!   colour-blind Haar-cascade finder — a trained Viola–Jones
+//!   frontal-face cascade evaluated over an integral image —
+//!   five-landmark estimation, similarity alignment to a 112×112
+//!   template, quality scoring, and a 128-d L2-normalised crop
+//!   embedding). The store keeps `model_id` on every face, so a
+//!   future ONNX detector/embedder (YuNet/SFace or SCRFD/ArcFace
+//!   via `ort`) drops in behind the same tables and a model swap
+//!   re-embeds from the originals (`spawn_index(..., force =
+//!   true)` carries confirmed assignments over by box overlap).
 //! - `run_matching`: time-weighted, era-aware suggestions against
 //!   confirmed galleries only (section 7), with hard exclusions,
 //!   negatives, same-photo exclusion, burst bonus, per-person
@@ -40,7 +42,17 @@ use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MODEL_ID: &str = "crop128-v1";
-pub const INDEX_VERSION: i64 = 1;
+/// Index v2 also stores each face's measured skin-tone band, so a
+/// folder indexed before the upgrade is re-detected once on its
+/// next scan (and then skipped again as usual). Index v3 is the
+/// detector upgrade that separates a face merged into a
+/// skin-coloured background and rejects skin blobs with no
+/// face features inside (hands, bare legs): folders indexed
+/// before it are likewise re-detected once. Index v4 adds the
+/// second, colour-blind Haar-cascade finder, so a frontal face
+/// whose skin colour fails the skin test (deep shade, a strong
+/// colour cast) can still be found by its light/dark pattern.
+pub const INDEX_VERSION: i64 = 4;
 pub const EMBEDDING_DIM: usize = 128;
 /// A confirmed face only *trains* matching at or above this quality
 /// (design 6.6 "gallery-worthy"); lower-quality confirmations are
@@ -199,7 +211,30 @@ pub struct Face {
     pub capture_secs: Option<i64>,
     pub date_reliable: bool,
     pub imported_seed: bool,
+    /// Measured skin-tone band of this face as it appears in the
+    /// photo ("fair"/"medium"/"brown"/"deep", empty when unknown):
+    /// a visible trait of the pixels, never a label for anyone's
+    /// race, ancestry or nationality — none of those can be read
+    /// off a photo's colours.
+    pub skin_tone: String,
 }
+/// One face of a photo as Auto Describe passes it to the vision
+/// model (autodescribe.rs): a confirmed name, or a name that clears
+/// the HIGH band of `decide_band` against the confirmed galleries
+/// (top score at/above the person's threshold AND the margin over
+/// the runner-up) — never a low-band guess. `name: None` is a face
+/// that is really there but not recognisable with high confidence;
+/// the model is told to describe it generically and invent no name.
+/// `bbox` is fractional (x, y, w, h); `score` is the winning
+/// similarity (higher = surer) when one was computed.
+#[derive(Clone, Debug)]
+pub struct RecognizedFace {
+    pub name: Option<String>,
+    pub bbox: (f64, f64, f64, f64),
+    pub score: Option<f64>,
+    pub confirmed: bool,
+}
+
 impl Face {
     pub fn bbox(&self) -> (f64, f64, f64, f64) { (self.x, self.y, self.w, self.h) }
     pub fn is_gallery_worthy(&self) -> bool {
@@ -445,90 +480,1004 @@ pub struct DetectedFace {
     pub quality: f64,
     pub embedding: Vec<f32>,
     pub embed_worthy: bool,
+    /// Skin-tone band measured inside the box (see
+    /// [`measure_skin_tone`]); empty when no skin pixels were
+    /// measurable. `skin_luminance` is the median luminance
+    /// (0–255) behind the band, when there was one.
+    pub skin_tone: String,
+    pub skin_luminance: Option<f64>,
 }
 
-/// Skin-tone test in RGB: warm, red-dominant, mid-bright. This is
-/// deliberately conservative (it misses faces in poor light); the
-/// user-drawn "add a missed face" path covers the misses, and a
-/// downloaded ONNX detector can replace this stage behind the
-/// same store (see module docs).
+/// Skin-tone test: warm, red-dominant *in ratio*, not in absolute
+/// brightness. The person asked whether this works for dark and
+/// light skin alike — the honest answer for the old test was no:
+/// it required `r > 95` and `r - g > 22`, absolute differences
+/// that shrink with the brightness of the pixel even when the
+/// colour (the ratio between channels) is exactly skin-like. A
+/// well-lit deep-brown pixel such as (85, 60, 44) failed on
+/// `r > 95` alone, and the same face in shade failed twice over.
+///
+/// So the test now works the way skin colour actually behaves
+/// across tones: light-to-deep skin in neutral light shares
+/// roughly the same channel *ratios* and the same position in
+/// the YCbCr chroma plane (the classic Jones & Rehg window),
+/// while its overall brightness varies several-fold. Ratios and
+/// chroma therefore carry the decision, with only a low floor
+/// (r ≥ 60) to avoid judging near-black pixels, where chroma is
+/// mostly noise and dark hair/shadow would flood the mask.
+///
+/// Still deliberately conservative, and still not magic:
+/// - Beige walls must stay out (or a head on one becomes a
+///   giant "skin" blob), so the r/g ratio floor (1.17) sits
+///   above a beige wall (~1.10) but below fair skin (~1.18+).
+///   The cost: a very pale, washed-out face whose ratios have
+///   flattened toward beige is missed.
+/// - Faces in deep shade, under strong colour casts, or tiny
+///   in the frame can still be missed.
+/// - Wood and some foods share skin-like ratios; the blob
+///   size/aspect/fill checks after this test reject those.
+/// The user-drawn "add a missed face" path covers the misses,
+/// and a downloaded ONNX detector can replace this stage behind
+/// the same store (see module docs). Once a face *is* found,
+/// recognition is much less tone-sensitive: the embedding
+/// standardises each crop (per-crop mean/scale removed), so it
+/// compares the face's pattern, not its absolute brightness.
 fn is_skin(r: u8, g: u8, b: u8) -> bool {
     let (r, g, b) = (r as i32, g as i32, b as i32);
-    // The red-dominance margins are deliberately wider than the
-    // textbook ranges: pale beige walls (r-g ≈ 18–20) must stay
-    // out, or a head on a beige wall becomes one giant "skin"
-    // blob. Washed-out faces in harsh light are the trade-off —
-    // the manual "add a missed face" path covers them.
-    r > 95 && g > 40 && b > 20 && r > g && r > b && (r - g) > 22 && (r - b) > 30 && (r - b) < 190
+    if r < 60 || g < 35 || b < 20 || r <= g || r <= b {
+        return false;
+    }
+    // Scale-free ratios (integer cross-multiplication):
+    // r/g ≥ 1.17 keeps beige walls (~1.10) out while admitting
+    // fair-to-deep skin (~1.18–1.45); r/b ≥ 1.22 separates skin
+    // from grey/pinkish neutrals at any brightness.
+    if r * 100 < g * 117 || r * 100 < b * 122 {
+        return false;
+    }
+    // Chroma window (YCbCr): skin of every tone clusters at
+    // Cr ≈ 135–165, Cb ≈ 100–120 in neutral light; saturated
+    // orange/red food (Cr ≈ 180+) and blue/grey backgrounds
+    // (Cb high or Cr low) fall outside.
+    let (rf, gf, bf) = (r as f64, g as f64, b as f64);
+    let cr = 128.0 + 0.5 * rf - 0.418688 * gf - 0.081312 * bf;
+    let cb = 128.0 - 0.168736 * rf - 0.331264 * gf + 0.5 * bf;
+    (132.0..=176.0).contains(&cr) && (74.0..=130.0).contains(&cb)
 }
 
-/// Detect face-like regions: skin-tone connected components with
-/// face-like size/aspect/solidity, NMS-suppressed. Coordinates are
-/// fractions of the (oriented) image, as the store requires.
-pub fn detect_faces(img: &image::RgbImage) -> Vec<DetectedFace> {
-    let (iw, ih) = (img.width(), img.height());
-    if iw < 16 || ih < 16 { return Vec::new(); }
-    // Bounded long edge for detection (design 6.4).
-    let scale = (512f64 / iw.max(ih) as f64).min(1.0);
-    let dw = ((iw as f64 * scale).round() as u32).max(8);
-    let dh = ((ih as f64 * scale).round() as u32).max(8);
-    let small = image::DynamicImage::ImageRgb8(img.clone()).resize_exact(dw, dh, image::imageops::FilterType::Triangle).to_rgb8();
-    let mut mask = vec![false; (dw * dh) as usize];
-    for y in 0..dh {
-        for x in 0..dw {
-            let p = small.get_pixel(x, y).0;
-            mask[(y * dw + x) as usize] = is_skin(p[0], p[1], p[2]);
+/// Luminance (Rec. 601, 0–255) of one pixel — the brightness the
+/// skin-tone bands below are measured on.
+fn pixel_luminance(r: u8, g: u8, b: u8) -> f64 {
+    0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64
+}
+
+/// The skin-tone band for a median skin luminance: how dark the
+/// skin *looks in this photo*. Light falls on a face unevenly, so
+/// this is a photo trait, not a trait of the person — fair skin in
+/// deep shade and deep skin in bright light can land in adjacent
+/// bands, and nobody's race, ancestry or nationality follows from
+/// any of them (a deep tone here could be African, Caribbean,
+/// South Asian, Pacific Islander, mixed heritage and more; a fair
+/// tone could be of African ancestry too).
+pub fn skin_tone_band(luminance: f64) -> &'static str {
+    if luminance >= 170.0 {
+        "fair"
+    } else if luminance >= 120.0 {
+        "medium"
+    } else if luminance >= 80.0 {
+        "brown"
+    } else {
+        "deep"
+    }
+}
+
+/// Search words for skin-tone bands (`deep-skin` in the Search
+/// box / Filter menu): the non-racial term for “find the photos
+/// whose faces have dark-looking skin”. `deep-skin`/`dark-skin`
+/// mean brown-or-deep — the everyday “dark skin” range — while
+/// `skin-tone:deep` means the deepest band alone. Race words are
+/// deliberately *not* aliases: skin darkness in a photo cannot
+/// tell African-American (or any other) identity from appearance,
+/// so no word here claims it.
+pub fn skin_tone_bands_for_query_word(word: &str) -> Option<&'static [&'static str]> {
+    match word.trim().to_lowercase().as_str() {
+        "deep-skin" | "dark-skin" | "deep-skin-tone" | "dark-skin-tone" | "deep-tone" | "dark-tone" | "brown-skin" => {
+            Some(&["brown", "deep"])
+        }
+        "skin-tone:deep" | "skin:deep" => Some(&["deep"]),
+        "skin-tone:brown" | "skin:brown" => Some(&["brown"]),
+        "skin-tone:medium" | "skin:medium" | "medium-skin" => Some(&["medium"]),
+        "skin-tone:fair" | "skin:fair" | "fair-skin" | "light-skin" => Some(&["fair"]),
+        "skin-tone:light" | "skin:light" => Some(&["fair", "medium"]),
+        _ => None,
+    }
+}
+
+/// Measure the median luminance of the skin pixels inside a face
+/// box (the central part only, so hair, chin shadow and clothing
+/// stay out), and the band it falls in. Returns `(None, "")` when
+/// fewer than 20 sampled pixels pass [`is_skin`].
+pub fn measure_skin_tone(img: &image::RgbImage, bbox: (f64, f64, f64, f64)) -> (Option<f64>, String) {
+    let (iw, ih) = (img.width() as f64, img.height() as f64);
+    if iw < 4.0 || ih < 4.0 { return (None, String::new()); }
+    let (x, y, w, h) = bbox;
+    // Central 64% × 64% of the box: cheeks/forehead, not hair
+    // (the box is widened upward past the skin blob) or neck.
+    let x0 = ((x + w * 0.18) * iw).floor().clamp(0.0, iw - 1.0) as u32;
+    let x1 = (((x + w * 0.82) * iw).ceil().clamp(1.0, iw)) as u32;
+    let y0 = ((y + h * 0.18) * ih).floor().clamp(0.0, ih - 1.0) as u32;
+    let y1 = (((y + h * 0.82) * ih).ceil().clamp(1.0, ih)) as u32;
+    if x1 <= x0 || y1 <= y0 { return (None, String::new()); }
+    let step_x = (((x1 - x0) / 100).max(1)).max(1);
+    let step_y = (((y1 - y0) / 100).max(1)).max(1);
+    let raw = img.as_raw();
+    let stride = img.width() as usize * 3;
+    let mut values: Vec<f64> = Vec::new();
+    let mut yy = y0;
+    while yy < y1 {
+        let row = (yy as usize) * stride;
+        let mut xx = x0;
+        while xx < x1 {
+            let i = row + xx as usize * 3;
+            if i + 2 < raw.len() && is_skin(raw[i], raw[i + 1], raw[i + 2]) {
+                values.push(pixel_luminance(raw[i], raw[i + 1], raw[i + 2]));
+            }
+            xx += step_x;
+        }
+        yy += step_y;
+    }
+    if values.len() < 20 { return (None, String::new()); }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median = values[values.len() / 2];
+    (Some(median), skin_tone_band(median).to_string())
+}
+
+/// Photos longer than this (on either side) get a scaled-down
+/// FIND pass; smaller photos are searched at full size, where the
+/// scan is already cheap.
+pub const DETECT_FULL_THRESHOLD: u32 = 2000;
+/// Long edge of the scaled-down FIND copy for big photos. 1600px
+/// keeps a face that is only ~2% of the photo width at ~32px —
+/// big enough to be a solid skin blob — while a 4000px photo's
+/// 7+ megapixels shrink to ~1.2 megapixels of scanning.
+pub const DETECT_MAX_EDGE: u32 = 1600;
+
+/// The FIND-stage working size for a `w`×`h` photo: unchanged at
+/// or below [`DETECT_FULL_THRESHOLD`], scaled so the long edge is
+/// [`DETECT_MAX_EDGE`] above it.
+pub fn detection_size(w: u32, h: u32) -> (u32, u32) {
+    let long = w.max(h);
+    if long <= DETECT_FULL_THRESHOLD {
+        return (w, h);
+    }
+    let s = DETECT_MAX_EDGE as f64 / long as f64;
+    (((w as f64 * s).round() as u32).max(8), ((h as f64 * s).round() as u32).max(8))
+}
+
+/// Fast area-average downscale straight off the source bytes:
+/// every output pixel is the plain mean of its source box, so
+/// each source pixel is touched exactly once with simple integer
+/// adds (no per-pixel filter kernel, no `get_pixel` bounds
+/// checks). That matters in an unoptimized build, where the
+/// generic resize of a whole 4000px photo costs more than the
+/// face scan itself. Only ever called to shrink.
+pub fn fast_box_downscale(src: &image::RgbImage, dw: u32, dh: u32) -> image::RgbImage {
+    let (sw, sh) = (src.width(), src.height());
+    if dw >= sw && dh >= sh {
+        return src.clone();
+    }
+    let raw = src.as_raw();
+    let xranges: Vec<(u32, u32)> = (0..dw)
+        .map(|ox| {
+            let x0 = ox * sw / dw;
+            (x0, (((ox + 1) * sw / dw).max(x0 + 1)).min(sw))
+        })
+        .collect();
+    let mut out = image::RgbImage::new(dw, dh);
+    let mut sums = vec![[0u32; 3]; dw as usize];
+    for oy in 0..dh {
+        let y0 = oy * sh / dh;
+        let y1 = (((oy + 1) * sh / dh).max(y0 + 1)).min(sh);
+        for s in sums.iter_mut() { *s = [0, 0, 0]; }
+        for sy in y0..y1 {
+            let row = &raw[(sy * sw * 3) as usize..];
+            for (ox, &(x0, x1)) in xranges.iter().enumerate() {
+                let acc = &mut sums[ox];
+                for sx in x0..x1 {
+                    let i = (sx * 3) as usize;
+                    acc[0] += row[i] as u32;
+                    acc[1] += row[i + 1] as u32;
+                    acc[2] += row[i + 2] as u32;
+                }
+            }
+        }
+        let rows = (y1 - y0).max(1);
+        for (ox, &(x0, x1)) in xranges.iter().enumerate() {
+            let n = (rows * (x1 - x0).max(1)) as u32;
+            let s = sums[ox];
+            out.put_pixel(ox as u32, oy, image::Rgb([
+                ((s[0] + n / 2) / n) as u8,
+                ((s[1] + n / 2) / n) as u8,
+                ((s[2] + n / 2) / n) as u8,
+            ]));
         }
     }
-    // Connected components (4-neighbour flood fill).
-    let mut seen = vec![false; mask.len()];
-    let mut blobs: Vec<(f64, f64, f64, f64, f64, usize)> = Vec::new(); // fx, fy, fw, fh, score, area
+    out
+}
+
+// ---------------- second algorithm: Haar cascade ----------------
+//
+// The skin-blob finder above is colour based by construction, so
+// it shares one failure mode: any photo whose light makes skin
+// stop looking skin-coloured (deep shade, a strong colour cast)
+// or whose background is skin-coloured over a wide front loses
+// its faces no matter how the thresholds are tuned. The second
+// finder is a different algorithm entirely: the classic
+// Viola–Jones frontal-face cascade (Lienhart's trained cascade
+// as shipped with OpenCV, Intel license notice retained in the
+// XML header). It knows nothing about colour — it slides
+// 24×24-trained Haar features over an integral image at many
+// scales, each window normalised by its own mean/standard
+// deviation, and only a window passing all 25 boosting stages
+// counts. Overlapping passing windows are clustered and a
+// cluster needs at least two overlapping hits, which is what
+// keeps textured non-faces (text, QR codes, aircraft) out.
+// It is a frontal-face detector: tilted or profile faces pass
+// only sometimes, so it runs *alongside* the skin finder (and
+// the eye/mouth rescue), never instead of it — the skin path
+// still finds the tilted and visor portraits the cascade
+// misses, and the cascade still finds a frontal face on a
+// skin-coloured wall in shade. The XML is embedded and parsed
+// once; a parse failure simply disables this finder.
+
+struct HaarRect { x: i32, y: i32, w: i32, h: i32, weight: f64 }
+struct HaarWeak { feature: usize, threshold: f64, leaf_below: f64, leaf_above: f64 }
+struct HaarCascade {
+    stages: Vec<(f64, Vec<HaarWeak>)>,
+    features: Vec<Vec<HaarRect>>,
+}
+
+/// One node of the tiny XML tree the cascade file is parsed into
+/// (tags, text, children — all the structure this file needs).
+struct XmlNode {
+    tag: String,
+    text: String,
+    children: Vec<XmlNode>,
+}
+
+fn parse_xml_tree(text: &str) -> XmlNode {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<XmlNode> = vec![XmlNode { tag: "#root".to_string(), text: String::new(), children: Vec::new() }];
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if text[pos..].starts_with("<!--") {
+            match text[pos + 4..].find("-->") { Some(e) => pos += 4 + e + 3, None => break }
+        } else if text[pos..].starts_with("<?") {
+            match text[pos + 2..].find("?>") { Some(e) => pos += 2 + e + 2, None => break }
+        } else if text[pos..].starts_with("<!") {
+            match text[pos..].find('>') { Some(e) => pos += e + 1, None => break }
+        } else if text[pos..].starts_with("</") {
+            match text[pos..].find('>') {
+                Some(e) => {
+                    pos += e + 1;
+                    if stack.len() > 1 {
+                        let done = stack.pop().unwrap();
+                        stack.last_mut().unwrap().children.push(done);
+                    }
+                }
+                None => break,
+            }
+        } else if bytes[pos] == b'<' {
+            match text[pos..].find('>') {
+                Some(e) => {
+                    let inner = text[pos + 1..pos + e].trim();
+                    let self_closing = inner.ends_with('/');
+                    let tag = inner.trim_end_matches('/').split_whitespace().next().unwrap_or("").to_string();
+                    let node = XmlNode { tag, text: String::new(), children: Vec::new() };
+                    pos += e + 1;
+                    if self_closing {
+                        stack.last_mut().unwrap().children.push(node);
+                    } else {
+                        stack.push(node);
+                    }
+                }
+                None => break,
+            }
+        } else {
+            let end = text[pos..].find('<').map(|e| pos + e).unwrap_or(bytes.len());
+            let chunk = &text[pos..end];
+            stack.last_mut().unwrap().text.push_str(chunk);
+            pos = end;
+        }
+    }
+    while stack.len() > 1 {
+        let done = stack.pop().unwrap();
+        stack.last_mut().unwrap().children.push(done);
+    }
+    stack.pop().unwrap_or(XmlNode { tag: "#root".to_string(), text: String::new(), children: Vec::new() })
+}
+
+fn xml_child<'a>(node: &'a XmlNode, tag: &str) -> Option<&'a XmlNode> {
+    node.children.iter().find(|c| c.tag == tag)
+}
+fn xml_descendant<'a>(node: &'a XmlNode, tag: &str) -> Option<&'a XmlNode> {
+    if node.tag == tag { return Some(node); }
+    for c in &node.children {
+        if let Some(found) = xml_descendant(c, tag) { return Some(found); }
+    }
+    None
+}
+fn xml_child_text(node: &XmlNode, tag: &str) -> Option<String> {
+    xml_child(node, tag).map(|c| c.text.trim().to_string())
+}
+
+/// Parse the embedded cascade XML. Returns `None` on anything
+/// unexpected (wrong counts, out-of-range feature indices), in
+/// which case the Haar finder is disabled and detection falls
+/// back to the skin finder alone.
+fn parse_haar_cascade(xml: &str) -> Option<HaarCascade> {
+    let root = parse_xml_tree(xml);
+    let cascade = xml_descendant(&root, "cascade")?;
+    let mut features: Vec<Vec<HaarRect>> = Vec::new();
+    for fnode in xml_child(cascade, "features")?.children.iter().filter(|c| c.tag == "_") {
+        let mut rects = Vec::new();
+        for rnode in xml_child(fnode, "rects")?.children.iter().filter(|c| c.tag == "_") {
+            let nums: Vec<&str> = rnode.text.split_whitespace().collect();
+            if nums.len() != 5 { return None; }
+            rects.push(HaarRect {
+                x: nums[0].parse().ok()?,
+                y: nums[1].parse().ok()?,
+                w: nums[2].parse().ok()?,
+                h: nums[3].parse().ok()?,
+                weight: nums[4].parse().ok()?,
+            });
+        }
+        if rects.is_empty() { return None; }
+        features.push(rects);
+    }
+    let mut stages: Vec<(f64, Vec<HaarWeak>)> = Vec::new();
+    for snode in xml_child(cascade, "stages")?.children.iter().filter(|c| c.tag == "_") {
+        let stage_thr: f64 = xml_child_text(snode, "stageThreshold")?.parse().ok()?;
+        let mut weaks = Vec::new();
+        for wnode in xml_child(snode, "weakClassifiers")?.children.iter().filter(|c| c.tag == "_") {
+            // internalNodes text: "0 -1 <feature index> <threshold>"
+            // leafValues text: "<value below threshold> <value above>".
+            let nodes_txt = xml_child_text(wnode, "internalNodes")?;
+            let leaves_txt = xml_child_text(wnode, "leafValues")?;
+            let nodes: Vec<&str> = nodes_txt.split_whitespace().collect();
+            let leaves: Vec<&str> = leaves_txt.split_whitespace().collect();
+            if nodes.len() != 4 || leaves.len() != 2 { return None; }
+            let feature: usize = nodes[2].parse().ok()?;
+            if feature >= features.len() { return None; }
+            weaks.push(HaarWeak {
+                feature,
+                threshold: nodes[3].parse().ok()?,
+                leaf_below: leaves[0].parse().ok()?,
+                leaf_above: leaves[1].parse().ok()?,
+            });
+        }
+        if weaks.is_empty() { return None; }
+        stages.push((stage_thr, weaks));
+    }
+    if features.is_empty() || stages.is_empty() { return None; }
+    Some(HaarCascade { stages, features })
+}
+
+fn haar_cascade() -> Option<&'static HaarCascade> {
+    static CASCADE: std::sync::OnceLock<Option<HaarCascade>> = std::sync::OnceLock::new();
+    CASCADE.get_or_init(|| parse_haar_cascade(include_str!("haarcascade_frontalface_default.xml"))).as_ref()
+}
+
+fn integral_rect(integral: &[i64], stride: usize, x0: i32, y0: i32, x1: i32, y1: i32) -> i64 {
+    let (x0, x1) = (x0.max(0) as usize, x1.max(0) as usize);
+    let (y0, y1) = (y0.max(0) as usize, y1.max(0) as usize);
+    integral[y1 * stride + x1] - integral[y0 * stride + x1] - integral[y1 * stride + x0] + integral[y0 * stride + x0]
+}
+
+/// Evaluate one square window against every cascade stage.
+/// `Some(margin)` (last stage's sum minus its threshold) when
+/// the window passes all stages, `None` at the first failed
+/// stage. Feature values are normalised by the window's own
+/// standard deviation, exactly as the cascade was trained:
+/// `value = (Σ weight·rectsum) / (window area · sd)`.
+fn haar_window_passes(cascade: &HaarCascade, scaled: &[Vec<(i32, i32, i32, i32, f64)>], integral: &[i64], integral2: &[i64], stride: usize, x: i32, y: i32, s: i32) -> Option<f64> {
+    let area = s as i64 * s as i64;
+    let sum = integral_rect(integral, stride, x, y, x + s, y + s) as f64;
+    let sum2 = integral_rect(integral2, stride, x, y, x + s, y + s) as f64;
+    let mean = sum / area as f64;
+    let var = (sum2 / area as f64 - mean * mean).max(0.0);
+    if var < 16.0 { return None; } // flat window: normalising would amplify noise
+    let factor = 1.0 / (area as f64 * var.sqrt());
+    let mut margin = 0.0f64;
+    for (stage_thr, weaks) in &cascade.stages {
+        let mut total = 0.0f64;
+        for weak in weaks {
+            let mut v = 0.0f64;
+            for &(rx0, ry0, rx1, ry1, weight) in &scaled[weak.feature] {
+                v += weight * integral_rect(integral, stride, x + rx0, y + ry0, x + rx1, y + ry1) as f64;
+            }
+            v *= factor;
+            total += if v < weak.threshold { weak.leaf_below } else { weak.leaf_above };
+        }
+        if total < *stage_thr { return None; }
+        margin = total - stage_thr;
+    }
+    Some(margin)
+}
+
+/// Scan `img` with the Haar cascade at a pyramid of window
+/// sizes and return clustered face boxes as fractions
+/// (x, y, w, h). The scan runs on a copy capped at an 800px
+/// long edge (the skin finder's 1600px copy would multiply
+/// the window count for no gain at cascade minimum sizes);
+/// fractions are scale-free, so the returned boxes map
+/// straight back onto the full-size photo.
+fn haar_face_boxes(img: &image::RgbImage) -> (Vec<(f64, f64, f64, f64)>, usize) {
+    use std::borrow::Cow;
+    let cascade = match haar_cascade() { Some(c) => c, None => return (Vec::new(), 0) };
+    let (iw, ih) = (img.width() as i32, img.height() as i32);
+    if iw < 44 || ih < 44 { return (Vec::new(), 0); }
+    let scan: Cow<'_, image::RgbImage> = if iw.max(ih) > 800 {
+        let s = 800.0 / iw.max(ih) as f64;
+        Cow::Owned(fast_box_downscale(img, ((iw as f64 * s).round() as u32).max(8), ((ih as f64 * s).round() as u32).max(8)))
+    } else {
+        Cow::Borrowed(img)
+    };
+    let (sw, sh) = (scan.width() as i32, scan.height() as i32);
+    if sw < 44 || sh < 44 { return (Vec::new(), 0); }
+    // Integral images of luminance and squared luminance.
+    let stride = (sw + 1) as usize;
+    let mut integral = vec![0i64; stride * (sh as usize + 1)];
+    let mut integral2 = vec![0i64; stride * (sh as usize + 1)];
+    let raw = scan.as_raw();
+    for yy in 0..sh {
+        let mut run = 0i64;
+        let mut run2 = 0i64;
+        for xx in 0..sw {
+            let i = ((yy * sw + xx) * 3) as usize;
+            let lum = if i + 2 < raw.len() {
+                (299 * raw[i] as i64 + 587 * raw[i + 1] as i64 + 114 * raw[i + 2] as i64 + 500) / 1000
+            } else { 0 };
+            run += lum;
+            run2 += lum * lum;
+            let idx = (yy as usize + 1) * stride + xx as usize + 1;
+            integral[idx] = integral[idx - stride] + run;
+            integral2[idx] = integral2[idx - stride] + run2;
+        }
+    }
+    // Pyramid scan. (window x, y, size, margin) Feature rects
+    // are pre-scaled once per window size (relative to the
+    // window corner), not re-rounded for every window.
+    let mut hits: Vec<(i32, i32, i32, f64)> = Vec::new();
+    let max_size = sw.min(sh);
+    let mut size = 44i32;
+    'scan: while size <= max_size {
+        let s = size as f64;
+        let scaled: Vec<Vec<(i32, i32, i32, i32, f64)>> = cascade.features.iter().map(|rects| {
+            rects.iter().map(|r| {
+                ((r.x as f64 * s / 24.0).round() as i32,
+                 (r.y as f64 * s / 24.0).round() as i32,
+                 ((r.x + r.w) as f64 * s / 24.0).round() as i32,
+                 ((r.y + r.h) as f64 * s / 24.0).round() as i32,
+                 r.weight)
+            }).collect()
+        }).collect();
+        // Alignment tolerance is relative, and the windows that
+        // matter (a person's face, not a 44px speck in a crowd
+        // shot — the skin finder covers those) are the larger
+        // ones, so step finely there and coarsely below 100px
+        // where most of the window count lives.
+        let step = if size >= 100 { (size / 12).max(4) } else { (size / 6).max(4) };
+        let mut y = 0;
+        while y + size <= sh {
+            let mut x = 0;
+            while x + size <= sw {
+                if let Some(margin) = haar_window_passes(cascade, &scaled, &integral, &integral2, stride, x, y, size) {
+                    hits.push((x, y, size, margin));
+                    if hits.len() > 4000 { break 'scan; }
+                }
+                x += step;
+            }
+            y += step;
+        }
+        size = ((size as f64 * 1.15) as i32).max(size + 4);
+    }
+    let hit_count = hits.len();
+    hits.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+    // Cluster overlapping hits (IoU > 0.25 against the cluster's
+    // best box); a cluster needs ≥2 hits to be called a face.
+    struct Cluster { x: i32, y: i32, s: i32, sum_x: f64, sum_y: f64, sum_s: f64, count: usize }
+    let mut clusters: Vec<Cluster> = Vec::new();
+    for (x, y, s, _margin) in hits {
+        let mut placed = false;
+        for cl in clusters.iter_mut() {
+            let (ix0, iy0) = (x.max(cl.x), y.max(cl.y));
+            let (ix1, iy1) = ((x + s).min(cl.x + cl.s), (y + s).min(cl.y + cl.s));
+            let inter = (ix1 - ix0).max(0) * (iy1 - iy0).max(0);
+            let union = s * s + cl.s * cl.s - inter;
+            if union > 0 && inter as f64 / union as f64 > 0.25 {
+                cl.sum_x += x as f64; cl.sum_y += y as f64; cl.sum_s += s as f64; cl.count += 1;
+                placed = true;
+                break;
+            }
+        }
+        if !placed {
+            clusters.push(Cluster { x, y, s, sum_x: x as f64, sum_y: y as f64, sum_s: s as f64, count: 1 });
+        }
+    }
+    clusters.sort_by(|a, b| b.count.cmp(&a.count));
+    let boxes = clusters.iter()
+        .filter(|c| c.count >= 2)
+        .map(|c| {
+            let n = c.count as f64;
+            let (bx, by, bs) = (c.sum_x / n, c.sum_y / n, c.sum_s / n);
+            (bx / sw as f64, by / sh as f64, bs / sw as f64, bs / sh as f64)
+        })
+        .collect();
+    (boxes, hit_count)
+}
+
+/// Stage timings and rejection counts for one detection run, so a
+/// slow or empty result can be explained with numbers
+/// (`--faces-check`) instead of guessed at.
+#[derive(Clone, Debug, Default)]
+pub struct DetectReport {
+    pub working_w: u32,
+    pub working_h: u32,
+    pub downscale_ms: u128,
+    pub scan_ms: u128,
+    pub recognize_ms: u128,
+    /// Share of working-copy pixels that passed the skin test.
+    pub skin_frac: f64,
+    pub blobs_total: usize,
+    pub rejected_area: usize,
+    pub rejected_aspect: usize,
+    pub rejected_fill: usize,
+    pub rejected_small: usize,
+    /// Skin blobs rejected because no dark eye/mouth-sized hole
+    /// sits inside them (a hand or a bare leg, not a face).
+    pub rejected_no_features: usize,
+    /// Faces recovered by the eye-pair + mouth pattern when the
+    /// face's skin had merged into the background blob.
+    pub rescued: usize,
+    /// Face clusters found by the Haar-cascade finder (before
+    /// de-duplication against the skin/rescue boxes).
+    pub haar_clusters: usize,
+    /// Of those, the ones not already found by the skin path and
+    /// actually added as faces.
+    pub haar_added: usize,
+    /// Raw passing windows before clustering (diagnostics for
+    /// tuning the scan pyramid: hits with no clusters means the
+    /// step/scale grid missed alignments or they were singletons).
+    pub haar_hits: usize,
+}
+
+/// Detect faces in two stages, the way the person described it:
+///
+/// 1. **Find** — on a scaled-down working copy (photos over
+///    2000px shrink to a 1600px long edge; smaller photos are
+///    searched as-is), the skin mask is opened (thin bridges
+///    to skin-coloured surroundings break), then skin-tone
+///    connected components with face-like size/aspect/solidity
+///    become candidate boxes — larger ones only if a dark
+///    eye/mouth hole sits inside, so a hand or a bare leg is
+///    not boxed as a face. A face whose skin merged into a
+///    skin-coloured background over a wide front (warm wood
+///    panelling passes the skin test) is then rescued from
+///    its eyes and mouth: two dark enclosed holes at a
+///    plausible spacing with a third below them seed a box,
+///    grown into the surrounding skin. Independently, a Haar
+///    cascade scan (see [`haar_face_boxes`]) adds any frontal
+///    face it clusters that the colour path missed — the two
+///    finders fail on different photos, so keeping both finds
+///    more faces than either alone, and boxes found by both
+///    are de-duplicated by overlap.
+/// 2. **Recognize** — each kept box is scaled back up to
+///    full-resolution pixels, and quality + the embedding are
+///    measured from the *original* photo inside that box.
+///
+/// Coordinates returned are fractions of the (oriented) image,
+/// as the store requires.
+pub fn detect_faces(img: &image::RgbImage) -> Vec<DetectedFace> {
+    detect_faces_timed(img).0
+}
+
+/// One enclosed non-skin region in the skin mask — an eye, a
+/// mouth, a ceiling light, the gap between two fingers. `ring_med`
+/// is the median luminance of the skin pixels just around the
+/// hole, so "dark" can be judged against the skin actually
+/// surrounding this hole (a deep-skinned face's eyes are only a
+/// little darker than the skin beside them; a fair face's are
+/// far darker) instead of against a fixed brightness.
+#[derive(Clone, Debug)]
+struct MaskHole {
+    x0: u32, y0: u32, x1: u32, y1: u32,
+    area: usize,
+    cx: f64, cy: f64,
+    mean_lum: f64,
+    ring_med: f64,
+}
+
+/// Cross-shaped (4-neighbour) erosion, one pass.
+fn erode_mask(mask: &[u8], dw: u32, dh: u32) -> Vec<u8> {
+    let (w, h) = (dw as usize, dh as usize);
+    let mut out = vec![0u8; mask.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            out[i] = if mask[i] == 1
+                && (x == 0 || mask[i - 1] == 1)
+                && (x + 1 >= w || mask[i + 1] == 1)
+                && (y == 0 || mask[i - w] == 1)
+                && (y + 1 >= h || mask[i + w] == 1)
+            { 1 } else { 0 };
+        }
+    }
+    out
+}
+
+/// Cross-shaped (4-neighbour) dilation, one pass.
+fn dilate_mask(mask: &[u8], dw: u32, dh: u32) -> Vec<u8> {
+    let (w, h) = (dw as usize, dh as usize);
+    let mut out = vec![0u8; mask.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            out[i] = if mask[i] == 1
+                || (x > 0 && mask[i - 1] == 1)
+                || (x + 1 < w && mask[i + 1] == 1)
+                || (y > 0 && mask[i - w] == 1)
+                || (y + 1 < h && mask[i + w] == 1)
+            { 1 } else { 0 };
+        }
+    }
+    out
+}
+
+/// Morphological opening (erode, then dilate back): breaks the
+/// thin bridges where a face's skin touches skin-coloured
+/// surroundings and removes skin-coloured squiggles (carpet
+/// patterns) too thin to be a face, while solid regions larger
+/// than the structuring element come through unchanged.
+fn open_mask(mask: &[u8], dw: u32, dh: u32, iters: usize) -> Vec<u8> {
+    let mut m = mask.to_vec();
+    for _ in 0..iters { m = erode_mask(&m, dw, dh); }
+    for _ in 0..iters { m = dilate_mask(&m, dw, dh); }
+    m
+}
+
+/// Enclosed non-skin components of the skin mask: regions that
+/// do not touch the image border, are at least 20px, and are not
+/// huge (a dress or a chair back is a region, not a hole).
+/// Each carries its mean luminance and the median luminance of
+/// the skin pixels in a 5px ring around its bounding box.
+fn mask_holes(mask: &[u8], sraw: &[u8], dw: u32, dh: u32) -> Vec<MaskHole> {
+    let (w, h) = (dw as usize, dh as usize);
+    let mut seen = vec![0u8; mask.len()];
+    let mut holes = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
+    let max_area = (w * h / 50).max(200);
     for start in 0..mask.len() {
-        if !mask[start] || seen[start] { continue; }
-        let mut stack = vec![start];
-        seen[start] = true;
+        if mask[start] != 0 || seen[start] != 0 { continue; }
+        stack.clear();
+        stack.push(start as u32);
+        seen[start] = 1;
+        let (mut minx, mut miny, mut maxx, mut maxy) = (dw, dh, 0u32, 0u32);
+        let (mut area, mut sx, mut sy, mut lum_sum) = (0usize, 0f64, 0f64, 0f64);
+        let mut touch = false;
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % dw, i / dw);
+            area += 1;
+            sx += x as f64;
+            sy += y as f64;
+            let p = (i as usize) * 3;
+            if p + 2 < sraw.len() {
+                lum_sum += pixel_luminance(sraw[p], sraw[p + 1], sraw[p + 2]);
+            }
+            if x < minx { minx = x; } if y < miny { miny = y; }
+            if x > maxx { maxx = x; } if y > maxy { maxy = y; }
+            if x == 0 || y == 0 || x + 1 >= dw || y + 1 >= dh { touch = true; }
+            if x > 0 { let j = (i - 1) as usize; if mask[j] == 0 && seen[j] == 0 { seen[j] = 1; stack.push(i - 1); } }
+            if x + 1 < dw { let j = (i + 1) as usize; if mask[j] == 0 && seen[j] == 0 { seen[j] = 1; stack.push(i + 1); } }
+            if y > 0 { let j = (i - dw) as usize; if mask[j] == 0 && seen[j] == 0 { seen[j] = 1; stack.push(i - dw); } }
+            if y + 1 < dh { let j = (i + dw) as usize; if mask[j] == 0 && seen[j] == 0 { seen[j] = 1; stack.push(i + dw); } }
+        }
+        if touch || area < 20 || area > max_area { continue; }
+        // Median luminance of the skin just around the hole.
+        let (ex0, ey0) = (minx.saturating_sub(5), miny.saturating_sub(5));
+        let (ex1, ey1) = ((maxx + 5).min(dw - 1), (maxy + 5).min(dh - 1));
+        let mut ring: Vec<f64> = Vec::new();
+        for yy in ey0..=ey1 {
+            for xx in ex0..=ex1 {
+                let idx = (yy as usize) * w + xx as usize;
+                if mask[idx] == 1 {
+                    let p = idx * 3;
+                    if p + 2 < sraw.len() {
+                        ring.push(pixel_luminance(sraw[p], sraw[p + 1], sraw[p + 2]));
+                    }
+                }
+            }
+        }
+        if ring.is_empty() { continue; }
+        ring.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        holes.push(MaskHole {
+            x0: minx, y0: miny, x1: maxx, y1: maxy,
+            area,
+            cx: sx / area as f64, cy: sy / area as f64,
+            mean_lum: lum_sum / area as f64,
+            ring_med: ring[ring.len() / 2],
+        });
+    }
+    holes
+}
+
+/// Skin-mask fraction inside a working-copy rectangle (clamped
+/// to the image), from an integral image built over `mask`.
+fn rect_skin_frac(integral: &[u32], iw: usize, dw: u32, dh: u32, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
+    let xa = (x0.round() as i64).clamp(0, dw as i64) as usize;
+    let xb = (x1.round() as i64).clamp(0, dw as i64) as usize;
+    let ya = (y0.round() as i64).clamp(0, dh as i64) as usize;
+    let yb = (y1.round() as i64).clamp(0, dh as i64) as usize;
+    if xb <= xa || yb <= ya { return 0.0; }
+    let v = (integral[yb * iw + xb] - integral[yb * iw + xa])
+        - (integral[ya * iw + xb] - integral[ya * iw + xa]);
+    v as f64 / ((xb - xa) * (yb - ya)) as f64
+}
+
+pub fn detect_faces_timed(img: &image::RgbImage) -> (Vec<DetectedFace>, DetectReport) {
+    use std::borrow::Cow;
+    use std::time::Instant;
+    let (iw, ih) = (img.width(), img.height());
+    let mut report = DetectReport::default();
+    if iw < 16 || ih < 16 { return (Vec::new(), report); }
+    // ---- stage 1: find, on the working copy ----
+    let t_down = Instant::now();
+    let (dw, dh) = detection_size(iw, ih);
+    report.working_w = dw;
+    report.working_h = dh;
+    let small: Cow<'_, image::RgbImage> = if dw == iw && dh == ih {
+        Cow::Borrowed(img)
+    } else {
+        Cow::Owned(fast_box_downscale(img, dw, dh))
+    };
+    report.downscale_ms = t_down.elapsed().as_millis();
+    let t_scan = Instant::now();
+    let sraw = small.as_raw();
+    let mut mask = vec![0u8; (dw * dh) as usize];
+    let mut skin_px = 0usize;
+    for (i, p) in sraw.chunks_exact(3).enumerate() {
+        if is_skin(p[0], p[1], p[2]) {
+            mask[i] = 1;
+            skin_px += 1;
+        }
+    }
+    report.skin_frac = skin_px as f64 / (dw * dh).max(1) as f64;
+    // Open the mask (2px erosion, then dilation back): breaks
+    // hair-thin bridges to skin-coloured surroundings and thin
+    // skin-coloured pattern lines, so a face that only just
+    // touches the background becomes its own blob again. Faces
+    // whose skin merges into the background over a wide front
+    // (a forehead against warm panelling) stay merged here and
+    // are recovered by the eye/mouth rescue below.
+    let mask = open_mask(&mask, dw, dh, 2);
+    // Enclosed holes (eyes, mouths, lights, finger gaps) in the
+    // opened mask — used both to reject featureless skin blobs
+    // (hands, bare legs) and to rescue merged faces.
+    let holes = mask_holes(&mask, sraw, dw, dh);
+    // Connected components (4-neighbour flood fill over the mask).
+    let mut seen = vec![0u8; mask.len()];
+    // fx, fy, fw, fh, score, area, already_a_face_box
+    let mut blobs: Vec<(f64, f64, f64, f64, f64, usize, bool)> = Vec::new();
+    let mut stack: Vec<u32> = Vec::new();
+    for start in 0..mask.len() {
+        if mask[start] == 0 || seen[start] != 0 { continue; }
+        report.blobs_total += 1;
+        stack.clear();
+        stack.push(start as u32);
+        seen[start] = 1;
         let (mut minx, mut miny, mut maxx, mut maxy, mut area) = (dw, dh, 0u32, 0u32, 0usize);
         while let Some(i) = stack.pop() {
-            let (x, y) = ((i as u32) % dw, (i as u32) / dw);
+            let (x, y) = (i % dw, i / dw);
             area += 1;
             if x < minx { minx = x; } if y < miny { miny = y; }
             if x > maxx { maxx = x; } if y > maxy { maxy = y; }
-            for (nx, ny) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
-                if nx >= dw || ny >= dh { continue; }
-                let j = (ny * dw + nx) as usize;
-                if mask[j] && !seen[j] { seen[j] = true; stack.push(j); }
-            }
+            if x > 0 { let j = (i - 1) as usize; if mask[j] == 1 && seen[j] == 0 { seen[j] = 1; stack.push(i - 1); } }
+            if x + 1 < dw { let j = (i + 1) as usize; if mask[j] == 1 && seen[j] == 0 { seen[j] = 1; stack.push(i + 1); } }
+            if y > 0 { let j = (i - dw) as usize; if mask[j] == 1 && seen[j] == 0 { seen[j] = 1; stack.push(i - dw); } }
+            if y + 1 < dh { let j = (i + dw) as usize; if mask[j] == 1 && seen[j] == 0 { seen[j] = 1; stack.push(i + dw); } }
         }
         let (bw, bh) = ((maxx - minx + 1) as f64, (maxy - miny + 1) as f64);
         let frac_area = area as f64 / (dw * dh) as f64;
         let aspect = bw / bh.max(1.0); // face boxes are near-square, a touch tall
         let fill = area as f64 / (bw * bh).max(1.0);
-        if frac_area < 0.002 || frac_area > 0.30 { continue; }
-        if !(0.5..=1.4).contains(&aspect) { continue; }
-        if fill < 0.5 { continue; }
-        if bw < 12.0 || bh < 14.0 { continue; }
+        // At the 1600px working size a 10px-wide blob is a face
+        // under 1% of the photo width — still worth boxing;
+        // anything smaller cannot embed meaningfully anyway.
+        if frac_area < 0.0004 || frac_area > 0.30 { report.rejected_area += 1; continue; }
+        if !(0.4..=1.4).contains(&aspect) { report.rejected_aspect += 1; continue; }
+        // A face's skin blob is solid: the packed fingers of a
+        // foreground hand or an arm against a patterned carpet
+        // sit well under this, and used to be boxed as faces.
+        if fill < 0.57 { report.rejected_fill += 1; continue; }
+        if bw < 10.0 || bh < 12.0 { report.rejected_small += 1; continue; }
+        // Feature check: a bare thigh in a swimsuit or a palm
+        // is perfectly face-shaped from the outside, but it has
+        // no eyes. A larger blob must contain a dark enclosed
+        // hole (an eye, usually with its brow) in its upper
+        // two-thirds. Waived where eyes cannot resolve yet
+        // (small/distant faces) and for very solid blobs that
+        // do not run off the bottom of the photo (a thigh
+        // cropped by the frame edge fails that last clause).
+        let small_face = (bw < 70.0 || bh < 70.0) && fill >= 0.68;
+        let solid_waiver = fill >= 0.72 && (maxy + 1) < dh;
+        if !small_face && !solid_waiver {
+            let bbox_area = bw * bh;
+            let has_features = holes.iter().any(|hole| {
+                hole.mean_lum < 0.85 * hole.ring_med
+                    && hole.area as f64 >= 0.003 * bbox_area
+                    && hole.x0 >= minx && hole.x1 <= maxx
+                    && hole.y0 >= miny && hole.y1 <= maxy
+                    && (hole.cy - miny as f64) / bh <= 0.65
+            });
+            if !has_features { report.rejected_no_features += 1; continue; }
+        }
         // Score: solid, face-aspect blobs first.
         let aspect_score = 1.0 - (aspect - 0.85).abs().min(0.6);
         let score = fill * 0.7 + aspect_score * 0.3;
-        blobs.push((minx as f64 / dw as f64, miny as f64 / dh as f64, bw / dw as f64, bh / dh as f64, score, area));
+        blobs.push((minx as f64 / dw as f64, miny as f64 / dh as f64, bw / dw as f64, bh / dh as f64, score, area, false));
     }
     blobs.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
     // NMS (IoU 0.4).
-    let mut kept: Vec<(f64, f64, f64, f64, f64, usize)> = Vec::new();
+    let mut kept: Vec<(f64, f64, f64, f64, f64, usize, bool)> = Vec::new();
     for b in blobs {
         if kept.iter().any(|k| iou((k.0, k.1, k.2, k.3), (b.0, b.1, b.2, b.3)) > 0.4) { continue; }
         kept.push(b);
         if kept.len() >= 24 { break; }
     }
     kept.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    // ---- stage 1b: rescue faces merged into the background ----
+    // Warm wood panelling passes the skin test just as skin
+    // does, so a face against it can end up one component with
+    // the whole ceiling — rejected above for size/aspect, face
+    // and all. The eyes survive as dark holes inside that
+    // component, though: two eye holes at a plausible spacing
+    // with a mouth hole below them locate the face even when
+    // its outline is gone. The box is seeded from the landmark
+    // geometry (eyes at 42% height, mouth corners at 82%, eye
+    // spacing 36% of box width), then grown strip by strip
+    // while the skin stays dense — stopping where hair,
+    // clothing or the neck narrowing says the face ends.
+    {
+        let mut dark: Vec<&MaskHole> = holes.iter().filter(|h| h.mean_lum < 0.78 * h.ring_med).collect();
+        dark.sort_by(|a, b| b.area.cmp(&a.area));
+        dark.truncate(160);
+        // Integral image of the opened mask for strip queries.
+        let iw = (dw + 1) as usize;
+        let mut integral = vec![0u32; iw * (dh as usize + 1)];
+        for y in 0..dh {
+            let mut run = 0u32;
+            for x in 0..dw {
+                run += mask[(y * dw + x) as usize] as u32;
+                integral[((y + 1) as usize) * iw + (x as usize + 1)] =
+                    integral[(y as usize) * iw + (x as usize + 1)] + run;
+            }
+        }
+        // (score, x0, y0, x1, y1) in working pixels.
+        let mut cands: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+        for i in 0..dark.len() {
+            for j in (i + 1)..dark.len() {
+                let (a, b) = (dark[i], dark[j]);
+                let sep = ((a.cx - b.cx).powi(2) + (a.cy - b.cy).powi(2)).sqrt();
+                if !(56.0..=650.0).contains(&sep) { continue; }
+                if (a.cy - b.cy).abs() > 0.45 * sep { continue; }
+                // Eyes (with brows) are chunky relative to their
+                // spacing; ceiling-light holes are not.
+                if (a.area as f64) < 0.02 * sep * sep || (b.area as f64) < 0.02 * sep * sep { continue; }
+                if ((a.x1 - a.x0 + 1) as f64) < 0.13 * sep || ((b.x1 - b.x0 + 1) as f64) < 0.13 * sep { continue; }
+                let (mx, my) = ((a.cx + b.cx) / 2.0, (a.cy + b.cy) / 2.0);
+                for c in dark.iter() {
+                    if std::ptr::eq(*c, a) || std::ptr::eq(*c, b) { continue; }
+                    let dem = c.cy - my;
+                    if !(0.45 * sep..=1.9 * sep).contains(&dem) { continue; }
+                    if (c.cx - mx).abs() > 0.45 * sep { continue; }
+                    if (c.area as f64) < 0.012 * sep * sep { continue; }
+                    // Score: chunky holes, and an eye-to-mouth
+                    // distance near the landmark expectation
+                    // (0.40 of box height ≈ 1.24 × eye spacing
+                    // for a 1.12 height/width box; 1.15 leaves
+                    // room for a smile lifting the mouth).
+                    let score = (a.area + b.area + c.area) as f64 / (sep * sep)
+                        - 0.5 * (dem / sep - 1.15).abs();
+                    if score <= 0.0 { continue; }
+                    let hf = dem / 0.40;
+                    let wf = hf / 1.12;
+                    if hf < 40.0 || hf > 1.3 * (dw.max(dh) as f64) { continue; }
+                    let (mut x0, mut y0) = (mx - wf / 2.0, my - 0.42 * hf);
+                    let (mut x1, mut y1) = (x0 + wf, y0 + hf);
+                    if mx < 0.0 || my < 0.0 || mx > dw as f64 || my > dh as f64 { continue; }
+                    // Grow into dense skin, a strip at a time.
+                    let step = (0.03 * hf).max(3.0);
+                    let mut grown = 0.0;
+                    while grown < 0.35 * hf && rect_skin_frac(&integral, iw, dw, dh, x0, y0 - step, x1, y0) >= 0.62 {
+                        y0 -= step; grown += step;
+                    }
+                    let mut grown = 0.0;
+                    while grown < 0.35 * hf && rect_skin_frac(&integral, iw, dw, dh, x0, y1, x1, y1 + step) >= 0.62 {
+                        y1 += step; grown += step;
+                    }
+                    let mut grown = 0.0;
+                    while grown < 0.15 * wf && rect_skin_frac(&integral, iw, dw, dh, x0 - step, y0, x0, y1) >= 0.62 {
+                        x0 -= step; grown += step;
+                    }
+                    let mut grown = 0.0;
+                    while grown < 0.15 * wf && rect_skin_frac(&integral, iw, dw, dh, x1, y0, x1 + step, y1) >= 0.62 {
+                        x1 += step; grown += step;
+                    }
+                    if x1 - x0 < 40.0 || y1 - y0 < 40.0 { continue; }
+                    if rect_skin_frac(&integral, iw, dw, dh, x0, y0, x1, y1) < 0.48 { continue; }
+                    // The features that seeded the box must end
+                    // up inside it.
+                    if !(a.cx > x0 && a.cx < x1 && a.cy > y0 && a.cy < y1
+                        && b.cx > x0 && b.cx < x1 && b.cy > y0 && b.cy < y1
+                        && c.cx > x0 && c.cx < x1 && c.cy > y0 && c.cy < y1) { continue; }
+                    cands.push((score, x0, y0, x1, y1));
+                }
+            }
+        }
+        cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let dwf = dw as f64;
+        let dhf = dh as f64;
+        for (_score, x0, y0, x1, y1) in cands {
+            if kept.len() >= 24 { break; }
+            let cand = (x0 / dwf, y0 / dhf, (x1 - x0) / dwf, (y1 - y0) / dhf);
+            if kept.iter().any(|k| iou((k.0, k.1, k.2, k.3), cand) > 0.35) { continue; }
+            let area = ((x1 - x0) * (y1 - y0) * 0.7) as usize;
+            kept.push((cand.0, cand.1, cand.2, cand.3, 0.8, area, true));
+            report.rescued += 1;
+        }
+    }
+    // ---- stage 1c: Haar-cascade finder (colour-blind) ----
+    // A completely different algorithm from the skin path: it
+    // knows nothing about colour, so it still finds a frontal
+    // face whose skin failed the colour test (deep shade, a
+    // strong cast) or merged into the background over a wide
+    // front. Skin/rescue boxes above take precedence; cascade
+    // clusters overlapping them are de-duplicated away. The
+    // cascade box is already a full face box, like a rescued
+    // one, so it is used as-is in stage 2.
+    {
+        let (haar_boxes, haar_hits) = haar_face_boxes(&small);
+        report.haar_hits = haar_hits;
+        report.haar_clusters = haar_boxes.len();
+        for (hx, hy, hw, hh) in haar_boxes {
+            if kept.len() >= 24 { break; }
+            if hw <= 0.0 || hh <= 0.0 { continue; }
+            let cand = (hx.clamp(0.0, 1.0), hy.clamp(0.0, 1.0), hw.min(1.0), hh.min(1.0));
+            if kept.iter().any(|k| iou((k.0, k.1, k.2, k.3), cand) > 0.35) { continue; }
+            let area = (cand.2 * dw as f64 * cand.3 * dh as f64 * 0.7) as usize;
+            kept.push((cand.0, cand.1, cand.2, cand.3, 0.85, area, true));
+            report.haar_added += 1;
+        }
+        kept.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    report.scan_ms = t_scan.elapsed().as_millis();
+    // ---- stage 2: recognize, from the full-size photo ----
+    let t_rec = Instant::now();
+    let raw = img.as_raw();
     let mut out = Vec::new();
-    for (fx, fy, fw, fh, score, _area) in kept {
+    for (fx, fy, fw, fh, score, _area, already_box) in kept {
         // Tighten a skin blob into a full face box (skin excludes
         // hair/forehead edges): widen a little, extend upward.
-        let bx = (fx - fw * 0.10).clamp(0.0, 1.0);
-        let by = (fy - fh * 0.22).clamp(0.0, 1.0);
-        let bw2 = (fw * 1.20).min(1.0 - bx);
-        let bh2 = (fh * 1.25).min(1.0 - by);
+        // Fractions are scale-free: this box, multiplied by the
+        // full width/height below, is the working-copy box scaled
+        // back up to full-resolution pixels. A rescued box is
+        // already a full face box, so it is used as-is.
+        let (bx, by, bw2, bh2) = if already_box {
+            (fx.clamp(0.0, 1.0), fy.clamp(0.0, 1.0), fw.min(1.0 - fx.max(0.0)), fh.min(1.0 - fy.max(0.0)))
+        } else {
+            let bx = (fx - fw * 0.10).clamp(0.0, 1.0);
+            let by = (fy - fh * 0.22).clamp(0.0, 1.0);
+            (bx, by, (fw * 1.20).min(1.0 - bx), (fh * 1.25).min(1.0 - by))
+        };
         let bbox = (bx, by, bw2, bh2);
         let landmarks_px = estimate_landmarks(bbox, iw as f64, ih as f64);
         let landmarks_frac = LANDMARK_FRACTIONS.map(|(lx, ly)| (bx + lx * bw2, by + ly * bh2));
@@ -544,8 +1493,8 @@ pub fn detect_faces(img: &image::RgbImage) -> Vec<DetectedFace> {
         while yy < cy0 + ch {
             let mut xx = cx0;
             while xx < cx0 + cw {
-                let p = img.get_pixel(xx.min(iw - 1), yy.min(ih - 1)).0;
-                gray.push(0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32);
+                let i = ((yy.min(ih - 1) * iw + xx.min(iw - 1)) * 3) as usize;
+                gray.push(0.299 * raw[i] as f32 + 0.587 * raw[i + 1] as f32 + 0.114 * raw[i + 2] as f32);
                 xx += step_x;
             }
             yy += step_y;
@@ -556,10 +1505,57 @@ pub fn detect_faces(img: &image::RgbImage) -> Vec<DetectedFace> {
         let blur_score = (blur / 250.0).clamp(0.0, 1.0);
         let quality = (0.35 * size_score + 0.30 * blur_score + 0.20 * score + 0.15 * 0.85).clamp(0.0, 1.0);
         let embed_worthy = min_px >= 36.0 && blur > 4.0;
+        // Skin tone as it appears in the photo (median luminance
+        // of the skin pixels in the box) — stored so the
+        // `deep-skin` search can find dark-looking skin without
+        // rescanning the photo.
+        let (skin_luminance, skin_tone) = measure_skin_tone(img, bbox);
+        // Embedding alignment samples the full-size photo.
         let embedding = if embed_worthy { embed_face(img, &landmarks_px) } else { Vec::new() };
-        out.push(DetectedFace { bbox, landmarks_frac, det_score: score.clamp(0.0, 1.0), quality, embedding, embed_worthy });
+        out.push(DetectedFace { bbox, landmarks_frac, det_score: score.clamp(0.0, 1.0), quality, embedding, embed_worthy, skin_tone, skin_luminance });
     }
-    out
+    report.recognize_ms = t_rec.elapsed().as_millis();
+    (out, report)
+}
+
+/// Headless timing report for one photo (`--faces-check <path>`):
+/// how long each stage takes and what was found, as plain numbers.
+/// The photo itself is never shown — this exists so a slow "no
+/// faces" report can be measured instead of guessed at.
+pub fn faces_check(path: &Path) -> Result<String, String> {
+    use std::time::Instant;
+    let t0 = Instant::now();
+    let img_dyn = crate::thumbnails::open_image_displayed(path)?;
+    let decode_ms = t0.elapsed().as_millis();
+    let (iw, ih) = (img_dyn.width(), img_dyn.height());
+    let t1 = Instant::now();
+    let img = match img_dyn {
+        image::DynamicImage::ImageRgb8(b) => b,
+        other => other.to_rgb8(),
+    };
+    let rgb_ms = t1.elapsed().as_millis();
+    let (faces, rep) = detect_faces_timed(&img);
+    let mut out = format!(
+        "{}: {}x{} px\n  decode {} ms, to-rgb {} ms, total {} ms\n  find stage: working copy {}x{} px, downscale {} ms, scan {} ms, recognize (full size) {} ms\n  skin pixels {:.1}%, skin blobs {} (rejected: area {}, aspect {}, fill {}, too small {}, no features {})\n  {} face(s) found ({} by eye/mouth rescue, {} Haar-cascade clusters from {} raw hits, {} of them new)\n",
+        path.display(), iw, ih, decode_ms, rgb_ms, t0.elapsed().as_millis(),
+        rep.working_w, rep.working_h, rep.downscale_ms, rep.scan_ms, rep.recognize_ms,
+        rep.skin_frac * 100.0, rep.blobs_total,
+        rep.rejected_area, rep.rejected_aspect, rep.rejected_fill, rep.rejected_small, rep.rejected_no_features,
+        faces.len(), rep.rescued, rep.haar_clusters, rep.haar_hits, rep.haar_added
+    );
+    for (n, f) in faces.iter().enumerate() {
+        let (x, y, w, h) = f.bbox;
+        let tone = match f.skin_luminance {
+            Some(lum) if !f.skin_tone.is_empty() => format!("skin tone {} (median skin luminance {:.0})", f.skin_tone, lum),
+            _ => "skin tone unknown".to_string(),
+        };
+        out.push_str(&format!(
+            "  face {}: box ({:.0},{:.0})-({:.0},{:.0}) px at full size, {:.0}x{:.0} px, quality {:.2}, embed_worthy {}, {}\n",
+            n + 1, x * iw as f64, y * ih as f64, (x + w) * iw as f64, (y + h) * ih as f64,
+            w * iw as f64, h * ih as f64, f.quality, f.embed_worthy, tone
+        ));
+    }
+    Ok(out)
 }
 
 /// Crop an oriented image to a fractional box with padding.
@@ -610,7 +1606,8 @@ CREATE TABLE IF NOT EXISTS faces(
   embedding BLOB, model_id TEXT, status TEXT NOT NULL DEFAULT 'unassigned',
   person_id INTEGER, era_id INTEGER,
   suggested_person_id INTEGER, suggested_score REAL,
-  imported_seed INTEGER NOT NULL DEFAULT 0, created_at INTEGER);
+  imported_seed INTEGER NOT NULL DEFAULT 0, created_at INTEGER,
+  skin_tone TEXT);
 CREATE INDEX IF NOT EXISTS idx_faces_status ON faces(status);
 CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
 CREATE TABLE IF NOT EXISTS negatives(
@@ -642,10 +1639,18 @@ impl FaceStore {
             conn.execute_batch(SCHEMA_V1).map_err(|e| e.to_string())?;
             conn.pragma_update(None, "user_version", 1i64).ok();
         }
+        if ver < 2 {
+            // v2: per-face measured skin-tone band. Harmless when
+            // the column already exists (a fresh database above);
+            // existing faces keep an unknown tone until their
+            // photo is scanned again (INDEX_VERSION 2 re-detects).
+            conn.execute("ALTER TABLE faces ADD COLUMN skin_tone TEXT", []).ok();
+            conn.pragma_update(None, "user_version", 2i64).ok();
+        }
         let store = Self { conn };
         let _ = store.conn.execute(
             "INSERT OR IGNORE INTO models(id,name,detector,embedder,embedding_dim,installed_at) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![MODEL_ID, "ThunderCraft crop embedder", "built-in skin-blob", "built-in crop128", EMBEDDING_DIM as i64, now_secs()],
+            params![MODEL_ID, "ThunderCraft crop embedder", "built-in skin-blob + haar-cascade", "built-in crop128", EMBEDDING_DIM as i64, now_secs()],
         );
         Ok(store)
     }
@@ -719,9 +1724,10 @@ impl FaceStore {
             suggested_person_id: r.get(15)?, suggested_score: r.get(16)?,
             capture_secs: r.get(17)?, date_reliable: r.get::<_, i64>(18)? != 0,
             imported_seed: r.get::<_, i64>(19)? != 0,
+            skin_tone: r.get::<_, Option<String>>(20)?.unwrap_or_default(),
         })
     }
-    const FACE_COLS: &'static str = "f.id,f.image_id,i.path,f.x,f.y,f.w,f.h,f.det_score,f.quality,f.landmarks,f.embedding,f.model_id,f.status,f.person_id,f.era_id,f.suggested_person_id,f.suggested_score,COALESCE(i.user_capture_time,i.capture_time),COALESCE(i.date_reliable,0),f.imported_seed";
+    const FACE_COLS: &'static str = "f.id,f.image_id,i.path,f.x,f.y,f.w,f.h,f.det_score,f.quality,f.landmarks,f.embedding,f.model_id,f.status,f.person_id,f.era_id,f.suggested_person_id,f.suggested_score,COALESCE(i.user_capture_time,i.capture_time),COALESCE(i.date_reliable,0),f.imported_seed,COALESCE(f.skin_tone,'')";
     fn query_faces(&self, where_sql: &str, params_: &[&dyn rusqlite::ToSql]) -> Result<Vec<Face>, String> {
         let sql = format!("SELECT {} FROM faces f JOIN images i ON i.id=f.image_id WHERE {} ORDER BY f.id", Self::FACE_COLS, where_sql);
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -739,6 +1745,102 @@ impl FaceStore {
     }
     pub fn gallery(&self, person_id: i64) -> Vec<Face> {
         self.faces_for_person(person_id).into_iter().filter(|f| f.is_gallery_worthy()).collect()
+    }
+    /// The faces of one photo with only trustworthy names, for Auto
+    /// Describe: confirmed assignments, plus unassigned faces whose
+    /// best match against the people already in the database clears
+    /// the HIGH band (`decide_band` with the person's own calibrated
+    /// threshold when they have one). Low-band candidates, rejected
+    /// (negative) pairings, people already confirmed on another face
+    /// of the same photo, and reliably-before-birth matches all come
+    /// back unnamed — naming is never asked about and never guessed.
+    /// Nothing is written: this reads the galleries exactly as
+    /// `run_matching` scores them (minus its burst bonus, which can
+    /// only lower the bar by 0.04, so omitting it stays stricter).
+    pub fn recognized_faces_for_image(&self, path: &Path, settings: &FaceSettings) -> Vec<RecognizedFace> {
+        let faces = self.faces_for_image_path(path);
+        let unknown = |f: &Face, score: Option<f64>| RecognizedFace {
+            name: None, bbox: f.bbox(), score, confirmed: false,
+        };
+        if faces.is_empty() { return Vec::new(); }
+        let people: Vec<Person> = self.people().into_iter().filter(|p| !p.hidden).collect();
+        if people.is_empty() {
+            return faces.iter().map(|f| unknown(f, None)).collect();
+        }
+        let eras_by: HashMap<i64, Vec<Era>> = people.iter().map(|p| (p.id, self.eras_for(p.id))).collect();
+        let galleries_by_person: HashMap<i64, Vec<Face>> = people.iter()
+            .map(|p| (p.id, self.gallery(p.id)))
+            .collect();
+        let negatives: HashSet<(i64, i64)> = {
+            let mut set = HashSet::new();
+            if let Ok(mut stmt) = self.conn.prepare("SELECT face_id, person_id FROM negatives") {
+                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+                    for row in rows.flatten() { set.insert(row); }
+                }
+            }
+            set
+        };
+        let confirmed_here: HashSet<i64> = faces.iter()
+            .filter(|f| f.status == "confirmed")
+            .filter_map(|f| f.person_id)
+            .collect();
+        let mut used: HashSet<i64> = HashSet::new();
+        let mut out: Vec<RecognizedFace> = Vec::new();
+        for f in &faces {
+            if f.status == "confirmed" {
+                if let Some(pid) = f.person_id {
+                    if used.insert(pid) {
+                        let name = self.person(pid).map(|p| p.name);
+                        out.push(RecognizedFace { name, bbox: f.bbox(), score: None, confirmed: true });
+                        continue;
+                    }
+                }
+                out.push(unknown(f, None));
+                continue;
+            }
+            if f.embedding.is_empty() {
+                out.push(unknown(f, None));
+                continue;
+            }
+            let mut cands: Vec<(f32, i64)> = Vec::new();
+            for p in &people {
+                if negatives.contains(&(f.id, p.id)) { continue; }
+                if confirmed_here.contains(&p.id) { continue; }
+                if f.date_reliable {
+                    if let (Some(b), Some(t)) = (p.birth_secs(), f.capture_secs) {
+                        if t < b { continue; }
+                    }
+                }
+                if let Some((score, _, _)) = self.score_person(f, p, &eras_by[&p.id], &galleries_by_person[&p.id], settings, false) {
+                    cands.push((score, p.id));
+                }
+            }
+            cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let top_score = cands.first().map(|c| c.0 as f64);
+            let named = cands.first().and_then(|(s1, pid)| {
+                if used.contains(pid) { return None; }
+                let person = people.iter().find(|p| p.id == *pid)?;
+                let (mut t_high, mut t_low) = (settings.t_high, settings.t_low);
+                if let Some(ct) = person.calibrated_threshold {
+                    t_high = ct;
+                    t_low = (ct - 0.08).max(0.05);
+                }
+                let s2 = cands.get(1).map(|c| c.0);
+                if decide_band(*s1, s2, t_high, t_low, settings.margin) == Band::High {
+                    Some((pid, person.name.clone()))
+                } else {
+                    None
+                }
+            });
+            match named {
+                Some((pid, name)) => {
+                    used.insert(*pid);
+                    out.push(RecognizedFace { name: Some(name), bbox: f.bbox(), score: top_score, confirmed: false });
+                }
+                None => out.push(unknown(f, top_score)),
+            }
+        }
+        out
     }
     pub fn suggestions_for_person(&self, person_id: i64) -> Vec<Face> {
         self.query_faces("f.suggested_person_id=?1 AND f.status='suggested'", &[&person_id]).unwrap_or_default()
@@ -797,9 +1899,52 @@ impl FaceStore {
         }
         Ok(())
     }
-    pub fn delete_person(&self, id: i64) -> Result<(), String> {
+    /// Remove a person but keep their faces: the stored face rects
+    /// and fingerprints stay and simply become unrecognised
+    /// unknowns again ("unlink only"). Suggestions pointing at the
+    /// person, learned negatives and their eras go with the person.
+    pub fn unlink_person(&self, id: i64) -> Result<(), String> {
         self.conn.execute("UPDATE faces SET status='unassigned',person_id=NULL,era_id=NULL WHERE person_id=?1", params![id]).map_err(|e| e.to_string())?;
+        self.conn.execute("UPDATE faces SET status='unassigned',suggested_person_id=NULL,suggested_score=NULL WHERE suggested_person_id=?1 AND status='suggested'", params![id]).map_err(|e| e.to_string())?;
         self.conn.execute("DELETE FROM negatives WHERE person_id=?1", params![id]).map_err(|e| e.to_string())?;
+        self.conn.execute("DELETE FROM face_suggestions WHERE person_id=?1", params![id]).map_err(|e| e.to_string())?;
+        self.conn.execute("DELETE FROM eras WHERE person_id=?1", params![id]).map_err(|e| e.to_string())?;
+        self.conn.execute("DELETE FROM people WHERE id=?1", params![id]).map(|_| ()).map_err(|e| e.to_string())
+    }
+    /// Delete a person **and** every face record linked to them:
+    /// the face rects (x/y/w/h), landmarks, fingerprints,
+    /// thumbnails, cluster membership, suggestions and learned
+    /// negatives for their confirmed faces, plus their eras and
+    /// any suggestions other faces had pointing at them. The photo
+    /// files themselves — and the photo index rows — are never
+    /// touched; a photo that becomes faceless simply has no faces
+    /// stored for it. This is the People-list Delete button, so a
+    /// duplicate entry (an empty namesake with 0 faces, or a demo
+    /// person with a few) can be removed completely.
+    pub fn delete_person(&self, id: i64) -> Result<(), String> {
+        let owned: Vec<i64> = {
+            let mut stmt = self.conn.prepare("SELECT id FROM faces WHERE person_id=?1").map_err(|e| e.to_string())?;
+            let rows = stmt.query_map(params![id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+            rows.flatten().collect()
+        };
+        for fid in &owned {
+            self.conn.execute("DELETE FROM thumbnails WHERE face_id=?1", params![fid]).map_err(|e| e.to_string())?;
+            self.conn.execute("DELETE FROM negatives WHERE face_id=?1", params![fid]).map_err(|e| e.to_string())?;
+            self.conn.execute("DELETE FROM face_suggestions WHERE face_id=?1", params![fid]).map_err(|e| e.to_string())?;
+            self.conn.execute("DELETE FROM cluster_members WHERE face_id=?1", params![fid]).map_err(|e| e.to_string())?;
+            self.conn.execute("UPDATE clusters SET representative_face_id=NULL WHERE representative_face_id=?1", params![fid]).map_err(|e| e.to_string())?;
+            self.conn.execute("UPDATE people SET representative_face_id=NULL WHERE representative_face_id=?1", params![fid]).map_err(|e| e.to_string())?;
+            self.conn.execute("UPDATE eras SET representative_face_id=NULL WHERE representative_face_id=?1", params![fid]).map_err(|e| e.to_string())?;
+        }
+        // Clusters left with no faces are gone too.
+        self.conn.execute("DELETE FROM clusters WHERE id NOT IN (SELECT cluster_id FROM cluster_members)", []).map_err(|e| e.to_string())?;
+        // Suggestions other (surviving) faces had pointing at this
+        // person are cleared, not deleted with their rects.
+        self.conn.execute("UPDATE faces SET status='unassigned',suggested_person_id=NULL,suggested_score=NULL WHERE suggested_person_id=?1 AND status='suggested'", params![id]).map_err(|e| e.to_string())?;
+        self.conn.execute("DELETE FROM negatives WHERE person_id=?1", params![id]).map_err(|e| e.to_string())?;
+        self.conn.execute("DELETE FROM face_suggestions WHERE person_id=?1", params![id]).map_err(|e| e.to_string())?;
+        self.conn.execute("DELETE FROM eras WHERE person_id=?1", params![id]).map_err(|e| e.to_string())?;
+        self.conn.execute("DELETE FROM faces WHERE person_id=?1", params![id]).map_err(|e| e.to_string())?;
         self.conn.execute("DELETE FROM people WHERE id=?1", params![id]).map(|_| ()).map_err(|e| e.to_string())
     }
     pub fn merge_people(&self, into: i64, from: i64) -> Result<(), String> {
@@ -953,7 +2098,12 @@ impl FaceStore {
         }
         let img_dyn = crate::thumbnails::open_image_displayed(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let (w, h) = (img_dyn.width(), img_dyn.height());
-        let img = img_dyn.to_rgb8();
+        // Move an already-RGB decode out instead of cloning it
+        // (a full-photo copy used to cost ~0.7s in a slow build).
+        let img = match img_dyn {
+            image::DynamicImage::ImageRgb8(b) => b,
+            other => other.to_rgb8(),
+        };
         let detected = detect_faces(&img);
         // Date reliability rules (6.2): pre-1990 digital, future, or
         // file-time-only dates are unreliable.
@@ -987,8 +2137,8 @@ impl FaceStore {
         for d in &detected {
             let lm = Self::landmarks_text(&d.landmarks_frac);
             let blob = Self::emb_blob(&d.embedding);
-            self.conn.execute("INSERT INTO faces(image_id,x,y,w,h,landmarks,det_score,quality,embedding,model_id,status,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'unassigned',?11)",
-                params![image_id, d.bbox.0, d.bbox.1, d.bbox.2, d.bbox.3, lm, d.det_score, d.quality, if blob.is_empty() { None } else { Some(blob) }, MODEL_ID, now_secs()]).map_err(|e| e.to_string())?;
+            self.conn.execute("INSERT INTO faces(image_id,x,y,w,h,landmarks,det_score,quality,embedding,model_id,status,created_at,skin_tone) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'unassigned',?11,?12)",
+                params![image_id, d.bbox.0, d.bbox.1, d.bbox.2, d.bbox.3, lm, d.det_score, d.quality, if blob.is_empty() { None } else { Some(blob) }, MODEL_ID, now_secs(), if d.skin_tone.is_empty() { None } else { Some(d.skin_tone.as_str()) }]).map_err(|e| e.to_string())?;
             let fid = self.conn.last_insert_rowid();
             // Carry a confirmed assignment over when a new face
             // overlaps an old confirmed face (IoU > 0.5), design 6.1.
@@ -1024,8 +2174,9 @@ impl FaceStore {
         let landmarks_px = estimate_landmarks(bbox, img.width() as f64, img.height() as f64);
         let embedding = embed_face(&img, &landmarks_px);
         let lm_frac = LANDMARK_FRACTIONS.map(|(lx, ly)| (bbox.0 + lx * bbox.2, bbox.1 + ly * bbox.3));
-        self.conn.execute("INSERT INTO faces(image_id,x,y,w,h,landmarks,det_score,quality,embedding,model_id,status,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'unassigned',?11)",
-            params![image_id, bbox.0, bbox.1, bbox.2, bbox.3, Self::landmarks_text(&lm_frac), 0.5, 0.65, Self::emb_blob(&embedding), MODEL_ID, now_secs()]).map_err(|e| e.to_string())?;
+        let (_, manual_tone) = measure_skin_tone(&img, bbox);
+        self.conn.execute("INSERT INTO faces(image_id,x,y,w,h,landmarks,det_score,quality,embedding,model_id,status,created_at,skin_tone) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'unassigned',?11,?12)",
+            params![image_id, bbox.0, bbox.1, bbox.2, bbox.3, Self::landmarks_text(&lm_frac), 0.5, 0.65, Self::emb_blob(&embedding), MODEL_ID, now_secs(), if manual_tone.is_empty() { None } else { Some(manual_tone.as_str()) }]).map_err(|e| e.to_string())?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -1070,13 +2221,16 @@ impl FaceStore {
     /// person-level exclusions (negatives, before-birth,
     /// same-photo, active range) are applied by the caller.
     fn score_person(
-        &self, q: &Face, person: &Person, eras: &[Era], settings: &FaceSettings,
+        &self, q: &Face, person: &Person, eras: &[Era], plain: &[Face], settings: &FaceSettings,
         burst: bool,
     ) -> Option<(f32, Option<i64>, bool)> {
         // returns (score, best_era_id, low_confidence_hint)
+        // `plain` is the person's gallery, preloaded once per
+        // matching run by the caller (it used to be re-queried
+        // from the database for every face×person pair).
         let sigma = sigma_years(person, q.capture_secs);
         let mut galleries: Vec<EraGallery> = Vec::new();
-        let plain: Vec<Face> = self.gallery(person.id);
+        let plain: Vec<Face> = plain.to_vec();
         if eras.is_empty() {
             galleries.push(EraGallery { era: None, faces: plain });
         } else {
@@ -1151,6 +2305,32 @@ impl FaceStore {
             m
         };
         let confirmed_all: Vec<&Face> = all_faces.iter().filter(|f| f.status == "confirmed" && f.person_id.is_some()).collect();
+        // Preloads (same answers, no per-pair database work): the
+        // rejection list, each person's gallery, each person's
+        // confirmed faces for the burst check, and people by id
+        // for the threshold lookups below. Without these, matching
+        // after indexing one viewed photo re-queried the database
+        // for every face×person pair.
+        let negatives: HashSet<(i64, i64)> = {
+            let mut set = HashSet::new();
+            if let Ok(mut stmt) = self.conn.prepare("SELECT face_id, person_id FROM negatives") {
+                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+                    for row in rows.flatten() { set.insert(row); }
+                }
+            }
+            set
+        };
+        let galleries_by_person: HashMap<i64, Vec<Face>> = people.iter()
+            .map(|p| (p.id, self.gallery(p.id)))
+            .collect();
+        let confirmed_by_person: HashMap<i64, Vec<&Face>> = {
+            let mut m: HashMap<i64, Vec<&Face>> = HashMap::new();
+            for f in &confirmed_all {
+                if let Some(pid) = f.person_id { m.entry(pid).or_default().push(f); }
+            }
+            m
+        };
+        let people_by_id: HashMap<i64, &Person> = people.iter().map(|p| (p.id, p)).collect();
         self.conn.execute("DELETE FROM face_suggestions", []).map_err(|e| e.to_string())?;
         self.conn.execute("UPDATE faces SET suggested_person_id=NULL,suggested_score=NULL,status='unassigned' WHERE status='suggested'", []).map_err(|e| e.to_string())?;
         // Candidate scores per face.
@@ -1162,7 +2342,7 @@ impl FaceStore {
             let same_photo = confirmed_by_image.get(&q.image_id);
             let mut cands: Vec<Cand> = Vec::new();
             for p in &people {
-                if self.is_negative(q.id, p.id) { continue; }
+                if negatives.contains(&(q.id, p.id)) { continue; }
                 if q.date_reliable {
                     if let (Some(b), Some(t)) = (p.birth_secs(), q.capture_secs) {
                         if t < b { continue; } // reliably before birth: hard exclusion
@@ -1172,13 +2352,15 @@ impl FaceStore {
                 // Burst bonus: a confirmed face of P within minutes,
                 // in the same folder, in another photo.
                 let burst = q.capture_secs.map(|tq| {
-                    confirmed_all.iter().any(|c| {
-                        c.person_id == Some(p.id) && c.image_id != q.image_id
-                            && c.image_path.parent() == q.image_path.parent()
-                            && c.capture_secs.map(|tc| (tq - tc).abs() <= 600).unwrap_or(false)
-                    })
+                    confirmed_by_person.get(&p.id).map(|list| {
+                        list.iter().any(|c| {
+                            c.image_id != q.image_id
+                                && c.image_path.parent() == q.image_path.parent()
+                                && c.capture_secs.map(|tc| (tq - tc).abs() <= 600).unwrap_or(false)
+                        })
+                    }).unwrap_or(false)
                 }).unwrap_or(false);
-                if let Some((score, era_id, young)) = self.score_person(q, p, &eras_by[&p.id], settings, burst) {
+                if let Some((score, era_id, young)) = self.score_person(q, p, &eras_by[&p.id], &galleries_by_person[&p.id], settings, burst) {
                     cands.push(Cand { person_id: p.id, era_id, score, young });
                 }
             }
@@ -1205,9 +2387,8 @@ impl FaceStore {
                 // cands already collapsed to one entry per person.
                 let s1 = cands[0].score;
                 let s2 = if cands.len() > 1 { Some(cands[1].score) } else { None };
-                let person0 = self.person(cands[0].person_id);
                 let (mut t_high, mut t_low) = (settings.t_high, settings.t_low);
-                if let Some(p0) = &person0 {
+                if let Some(p0) = people_by_id.get(&cands[0].person_id) {
                     if let Some(ct) = p0.calibrated_threshold { t_high = ct; t_low = (ct - 0.08).max(0.05); }
                 }
                 if cands[0].young { t_low = (t_low - 0.08).max(0.05); }
@@ -1217,7 +2398,7 @@ impl FaceStore {
                 let mut chosen: Option<&Cand> = None;
                 for (rank, c) in cands.iter().enumerate() {
                     if claimed.contains(&c.person_id) { continue; }
-                    let ct = self.person(c.person_id).and_then(|p| p.calibrated_threshold);
+                    let ct = people_by_id.get(&c.person_id).and_then(|p| p.calibrated_threshold);
                     let lo = ct.map(|v| (v - 0.08).max(0.05)).unwrap_or(t_low);
                     if (c.score as f64) < lo && rank > 0 { continue; }
                     chosen = Some(c);
@@ -1439,6 +2620,26 @@ impl FaceStore {
     pub fn paths_for_person(&self, person_id: i64) -> HashSet<PathBuf> {
         self.faces_for_person(person_id).into_iter().map(|f| f.image_path).collect()
     }
+    /// Photos (paths) with at least one stored face whose measured
+    /// skin-tone band is among `bands` — the `deep-skin` search.
+    /// Only photos already scanned for faces have tones stored;
+    /// faces indexed before the tone column was added keep an
+    /// unknown tone until their photo is scanned again.
+    pub fn paths_with_skin_tones(&self, bands: &[&str]) -> HashSet<PathBuf> {
+        let mut out = HashSet::new();
+        for band in bands {
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT DISTINCT i.path FROM faces f JOIN images i ON i.id=f.image_id WHERE f.skin_tone=?1",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![band], |r| r.get::<_, String>(0)) {
+                    for row in rows.flatten() {
+                        out.insert(PathBuf::from(row));
+                    }
+                }
+            }
+        }
+        out
+    }
     /// Photo path -> confirmed person names (tile badges, 11.6).
     pub fn photo_people(&self) -> HashMap<PathBuf, String> {
         let mut m: HashMap<PathBuf, Vec<String>> = HashMap::new();
@@ -1650,6 +2851,12 @@ pub struct FaceUiState {
     pub filter_paths: HashSet<PathBuf>,
     pub person_filter: Option<(i64, String)>,
     pub selected_person: Option<i64>,
+    /// Which person the People scroll area last showed (`Some`
+    /// outer = seen at all). When it differs from
+    /// `selected_person`, the list starts back at the top — so
+    /// opening a person, and coming back via the People tab or
+    /// "‹ Back to all people", never inherits the last offset.
+    pub people_scroll_seen: Option<Option<i64>>,
     pub edit_for: Option<i64>,
     pub review_tab: bool,
     pub era_filter: Option<i64>,
@@ -1664,6 +2871,10 @@ pub struct FaceUiState {
     pub new_active_from: String,
     pub new_active_to: String,
     pub faces_on: bool,
+    /// The top face-picker bar was dismissed with its ✕ button:
+    /// hidden until Faces is toggled on again, or Draw-a-rect is
+    /// started (from the menu), which brings the bar back.
+    pub picker_dismissed: bool,
     pub show_unrecognised: bool,
     pub add_face_mode: bool,
     pub add_drag_start: Option<egui::Pos2>,
@@ -1690,18 +2901,21 @@ pub struct FaceUiState {
     pub person_from_edit: String,
     pub person_to_edit: String,
     pub merge_target: Option<i64>,
-    pub delete_person_confirm: bool,
+    /// Person whose Delete confirmation is open, if any. Set from
+    /// a People-list card's Delete button or from the person's own
+    /// page; only that person's confirmation block is shown.
+    pub delete_person_confirm_for: Option<i64>,
 }
 impl FaceUiState {
     pub fn new(db_path: PathBuf) -> Self {
         Self {
             db_path, summaries: Vec::new(), photo_people: HashMap::new(), pending_total: 0,
-            filter_paths: HashSet::new(), person_filter: None, selected_person: None, edit_for: None,
+            filter_paths: HashSet::new(), person_filter: None, selected_person: None, people_scroll_seen: None, edit_for: None,
             review_tab: false, era_filter: None, search: String::new(), sort_mode: 0,
             review_sort_date: false, review_picks: HashSet::new(), review_inited_for: None,
             show_add_person: false, new_name: String::new(), new_birth: String::new(),
             new_active_from: String::new(), new_active_to: String::new(),
-            faces_on: false, show_unrecognised: false, add_face_mode: false, add_drag_start: None,
+            faces_on: false, picker_dismissed: false, show_unrecognised: false, add_face_mode: false, add_drag_start: None,
             selected_face: None, name_entry: String::new(), pending_mismatch: None,
             fix_date_text: String::new(), apply_fix_to_folder: false, undo: None,
             tex_cache: HashMap::new(), index_rx: None, index_progress: (0, 0),
@@ -1710,7 +2924,7 @@ impl FaceUiState {
             era_label: String::new(), era_start: String::new(), era_end: String::new(),
             proposed_eras: Vec::new(), person_name_edit: String::new(), person_birth_edit: String::new(),
             person_from_edit: String::new(), person_to_edit: String::new(), merge_target: None,
-            delete_person_confirm: false,
+            delete_person_confirm_for: None,
         }
     }
     fn reset_person_edits(&mut self, store: &FaceStore, person_id: i64) {
@@ -1725,8 +2939,29 @@ impl FaceUiState {
         self.review_inited_for = None;
         self.proposed_eras.clear();
         self.era_filter = None;
-        self.delete_person_confirm = false;
+        self.delete_person_confirm_for = None;
         self.merge_target = None;
+    }
+    /// Close the selected-face panel (the strip at the bottom of
+    /// the photo) without changing anything about the face: no
+    /// assignment, ignore or deletion, and any half-typed name or
+    /// date-fix prompt is dropped with it. The face boxes stay on
+    /// screen, so another face can be clicked straight away; Undo
+    /// (Ctrl+Z) still works for the last real change.
+    pub fn dismiss_selected_face(&mut self) {
+        self.selected_face = None;
+        self.name_entry.clear();
+        self.pending_mismatch = None;
+        self.fix_date_text.clear();
+    }
+    /// Close the top face-picker bar (its ✕ button): the bar hides
+    /// and any half-drawn missed-face rectangle is cancelled. Face
+    /// boxes stay as they are. Turning Faces on again, or starting
+    /// Draw-a-rect from a menu, brings the bar back.
+    pub fn dismiss_picker(&mut self) {
+        self.picker_dismissed = true;
+        self.add_face_mode = false;
+        self.add_drag_start = None;
     }
 }
 pub fn year_of_date_str(s: Option<&str>) -> String {
@@ -1763,8 +2998,100 @@ impl crate::ImageApp {
             None => FaceSettings::default(),
         }
     }
+    /// Whether face boxes are showing in the viewer right now: the
+    /// per-photo switch, or the "Always" viewer mode. This is what
+    /// the top-row Faces switch displays, so the switch can never
+    /// say off while boxes are on screen (or the reverse).
+    pub fn faces_effective_on(&self) -> bool {
+        self.face_ui.faces_on || self.face_settings_now().viewer_mode == 2
+    }
+    /// The top-row Faces switch, on or off. Turning on also turns
+    /// face recognition itself on (otherwise the switch would claim
+    /// "on" while the overlay draws nothing) and shows unrecognised
+    /// faces, so a new person can be named from the viewer. Turning
+    /// off cancels a half-drawn "add a missed face" box, and steps
+    /// an "Always" viewer mode back to on-request so the boxes
+    /// really stop.
+    pub fn set_faces_on(&mut self, on: bool) {
+        if on {
+            self.face_ui.faces_on = true;
+            // A fresh Faces-on brings a dismissed picker bar back.
+            self.face_ui.picker_dismissed = false;
+            self.face_ui.show_unrecognised = true;
+            if let Some(sa) = &self.face_store {
+                if let Ok(st) = sa.lock() {
+                    let mut s = st.settings();
+                    let mut changed = false;
+                    if !s.enabled { s.enabled = true; changed = true; }
+                    if s.viewer_mode == 0 { s.viewer_mode = 1; changed = true; }
+                    if changed { let _ = st.save_settings(&s); }
+                }
+            }
+        } else {
+            self.face_ui.faces_on = false;
+            self.face_ui.add_face_mode = false;
+            self.face_ui.add_drag_start = None;
+            if let Some(sa) = &self.face_store {
+                if let Ok(st) = sa.lock() {
+                    let mut s = st.settings();
+                    if s.viewer_mode == 2 {
+                        s.viewer_mode = 1;
+                        let _ = st.save_settings(&s);
+                    }
+                }
+            }
+            self.face_ui.picker_dismissed = false;
+            self.face_ui.dismiss_selected_face();
+        }
+    }
     pub fn face_pending_label(&self) -> String {
         if self.face_ui.pending_total > 0 { format!("People ({})", self.face_ui.pending_total) } else { "People".to_string() }
+    }
+    /// Carry out a confirmed person removal from the People list
+    /// or the person's page (`erase_faces`: also remove their face
+    /// rects/fingerprints/thumbnails; otherwise their faces stay
+    /// as unrecognised unknowns). Photo files are never touched.
+    /// Clears any UI state pointing at the person (open page,
+    /// folder filter, selected face, cached face thumbnails) and
+    /// refreshes the counts, so the card vanishes at once.
+    pub fn face_delete_person(&mut self, person_id: i64, erase_faces: bool) {
+        let name = self.face_ui.summaries.iter().find(|s| s.person.id == person_id)
+            .map(|s| s.person.name.clone()).unwrap_or_else(|| "That person".to_string());
+        let confirmed = self.face_ui.summaries.iter().find(|s| s.person.id == person_id)
+            .map(|s| s.confirmed).unwrap_or(0);
+        let done = self.face_store.clone().and_then(|sa| sa.lock().ok().map(|st| {
+            if erase_faces { st.delete_person(person_id) } else { st.unlink_person(person_id) }
+        }));
+        match done {
+            Some(Ok(())) => {
+                if self.face_ui.selected_person == Some(person_id) {
+                    self.face_ui.selected_person = None;
+                    self.face_ui.edit_for = None;
+                }
+                if matches!(&self.face_ui.person_filter, Some((pid, _)) if *pid == person_id) {
+                    self.face_ui.person_filter = None;
+                    self.face_ui.filter_paths.clear();
+                }
+                if self.face_ui.delete_person_confirm_for == Some(person_id) {
+                    self.face_ui.delete_person_confirm_for = None;
+                }
+                self.face_ui.review_picks.clear();
+                self.face_ui.tex_cache.clear();
+                self.face_ui.dismiss_selected_face();
+                self.face_refresh();
+                if erase_faces {
+                    if confirmed > 0 {
+                        self.set_status(format!("{name} removed — the person, {confirmed} face rect(s), fingerprints and links are gone. Your photos were not touched."));
+                    } else {
+                        self.set_status(format!("{name} removed — the empty entry and its links are gone. Your photos were not touched."));
+                    }
+                } else {
+                    self.set_status(format!("{name} removed — their faces are unrecognised again (rects kept). Your photos were not touched."));
+                }
+            }
+            Some(Err(e)) => self.set_status(format!("Could not remove {name}: {e}")),
+            None => self.set_status("The face database is unavailable, so nobody was removed.".to_string()),
+        }
     }
     /// Refresh the cheap cached summaries (people grid counts,
     /// tile badges, the person filter's path set).
@@ -1835,6 +3162,67 @@ impl crate::ImageApp {
         let reqs = self.face_index_reqs(&paths);
         self.face_start_index(reqs, false);
         self.set_status("Looking for faces in this folder in the background — the viewer stays responsive.".to_string());
+    }
+    /// Scan the open folder so the `deep-skin` search has measured
+    /// skin tones to work on. Same background scan as above, but
+    /// offered from the Filter menu's skin-tone entry, so it does
+    /// not first require switching face recognition on; the
+    /// status line says plainly what the measurement is (and is
+    /// not) while it runs.
+    pub fn face_scan_folder_for_skin_tone(&mut self) {
+        if self.face_ui.index_rx.is_some() {
+            self.set_status("Already scanning for faces — the deep-skin search will pick the results up when it finishes.".to_string());
+            return;
+        }
+        let paths: Vec<PathBuf> = self.photos.iter().map(|p| p.path.clone()).collect();
+        if paths.is_empty() {
+            self.set_status("Open a folder first, then the deep-skin search can scan its faces.".to_string());
+            return;
+        }
+        let reqs = self.face_index_reqs(&paths);
+        self.face_start_index(reqs, false);
+        self.set_status("Looking for faces in this folder in the background… When done, “deep-skin” in Search shows photos with a brown or deep skin tone as measured in the photo. That is a visible tone, not anyone's race or nationality.".to_string());
+    }
+    /// Scan one photo for faces from the in-window face picker.
+    /// `force` re-runs detection even when the photo was already
+    /// indexed (the picker's "Scan this photo" — that is how a face
+    /// missed the first time gets another chance). Returns false
+    /// without starting anything while a scan is already running.
+    pub fn face_scan_photo(&mut self, photo: &crate::Photo, force: bool) -> bool {
+        if self.face_ui.index_rx.is_some() {
+            self.set_status("Already scanning for faces — let that finish first.".to_string());
+            return false;
+        }
+        self.face_ui.tried_view_paths.insert(photo.path.clone());
+        let reqs = self.face_index_reqs(&[photo.path.clone()]);
+        self.face_start_index(reqs, force);
+        self.set_status(if force {
+            "Scanning this photo for faces again…".to_string()
+        } else {
+            "Scanning this photo for faces…".to_string()
+        });
+        true
+    }
+    /// Draw-a-rect mode for a missed face (the picker's other half).
+    /// Turning it on shows unrecognised faces too, so the box just
+    /// drawn is visible to name straight away; turning it off drops
+    /// any half-drawn rectangle.
+    pub fn face_set_draw_mode(&mut self, on: bool) {
+        let was = self.face_ui.add_face_mode;
+        self.face_ui.add_face_mode = on;
+        self.face_ui.add_drag_start = None;
+        if on {
+            // Drawing needs the picker bar visible (its Stop button).
+            self.face_ui.picker_dismissed = false;
+            self.face_ui.show_unrecognised = true;
+            self.set_status("Drag a rectangle around the missed face on the photo. Esc cancels.".to_string());
+        } else if was {
+            self.set_status("Stopped drawing a face.".to_string());
+        }
+    }
+    pub fn face_toggle_draw_mode(&mut self) {
+        let on = !self.face_ui.add_face_mode;
+        self.face_set_draw_mode(on);
     }
     fn face_push_undo(&mut self, face_id: i64, note: &str) {
         if let Some(store_arc) = &self.face_store {
@@ -1991,7 +3379,7 @@ impl crate::ImageApp {
     /// Faces the viewer overlay shows for a photo (design 10/11.1):
     /// confirmed and high-confidence suggestions; unknown faces
     /// only behind "show unrecognised".
-    fn face_visible_list(&self, path: &Path) -> Vec<Face> {
+    pub fn face_visible_list(&self, path: &Path) -> Vec<Face> {
         let Some(store_arc) = &self.face_store else { return Vec::new() };
         let Ok(store) = store_arc.lock() else { return Vec::new() };
         let settings = store.settings();
@@ -2019,6 +3407,26 @@ impl crate::ImageApp {
         ));
         if ctrl_z && self.face_ui.undo.is_some() && matches!(self.mode, crate::Mode::View | crate::Mode::People) {
             self.face_do_undo();
+            return true;
+        }
+        // Esc cancels a half-drawn missed-face box instead of
+        // leaving the big View (the picker's "Stop drawing" key).
+        if self.face_ui.add_face_mode && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.face_set_draw_mode(false);
+            return true;
+        }
+        // Esc closes the selected-face panel first (its ✕ Dismiss
+        // button does the same) instead of leaving the big View;
+        // with a date-fix prompt up, Esc just drops the prompt and
+        // keeps the panel. handle_keys runs this before its own
+        // Esc-to-gallery handling, so the panel gets first claim.
+        if self.mode == crate::Mode::View && self.face_ui.selected_face.is_some()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.face_ui.pending_mismatch.is_some() {
+                self.face_ui.pending_mismatch = None;
+            } else {
+                self.face_ui.dismiss_selected_face();
+            }
             return true;
         }
         if self.mode != crate::Mode::View || !self.face_ui.faces_on { return false; }
@@ -2073,12 +3481,49 @@ impl crate::ImageApp {
         }
     }
 
+    /// Go to People the way clicking the People tab does: always
+    /// the all-people list, never whichever person's page was open
+    /// (the person: they chose a person with no headshots, then
+    /// took ages to find the "‹ All People" button — now the tab
+    /// they already know how to click takes them back). Internal
+    /// jumps that land on a specific person (merging, naming a
+    /// discovered group) set `selected_person` directly instead
+    /// and don't come through here.
+    pub fn go_to_people_all(&mut self) {
+        self.mode = crate::Mode::People;
+        self.face_ui.selected_person = None;
+        self.face_ui.edit_for = None;
+        self.face_ui.review_tab = false;
+    }
+
+    /// Whether the People list should start at the top this frame:
+    /// true when the person on screen changed since last frame
+    /// (opened a person, came back to all people, switched tabs).
+    pub(crate) fn people_scroll_reset(&mut self) -> bool {
+        let reset = self.face_ui.people_scroll_seen != Some(self.face_ui.selected_person);
+        self.face_ui.people_scroll_seen = Some(self.face_ui.selected_person);
+        reset
+    }
+
     pub fn people_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.face_poll(ctx);
         let settings = self.face_settings_now();
         // Header.
         ui.horizontal(|ui| {
-            ui.heading(egui::RichText::new("People").color(crate::TXT).size(18.0));
+            // While a person's page is open, the "People" heading
+            // itself is the way back to everyone (hover says so) —
+            // same as clicking the People tab at the top, and much
+            // easier to find than the small button down in the page.
+            if self.face_ui.selected_person.is_some() {
+                if ui.button(egui::RichText::new("People").color(crate::TXT).size(18.0).strong())
+                    .on_hover_text("Back to all people")
+                    .clicked() {
+                    self.face_ui.selected_person = None;
+                    self.face_ui.edit_for = None;
+                }
+            } else {
+                ui.heading(egui::RichText::new("People").color(crate::TXT).size(18.0));
+            }
             if settings.enabled {
                 let (np, nc, npend, nunk, nimg) = self.face_store.as_ref()
                     .and_then(|s| s.lock().ok().map(|g| { let st = g.stats(); (st.0, st.1, st.2, st.3, st.4) }))
@@ -2146,7 +3591,10 @@ impl crate::ImageApp {
         if self.face_ui.show_add_person {
             self.face_add_person_form(ui);
         }
-        egui::ScrollArea::vertical().id_source("people_scroll").show(ui, |ui| {
+        let people_reset = self.people_scroll_reset();
+        let mut people_sa = egui::ScrollArea::vertical().id_source("people_scroll");
+        if people_reset { people_sa = people_sa.vertical_scroll_offset(0.0); }
+        people_sa.show(ui, |ui| {
             if let Some(pid) = self.face_ui.selected_person {
                 self.face_person_detail(ui, ctx, pid);
             } else {
@@ -2244,6 +3692,8 @@ impl crate::ImageApp {
                 for s in chunk {
                     let mut open = false;
                     let mut show_photos = false;
+                    let mut delete_erase = false;
+                    let mut delete_unlink = false;
                     ui.vertical(|ui| {
                         ui.set_width(160.0);
                         ui.group(|ui| {
@@ -2266,7 +3716,32 @@ impl crate::ImageApp {
                             ui.horizontal(|ui| {
                                 if ui.button(egui::RichText::new("Open").color(crate::TXT).size(11.5)).clicked() { open = true; }
                                 if ui.button(egui::RichText::new("Photos").color(crate::TXT).size(11.5)).clicked() { show_photos = true; }
+                                // Remove right in the list, so a
+                                // duplicate entry (the second Darlene
+                                // with 0 faces, a stray demo person)
+                                // can be removed where it sits. Called
+                                // Remove, not Delete: the confirmation
+                                // spells out that photo files stay put.
+                                if ui.button(egui::RichText::new("Remove").color(egui::Color32::from_rgb(230, 120, 110)).size(11.5))
+                                    .on_hover_text("Remove this person entry — your photo files are not touched.")
+                                    .clicked() {
+                                    self.face_ui.delete_person_confirm_for = Some(s.person.id);
+                                }
                             });
+                            if self.face_ui.delete_person_confirm_for == Some(s.person.id) {
+                                ui.label(egui::RichText::new(format!("Remove {}?", s.person.name)).color(crate::TXT).size(11.5).strong());
+                                if s.confirmed > 0 {
+                                    ui.label(egui::RichText::new(format!("Removes this person and their {} face rect(s), fingerprints and links. Suggestions pointing at them are cleared. Your photo files stay put.", s.confirmed)).color(crate::MUTED).size(11.0));
+                                } else {
+                                    ui.label(egui::RichText::new("Removes this empty entry and its links. Your photo files stay put.").color(crate::MUTED).size(11.0));
+                                }
+                                if s.pending > 0 {
+                                    ui.label(egui::RichText::new(format!("({} to review will be cleared.)", s.pending)).color(crate::MUTED).size(11.0));
+                                }
+                                if ui.button(egui::RichText::new("Yes — remove person & faces").color(egui::Color32::from_rgb(230, 120, 110)).size(11.5)).clicked() { delete_erase = true; }
+                                if ui.button(egui::RichText::new("Unlink only (keep faces)").color(crate::TXT).size(11.5)).clicked() { delete_unlink = true; }
+                                if ui.button(egui::RichText::new("Keep").color(crate::TXT).size(11.5)).clicked() { self.face_ui.delete_person_confirm_for = None; }
+                            }
                         });
                     });
                     if open {
@@ -2280,6 +3755,11 @@ impl crate::ImageApp {
                             if let Ok(store) = store_arc.lock() { self.face_ui.filter_paths = store.paths_for_person(s.person.id); }
                         }
                         self.mode = crate::Mode::Manage;
+                    }
+                    if delete_erase {
+                        self.face_delete_person(s.person.id, true);
+                    } else if delete_unlink {
+                        self.face_delete_person(s.person.id, false);
                     }
                 }
             });
@@ -2312,7 +3792,9 @@ impl crate::ImageApp {
         }
         let mut back = false;
         ui.horizontal(|ui| {
-            if ui.button(egui::RichText::new("‹ All people").color(crate::TXT)).clicked() { back = true; }
+            if ui.button(egui::RichText::new("‹ Back to all people").color(crate::TXT).size(13.0).strong())
+                .on_hover_text("Back to the all-people list — or just click the People tab at the top.")
+                .clicked() { back = true; }
             ui.add(egui::TextEdit::singleline(&mut self.face_ui.person_name_edit).desired_width(180.0));
             if ui.button(egui::RichText::new("Rename").color(crate::TXT)).clicked() {
                 let name = self.face_ui.person_name_edit.trim().to_string();
@@ -2357,7 +3839,7 @@ impl crate::ImageApp {
                 ui.label(egui::RichText::new(format!("own threshold {:.2}", person.calibrated_threshold.unwrap())).color(crate::MUTED).size(11.5));
             }
         });
-        // Merge + delete.
+        // Merge + remove.
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Merge into").color(crate::MUTED).size(12.0));
             let others: Vec<Person> = self.face_ui.summaries.iter().map(|s| s.person.clone()).filter(|p| p.id != person_id).collect();
@@ -2382,20 +3864,41 @@ impl crate::ImageApp {
                     self.set_status("Choose the person to merge into first.".to_string());
                 }
             }
-            if self.face_ui.delete_person_confirm {
-                if ui.button(egui::RichText::new("Confirm delete person").color(egui::Color32::from_rgb(230, 120, 110))).clicked() {
-                    if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.delete_person(person_id); } }
-                    self.face_refresh();
-                    self.face_ui.selected_person = None;
-                    self.set_status("Person deleted; their faces are unknown again (not deleted).");
-                    ui.ctx().request_repaint();
-                    return;
-                }
-                if ui.button("Keep").clicked() { self.face_ui.delete_person_confirm = false; }
-            } else if ui.button(egui::RichText::new("Delete person…").color(crate::MUTED)).clicked() {
-                self.face_ui.delete_person_confirm = true;
+            if ui.button(egui::RichText::new("Remove person…").color(egui::Color32::from_rgb(230, 120, 110))).clicked() {
+                self.face_ui.delete_person_confirm_for = Some(person_id);
             }
         });
+        // Remove confirmation (same choice as the People-list cards):
+        // erase the person and their face rects/links, or only
+        // unlink them so the faces stay as unknowns. Photo files
+        // are never touched either way.
+        if self.face_ui.delete_person_confirm_for == Some(person_id) {
+            let mut erase = false;
+            let mut unlink = false;
+            ui.group(|ui| {
+                ui.label(egui::RichText::new(format!("Remove {}?", person.name)).color(crate::TXT).size(13.0).strong());
+                if gallery.is_empty() {
+                    ui.label(egui::RichText::new("This entry has no faces. Removing takes away the entry and its links — your photo files stay put.").color(crate::MUTED).size(12.0));
+                } else {
+                    ui.label(egui::RichText::new(format!("“Remove person & faces” removes this person and their {} face rect(s), fingerprints, thumbnails and links (eras and suggestions go too). Your photo files stay put. “Unlink only” keeps the face boxes as unrecognised unknowns.", gallery.len())).color(crate::MUTED).size(12.0));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(egui::RichText::new("Yes — remove person & faces").color(egui::Color32::from_rgb(230, 120, 110))).clicked() { erase = true; }
+                    if ui.button(egui::RichText::new("Unlink only (keep faces)").color(crate::TXT)).clicked() { unlink = true; }
+                    if ui.button("Keep").clicked() { self.face_ui.delete_person_confirm_for = None; }
+                });
+            });
+            if erase {
+                self.face_delete_person(person_id, true);
+                ui.ctx().request_repaint();
+                return;
+            }
+            if unlink {
+                self.face_delete_person(person_id, false);
+                ui.ctx().request_repaint();
+                return;
+            }
+        }
         // Coverage timeline.
         self.face_coverage_timeline(ui, &person, &coverage, &gallery);
         // Eras.
@@ -2597,6 +4100,14 @@ impl crate::ImageApp {
                         ui.horizontal(|ui| {
                             if ui.button(egui::RichText::new("Open").color(crate::TXT).size(11.0)).clicked() { jump_to = Some(f.clone()); }
                             if ui.button(egui::RichText::new("★").color(crate::TXT).size(11.0)).on_hover_text("Use as the representative face").clicked() { rep_face = Some(f.id); }
+                            // Remove right beside Open (the person
+                            // mocked this as "Delete" but asked for
+                            // "Remove": it takes this face off the
+                            // person — the photo itself stays put —
+                            // and Undo brings the assignment back.
+                            if ui.button(egui::RichText::new("Remove").color(egui::Color32::from_rgb(230, 120, 110)).size(11.0))
+                                .on_hover_text(format!("Remove this face from {} — the photo itself is not touched. Ctrl+Z / Undo brings it back.", person.name))
+                                .clicked() { remove_face = Some(f.id); }
                         });
                         ui.menu_button(egui::RichText::new("Move…").color(crate::TXT).size(11.0), |ui| {
                             for s in &self.face_ui.summaries.clone() {
@@ -2633,7 +4144,7 @@ impl crate::ImageApp {
             self.face_push_undo(fid, "remove a face assignment");
             if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.unassign(fid); } }
             self.face_refresh();
-            self.set_status("Assignment removed (Ctrl+Z / Undo brings it back).".to_string());
+            self.set_status("Face removed from this person — the photo itself was not touched (Ctrl+Z / Undo brings it back).".to_string());
         }
         if let Some((fid, pid, era)) = move_to {
             self.face_try_confirm(fid, pid, era);
@@ -2796,6 +4307,103 @@ impl crate::ImageApp {
 // ---------------- viewer overlay (design 11.1) ----------------
 
 impl crate::ImageApp {
+    /// The face picker, in the window: while Faces is on in the big
+    /// View this small bar sits at the top-left of the photo so the
+    /// two things a person needs there are always to hand without
+    /// hunting through menus — **Scan** for faces (this photo, or
+    /// the whole folder, in the background) and **draw a rect** for
+    /// a face the scan missed (then drag the box on the photo).
+    /// It only exists while faces are on; turning Faces off takes
+    /// it away with the boxes.
+    pub fn face_picker_bar(&mut self, ctx: &egui::Context, rect: egui::Rect, photo: &crate::Photo, visible_count: usize, total_count: usize) {
+        // Dismissed with the bar's ✕ button: stay hidden until
+        // Faces is turned on again or Draw-a-rect is started.
+        if self.face_ui.picker_dismissed { return; }
+        let scanning = self.face_ui.index_rx.is_some();
+        let drawing = self.face_ui.add_face_mode;
+        let unrec = self.face_ui.show_unrecognised;
+        let (done, total) = self.face_ui.index_progress;
+        let status = if scanning {
+            if total > 0 { format!("Scanning for faces… {done}/{total}") } else { "Scanning for faces…".to_string() }
+        } else if total_count == 0 {
+            "No faces found in this photo yet".to_string()
+        } else if visible_count != total_count {
+            format!("{total_count} face(s) in this photo · {visible_count} shown")
+        } else {
+            format!("{total_count} face(s) in this photo")
+        };
+        let mut scan_photo = false;
+        let mut scan_folder = false;
+        let mut toggle_draw = false;
+        let mut toggle_unrec = false;
+        let mut dismiss = false;
+        let strip_w = 600.0f32.min((rect.width() - 24.0).max(280.0));
+        let pos = egui::pos2(rect.left() + 12.0, rect.top() + 12.0);
+        egui::Area::new(egui::Id::new("face-picker")).fixed_pos(pos).show(ctx, |ui| {
+            egui::Frame::none().fill(egui::Color32::from_rgb(32, 32, 34)).rounding(5.0).inner_margin(8.0).stroke(egui::Stroke::new(1.0_f32, crate::LINE)).show(ui, |ui| {
+                ui.set_width(strip_w);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Faces").color(crate::TXT).size(13.0).strong());
+                    ui.label(egui::RichText::new(status).color(crate::MUTED).size(12.0));
+                    // Easy way out, in the bar's top-right corner:
+                    // hides the bar (and cancels a half-drawn rect)
+                    // without turning Faces off.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let dismiss_btn = egui::Button::new(egui::RichText::new("X Dismiss").color(egui::Color32::from_rgb(240, 140, 120)).size(12.0).strong())
+                            .fill(egui::Color32::from_rgb(66, 44, 40));
+                        if ui.add(dismiss_btn).on_hover_text("Close this bar when finished. Face boxes stay; turn Faces off and on again, or start Draw a rect, to bring the bar back.").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!scanning, egui::Button::new(egui::RichText::new("Scan this photo for faces").color(crate::TXT).size(12.0))).on_hover_text("Look for faces in this photo again, in the background.").clicked() {
+                        scan_photo = true;
+                    }
+                    if ui.add_enabled(!scanning, egui::Button::new(egui::RichText::new("Scan folder").color(crate::TXT).size(12.0))).on_hover_text("Look for faces in every photo in this folder, in the background.").clicked() {
+                        scan_folder = true;
+                    }
+                    let draw_label = if drawing { "Stop drawing a face" } else { "Draw a rect for a missed face" };
+                    let draw_btn = egui::Button::new(egui::RichText::new(draw_label).color(crate::TXT).size(12.0))
+                        .fill(if drawing { egui::Color32::from_rgb(96, 72, 28) } else { egui::Color32::from_rgb(54, 54, 54) });
+                    if ui.add(draw_btn).on_hover_text("Draw a rectangle around a face the scan missed, then name it.").clicked() {
+                        toggle_draw = true;
+                    }
+                    if ui.button(format!("{}Unrecognised", if unrec { "✓ " } else { "  " })).on_hover_text("Show faces that have not been named yet.").clicked() {
+                        toggle_unrec = true;
+                    }
+                });
+                if drawing {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Drag a rectangle around the missed face on the photo. Esc cancels.").color(AMBER_FACE).size(12.0));
+                } else if total_count == 0 && !scanning {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Scan looks for faces automatically. Missed one? Draw a rect around it.").color(crate::MUTED).size(12.0));
+                }
+            });
+        });
+        if dismiss {
+            self.face_ui.dismiss_picker();
+        }
+        if scan_photo {
+            self.face_scan_photo(photo, true);
+        }
+        if scan_folder {
+            if self.face_ui.index_rx.is_none() {
+                self.face_index_current_folder();
+            } else {
+                self.set_status("Already scanning for faces — let that finish first.".to_string());
+            }
+        }
+        if toggle_draw {
+            self.face_toggle_draw_mode();
+        }
+        if toggle_unrec {
+            self.face_ui.show_unrecognised = !self.face_ui.show_unrecognised;
+        }
+    }
+
     pub fn face_overlay(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect, img_rect: egui::Rect, photo: &crate::Photo) {
         if self.face_store.is_none() { return; }
         let settings = self.face_settings_now();
@@ -2812,71 +4420,24 @@ impl crate::ImageApp {
             }
         }
         let faces_active = settings.enabled && (settings.viewer_mode == 2 || self.face_ui.faces_on);
-        // Toolbar (top-left over the photo).
-        let mut toggle_now: Option<bool> = None;
-        let mut add_toggle = false;
-        egui::Area::new(egui::Id::new("face-toolbar")).fixed_pos(rect.min + egui::Vec2::new(12.0, 12.0)).show(ctx, |ui| {
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    let label = if self.face_ui.faces_on || settings.viewer_mode == 2 { "✓ Faces" } else { "Faces" };
-                    if ui.button(egui::RichText::new(label).color(crate::TXT).size(12.5)).clicked() {
-                        toggle_now = Some(!(self.face_ui.faces_on || settings.viewer_mode == 2));
-                    }
-                    if faces_active {
-                        ui.checkbox(&mut self.face_ui.show_unrecognised, egui::RichText::new("unrecognised").color(crate::TXT).size(12.0));
-                        if ui.button(egui::RichText::new(if self.face_ui.add_face_mode { "■ drawing a face…" } else { "+ Add a missed face" }).color(AMBER_FACE).size(12.0)).clicked() {
-                            add_toggle = true;
-                        }
-                    }
-                });
-                if faces_active {
-                    let mut names: Vec<String> = Vec::new();
-                    for f in self.face_visible_list(&photo.path) {
-                        let pid = match f.status.as_str() {
-                            "confirmed" => f.person_id,
-                            "suggested" => f.suggested_person_id,
-                            _ => None,
-                        };
-                        if let Some(pid) = pid {
-                            if let Some(s) = self.face_ui.summaries.iter().find(|s| s.person.id == pid) {
-                                if !names.contains(&s.person.name) { names.push(s.person.name.clone()); }
-                            }
-                        }
-                    }
-                    if !names.is_empty() {
-                        ui.label(egui::RichText::new(format!("In this photo: {}", names.join(", "))).color(crate::TXT).size(11.5));
-                    }
-                }
-            });
-        });
-        if let Some(on) = toggle_now {
-            // "Always" mode: the toggle switches the per-image flag
-            // which the overlay ORs with always — simpler: toggling
-            // while always-on turns the viewer mode back to request.
-            if settings.viewer_mode == 2 && !on {
-                let mut s = settings.clone();
-                s.viewer_mode = 1;
-                if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.save_settings(&s); } }
-                self.face_ui.faces_on = false;
-            } else {
-                self.face_ui.faces_on = on;
-            }
-            if self.face_ui.faces_on {
-                self.face_ui.show_unrecognised = true; // needed to name new people from the viewer
-            }
-            ctx.request_repaint();
-        }
-        if add_toggle {
-            self.face_ui.add_face_mode = !self.face_ui.add_face_mode;
-            self.face_ui.add_drag_start = None;
-            if self.face_ui.add_face_mode {
-                self.set_status("Drag a box around the missed face on the photo.".to_string());
-            }
-        }
+        // The Faces switch lives in the top row (`set_faces_on`).
+        // While Faces is on, the face picker (below) sits in the
+        // window at the photo's top-left — Scan this photo / Scan
+        // folder / Draw a rect for a missed face — instead of
+        // hiding those behind the right-click menu alone. When
+        // faces are off this overlay draws nothing at all.
         if !faces_active { return; }
-        // "Add a missed face": drag a box (pointer-level; the
-        // viewer pan also sees the drag, harmless at fit zoom).
+        // "Add a missed face": drag a box (pointer-level). The viewer
+        // is told we are drawing (view_mode's `drawing_face` gate), so
+        // this drag neither pans the photo nor triggers its
+        // press-and-hold jump to 100% — the zoom stays exactly where
+        // it was (e.g. 32% on a 4000px photo) for the whole drag.
         if self.face_ui.add_face_mode {
+            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                if img_rect.contains(p) {
+                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
+            }
             let (down, pos, released) = ctx.input(|i| {
                 (i.pointer.button_pressed(egui::PointerButton::Primary), i.pointer.interact_pos(), i.pointer.button_released(egui::PointerButton::Primary))
             });
@@ -2968,6 +4529,12 @@ impl crate::ImageApp {
             }
             self.face_ui.selected_face = Some(fid);
         }
+        // The picker (scan / draw a rect), top-left inside the
+        // window, for as long as Faces is on.
+        let total_faces = self.face_store.as_ref()
+            .and_then(|sa| sa.lock().ok().map(|st| st.faces_for_image_path(&photo.path).len()))
+            .unwrap_or(faces.len());
+        self.face_picker_bar(ctx, rect, photo, faces.len(), total_faces);
         // Action strip for the selected face.
         if let Some(fid) = self.face_ui.selected_face {
             let sel = faces.iter().find(|f| f.id == fid).cloned();
@@ -2992,6 +4559,7 @@ impl crate::ImageApp {
         let mut just_assign = false;
         let mut fix_and_assign = false;
         let mut cancel_pm = false;
+        let mut dismiss = false;
         egui::Area::new(egui::Id::new("face-action-strip")).fixed_pos(pos).show(ctx, |ui| {
             egui::Frame::none().fill(egui::Color32::from_rgb(32, 32, 34)).rounding(5.0).inner_margin(8.0).stroke(egui::Stroke::new(1.0_f32, crate::LINE)).show(ui, |ui| {
                 ui.set_width(strip_w);
@@ -3008,6 +4576,18 @@ impl crate::ImageApp {
                     if self.face_ui.undo.is_some() && ui.button(egui::RichText::new("Undo").color(AMBER_FACE).size(11.5)).clicked() {
                         do_undo = true;
                     }
+                    // The easy way out, top-right of the panel:
+                    // closes this strip when finished naming, and
+                    // changes nothing about the face itself.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Plain "X", not a unicode cross: the UI
+                        // font has no glyph for ✕ (it paints a box).
+                        let dismiss_btn = egui::Button::new(egui::RichText::new("X Dismiss").color(egui::Color32::from_rgb(240, 140, 120)).size(12.0).strong())
+                            .fill(egui::Color32::from_rgb(66, 44, 40));
+                        if ui.add(dismiss_btn).on_hover_text("Close this panel when finished, without changing this face.").clicked() {
+                            dismiss = true;
+                        }
+                    });
                 });
                 if face.status == "suggested" {
                     ui.horizontal(|ui| {
@@ -3042,7 +4622,7 @@ impl crate::ImageApp {
                     if face.status == "confirmed" && ui.button(egui::RichText::new("Remove assignment").color(crate::TXT).size(11.5)).clicked() { remove_assign = true; }
                     if ui.button(egui::RichText::new("Ignore").color(crate::TXT).size(11.5)).clicked() { ignore = true; }
                     if ui.button(egui::RichText::new("Not a face").color(crate::TXT).size(11.5)).clicked() { not_face = true; }
-                    ui.label(egui::RichText::new("Tab cycles faces · Enter confirms").color(crate::MUTED).size(10.5));
+                    ui.label(egui::RichText::new("Tab cycles faces · Enter confirms · Esc / X closes").color(crate::MUTED).size(10.5));
                 });
                 // Date-mismatch prompt (design 6.2).
                 let pm_here = self.face_ui.pending_mismatch.as_ref().filter(|pm| pm.face_id == face.id).map(|pm| pm.message.clone());
@@ -3062,8 +4642,21 @@ impl crate::ImageApp {
                 }
             });
         });
-        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) && self.face_ui.pending_mismatch.is_some() {
-            self.face_ui.pending_mismatch = None;
+        // Esc closes the panel (or just the date prompt when one
+        // is up) — the same as the ✕ Dismiss button. face_shortcut
+        // normally claims this Esc before handle_keys can leave
+        // the View; this is the same dismissal again for any path
+        // that reaches painting with the key still up.
+        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.face_ui.pending_mismatch.is_some() {
+                self.face_ui.pending_mismatch = None;
+            } else {
+                dismiss = true;
+            }
+        }
+        if dismiss {
+            self.face_ui.dismiss_selected_face();
+            self.set_status("Face panel closed — click a face box to name another one.".to_string());
         }
         if confirm_suggestion {
             if let Some(pid) = face.suggested_person_id { self.face_try_confirm(face.id, pid, None); }
@@ -3270,8 +4863,19 @@ impl crate::ImageApp {
             let secs = year_str_to_secs(year).unwrap_or(0) + 86400 * 100;
             let _ = st.index_image(f, Some(secs), true, false);
         }
-        let maya = st.add_person("Maya (demo)", Some("2015")).unwrap_or(0);
-        let leo = st.add_person("Leo (demo)", Some("2013")).unwrap_or(0);
+        // Reuse an existing demo person instead of adding a fresh
+        // duplicate on every run — repeatedly adding "Maya (demo)"
+        // is how the list filled up with empty namesakes. Among
+        // namesakes, prefer the one already holding faces.
+        let (maya, leo) = {
+            let pick = |name: &str, birth: &str| -> i64 {
+                st.people().iter().filter(|p| p.name == name)
+                    .max_by_key(|p| st.faces_for_person(p.id).len())
+                    .map(|p| p.id)
+                    .unwrap_or_else(|| st.add_person(name, Some(birth)).unwrap_or(0))
+            };
+            (pick("Maya (demo)", "2015"), pick("Leo (demo)", "2013"))
+        };
         for img_path in st.all_image_paths() {
             let fname = img_path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
             if !fname.contains("maya") && !fname.contains("leo") { continue; }
@@ -3387,6 +4991,7 @@ mod tests {
             model_id: MODEL_ID.to_string(), status: if person.is_some() { "confirmed" } else { "unassigned" }.to_string(),
             person_id: person, era_id: None, suggested_person_id: None, suggested_score: None,
             capture_secs: secs, date_reliable: secs.is_some(), imported_seed: false,
+            skin_tone: String::new(),
         }
     }
     fn emb_for(seed: f32, n: usize) -> Vec<f32> {
@@ -3422,6 +5027,261 @@ mod tests {
             if dx * dx + dy * dy <= 1.0 { image::Rgb([232, 128, 84]) } else { image::Rgb([60, 62, 66]) }
         });
         assert!(detect_faces(&food).is_empty(), "a wide food ellipse is not a face box");
+    }
+
+    #[test]
+    fn skin_test_covers_light_to_deep_tones() {
+        // Well-lit skin across the tone range. The last three
+        // all FAILED the old absolute test (r > 95, r-g > 22):
+        // (95, 68, 50) on the strict brightness floor alone,
+        // (85, 60, 44) deep skin in good light, and (66, 46, 34)
+        // the same kind of face in shade — the ratios are just
+        // as skin-like, only dimmer.
+        for tone in [
+            [238, 202, 168], // fair
+            [232, 188, 150], // light (the demo portraits)
+            [198, 152, 117], // medium
+            [140, 100, 72],  // brown
+            [95, 68, 50],    // deep, well lit
+            [85, 60, 44],    // deep
+            [66, 46, 34],    // deep/brown in shade
+        ] {
+            assert!(is_skin(tone[0], tone[1], tone[2]), "skin tone {tone:?} must pass");
+        }
+        // Things that must stay out, whatever their brightness.
+        for not_skin in [
+            [212, 192, 170], // beige wall (r/g ≈ 1.10)
+            [150, 130, 110], // the warm-grey room in the detector test below
+            [120, 120, 125], // neutral grey
+            [110, 115, 140], // blue-grey background
+            [232, 128, 84],  // saturated orange food (Cr too high)
+            [52, 36, 28],    // dark-brown hair (below the brightness floor)
+            [35, 25, 20],    // near-black hair/shadow
+        ] {
+            assert!(!is_skin(not_skin[0], not_skin[1], not_skin[2]), "{not_skin:?} must not pass");
+        }
+    }
+
+    #[test]
+    fn detector_finds_heads_in_light_and_deep_tones() {
+        // One head oval per tone on the same neutral room, so the
+        // only variable is the skin tone: fair, medium and deep
+        // must all be found (the deep one is the case the old
+        // r > 95 floor missed in a normal portrait).
+        for tone in [[238, 202, 168], [185, 138, 102], [85, 60, 44]] {
+            let img = utf_image(720, 440, |x, y| {
+                let dx = (x as f32 - 240.0) / 26.0;
+                let dy = (y as f32 - 150.0) / 34.0;
+                if dx * dx + dy * dy <= 1.0 { image::Rgb(tone) } else { image::Rgb([110, 115, 125]) }
+            });
+            let faces = detect_faces(&img);
+            assert_eq!(faces.len(), 1, "tone {tone:?}: one face expected, got {}", faces.len());
+            assert!((faces[0].bbox.0 - 0.29).abs() < 0.08, "tone {tone:?}: box near the head: {:?}", faces[0].bbox);
+        }
+    }
+
+    #[test]
+    fn skin_tone_bands_measure_light_to_deep() {
+        // Median skin luminance falls fair → deep as the tone
+        // darkens, and the bands follow: the same tones the
+        // detector accepts (see skin_test_covers_light_to_deep_tones).
+        for (tone, band) in [
+            ([238u8, 202, 168], "fair"),
+            ([232, 188, 150], "fair"),
+            ([198, 152, 117], "medium"),
+            ([185, 138, 102], "medium"),
+            ([140, 100, 72], "brown"),
+            ([95, 68, 50], "deep"),
+            ([85, 60, 44], "deep"),
+        ] {
+            assert_eq!(skin_tone_band(pixel_luminance(tone[0], tone[1], tone[2])), band, "tone {tone:?}");
+        }
+        // Detection carries the measured band through.
+        for (tone, band) in [([238u8, 202, 168], "fair"), ([185, 138, 102], "medium"), ([85, 60, 44], "deep")] {
+            let img = utf_image(720, 440, |x, y| {
+                let dx = (x as f32 - 240.0) / 26.0;
+                let dy = (y as f32 - 150.0) / 34.0;
+                if dx * dx + dy * dy <= 1.0 { image::Rgb(tone) } else { image::Rgb([110, 115, 125]) }
+            });
+            let faces = detect_faces(&img);
+            assert_eq!(faces.len(), 1, "tone {tone:?}");
+            assert_eq!(faces[0].skin_tone, band, "tone {tone:?} measured band");
+            assert!(faces[0].skin_luminance.is_some());
+        }
+        // The search words: deep/dark skin means brown-or-deep;
+        // race words are deliberately not aliases (skin darkness
+        // in a photo cannot identify anyone's race or ancestry).
+        assert_eq!(skin_tone_bands_for_query_word("deep-skin"), Some(&["brown", "deep"][..]));
+        assert_eq!(skin_tone_bands_for_query_word("Dark-Skin"), Some(&["brown", "deep"][..]));
+        assert_eq!(skin_tone_bands_for_query_word("skin-tone:deep"), Some(&["deep"][..]));
+        assert_eq!(skin_tone_bands_for_query_word("church"), None);
+        assert_eq!(skin_tone_bands_for_query_word("african-american"), None);
+        assert_eq!(skin_tone_bands_for_query_word("afro-american"), None);
+    }
+
+    #[test]
+    fn stored_skin_tone_finds_deep_skin_photos_only() {
+        let db = tmp_db("skintone");
+        let store = FaceStore::open_at(db.clone()).unwrap();
+        let dir = std::env::temp_dir().join(format!("thundercraft-skintone-imgs-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mk = |name: &str, skin: [u8; 3]| {
+            let p = dir.join(name);
+            let img = utf_image(720, 520, |x, y| {
+                let dx = (x as f32 - 360.0) / 70.0; let dy = (y as f32 - 200.0) / 92.0;
+                if dx * dx + dy * dy <= 1.0 { image::Rgb(skin) } else { image::Rgb([140, 140, 145]) }
+            });
+            img.save(&p).unwrap();
+            p
+        };
+        let deep = mk("deep.jpg", [85, 60, 44]);
+        // The demo portraits' light skin: comfortably inside the
+        // skin ratios even after JPEG compression at the edges
+        // (the palest test tone sits right on the r/g floor).
+        let fair = mk("fair.jpg", [232, 188, 150]);
+        store.index_image(&deep, None, false, false).unwrap();
+        store.index_image(&fair, None, false, false).unwrap();
+        let deep_faces = store.faces_for_image_path(&deep);
+        assert_eq!(deep_faces.len(), 1);
+        assert_eq!(deep_faces[0].skin_tone, "deep", "the band survives the round trip through the store");
+        let fair_faces = store.faces_for_image_path(&fair);
+        assert_eq!(fair_faces[0].skin_tone, "fair");
+        // `deep-skin` (brown-or-deep) finds the deep photo only;
+        // the strict deepest band agrees.
+        assert!(store.paths_with_skin_tones(&["brown", "deep"]).contains(&deep));
+        assert!(!store.paths_with_skin_tones(&["brown", "deep"]).contains(&fair));
+        assert!(store.paths_with_skin_tones(&["deep"]).contains(&deep));
+        assert!(store.paths_with_skin_tones(&["fair"]).contains(&fair));
+        let _ = std::fs::remove_file(&deep);
+        let _ = std::fs::remove_file(&fair);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn detection_size_scales_only_big_photos() {
+        assert_eq!(detection_size(720, 440), (720, 440), "small photos search at full size");
+        assert_eq!(detection_size(2000, 1500), (2000, 1500), "at the threshold: still full size");
+        assert_eq!(detection_size(4000, 1848), (1600, 739), "over 2000px: 1600px long edge, aspect kept");
+        assert_eq!(detection_size(1848, 4000), (739, 1600), "portrait photos scale the same way");
+    }
+
+    #[test]
+    fn fast_box_downscale_averages_every_box() {
+        // 4x4 checker shrunk to 2x2 must be mid-grey everywhere —
+        // plain averaging, never sample-skipping to black/white.
+        let img = utf_image(4, 4, |x, y| {
+            let v = if (x + y) % 2 == 0 { 0u8 } else { 255u8 };
+            image::Rgb([v, v, v])
+        });
+        let small = fast_box_downscale(&img, 2, 2);
+        for p in small.pixels() {
+            assert!((120..=135).contains(&p[0]), "box average near mid-grey, got {}", p[0]);
+        }
+        // A solid block shrinks to itself.
+        let solid = utf_image(8, 8, |_, _| image::Rgb([226, 182, 140]));
+        let small = fast_box_downscale(&solid, 3, 3);
+        assert!(small.pixels().all(|p| *p == image::Rgb([226, 182, 140])));
+    }
+
+    #[test]
+    fn big_photo_finds_small_face_on_working_copy_and_recognizes_full_size() {
+        // 2600x1800 (over the 2000px threshold, so the FIND stage
+        // runs on a 1600px working copy) with one head that is
+        // small at full size: 90x120px, ~3.5% of the width — at
+        // the old 512px working size it would be ~18px wide and
+        // borderline too small; at 1600 it stays a solid blob.
+        let img = utf_image(2600, 1800, |x, y| {
+            let (cx, cy) = (1300f32, 700f32);
+            let dx = (x as f32 - cx) / 45.0; let dy = (y as f32 - cy) / 60.0;
+            if dx * dx + dy * dy <= 1.0 { image::Rgb([226, 182, 140]) } else { image::Rgb([110, 108, 112]) }
+        });
+        assert_eq!(detection_size(2600, 1800), (1600, 1108));
+        let faces = detect_faces(&img);
+        assert_eq!(faces.len(), 1, "the small head is still found on the working copy");
+        let f = &faces[0];
+        // The box is reported as fractions, which multiplied by
+        // the FULL size must land back on the head: that is the
+        // scaled-back-up rectangle the recognizer embeds from.
+        let (x, y, w, h) = f.bbox;
+        let cx_px = (x + w / 2.0) * 2600.0;
+        let cy_px = (y + h / 2.0) * 1800.0;
+        assert!((cx_px - 1300.0).abs() < 60.0, "full-size box centres on the head: {cx_px}");
+        assert!((cy_px - 700.0).abs() < 80.0, "full-size box centres on the head: {cy_px}");
+        assert!(w * 2600.0 > 70.0 && w * 2600.0 < 160.0, "full-size width near the head: {}", w * 2600.0);
+        assert!(f.embed_worthy, "the full-size crop is big and crisp enough to embed");
+        assert_eq!(f.embedding.len(), EMBEDDING_DIM);
+    }
+
+    #[test]
+    fn detector_rescues_face_merged_into_wood_and_rejects_bare_leg() {
+        // A head against a skin-coloured wood panel: the panel
+        // passes the skin test, so head + panel are one giant
+        // blob that the size/aspect checks reject — the face
+        // must be rescued from its enclosed eye/mouth holes.
+        // A bare leg cropped by the bottom edge is face-shaped
+        // from the outside but has no eyes, so it must not be
+        // boxed. (Regression for three real test portraits:
+        // two faces lost to warm cruise-lounge panelling, and
+        // one swimmer whose thighs and hands were boxed.)
+        let wood = [150u8, 108, 64];
+        let skin = [226u8, 182, 140];
+        let dark = [30u8, 24, 20];
+        let img = utf_image(900, 700, |x, y| {
+            let in_ellipse = |cx: f32, cy: f32, rx: f32, ry: f32| {
+                let dx = (x as f32 - cx) / rx;
+                let dy = (y as f32 - cy) / ry;
+                dx * dx + dy * dy <= 1.0
+            };
+            if y < 200 { return image::Rgb(wood); }
+            if in_ellipse(450.0, 300.0, 105.0, 140.0) {
+                // Eyes and mouth inside the head oval.
+                if in_ellipse(412.0, 300.0, 15.0, 9.0) || in_ellipse(488.0, 300.0, 15.0, 9.0) || in_ellipse(450.0, 365.0, 20.0, 7.0) {
+                    return image::Rgb(dark);
+                }
+                return image::Rgb(skin);
+            }
+            if in_ellipse(180.0, 620.0, 85.0, 95.0) { return image::Rgb([140, 100, 72]); }
+            image::Rgb([110, 115, 125])
+        });
+        let faces = detect_faces(&img);
+        assert_eq!(faces.len(), 1, "merged face rescued, bare leg rejected: {} faces", faces.len());
+        let (x, y, w, h) = faces[0].bbox;
+        let (cx_px, cy_px) = ((x + w / 2.0) * 900.0, (y + h / 2.0) * 700.0);
+        assert!((cx_px - 450.0).abs() < 90.0, "box centres on the head: {cx_px}");
+        assert!((cy_px - 300.0).abs() < 90.0, "box centres on the head: {cy_px}");
+        assert!(faces[0].embed_worthy, "the rescued face is big and crisp enough to embed");
+    }
+
+    #[test]
+    fn haar_cascade_model_parses_and_stays_silent_on_plain_patterns() {
+        // The embedded trained cascade must parse into the shape
+        // the evaluator expects (25 stages, thousands of
+        // features, every weak classifier pointing at a real
+        // feature); a silent parse failure would disable the
+        // second finder without anyone noticing.
+        let cascade = haar_cascade().expect("embedded Haar cascade parses");
+        assert_eq!(cascade.stages.len(), 25);
+        assert!(cascade.features.len() > 2000, "trained cascade feature count: {}", cascade.features.len());
+        for (_thr, weaks) in &cascade.stages {
+            assert!(!weaks.is_empty());
+            for w in weaks { assert!(w.feature < cascade.features.len()); }
+        }
+        // Flat and smoothly graded patterns are not faces, for
+        // either finder: no Haar hits at all, and the combined
+        // detector stays empty.
+        let flat = utf_image(480, 360, |_, _| image::Rgb([150, 150, 155]));
+        let (boxes, hits) = haar_face_boxes(&flat);
+        assert_eq!(hits, 0, "flat image: no Haar window passes");
+        assert!(boxes.is_empty());
+        assert!(detect_faces(&flat).is_empty());
+        let gradient = utf_image(480, 360, |x, _| {
+            let v = (x as u32 * 255 / 480) as u8;
+            image::Rgb([v, v, v])
+        });
+        let (boxes, hits) = haar_face_boxes(&gradient);
+        assert_eq!(hits, 0, "gradient image: no Haar window passes");
+        assert!(boxes.is_empty());
+        assert!(detect_faces(&gradient).is_empty());
     }
 
     #[test]
@@ -3538,6 +5398,56 @@ mod tests {
     }
 
     #[test]
+    fn recognized_faces_name_only_high_confidence_matches() {
+        let db = tmp_db("recognized");
+        let store = FaceStore::open_at(db.clone()).unwrap();
+        let dir = std::env::temp_dir().join(format!("thundercraft-faces-test-recog-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mk = |name: &str, skin: [u8; 3], hair: [u8; 3]| {
+            let p = dir.join(name);
+            let img = utf_image(720, 520, |x, y| {
+                let (cx, cy) = (360f32, 200f32);
+                let dx = (x as f32 - cx) / 70.0; let dy = (y as f32 - cy) / 92.0;
+                if y < 145 && (x as f32 - cx).abs() < 88.0 { image::Rgb(hair) }
+                else if dx * dx + dy * dy <= 1.0 { image::Rgb(skin) }
+                else { image::Rgb([140, 140, 145]) }
+            });
+            img.save(&p).unwrap();
+            p
+        };
+        let t2010 = year_str_to_secs(2010).unwrap();
+        let alice = store.add_person("Alice", Some("1990")).unwrap();
+        let pa = mk("alice.jpg", [232, 188, 150], [52, 36, 28]);
+        let pq = mk("query.jpg", [230, 186, 148], [54, 38, 30]);
+        store.index_image(&pa, Some(t2010), true, false).unwrap();
+        store.index_image(&pq, Some(t2010 + 86400), true, false).unwrap();
+        let fa = store.faces_for_image_path(&pa);
+        assert_eq!(fa.len(), 1);
+        store.confirm_face(fa[0].id, alice, None).unwrap();
+        // Loose-enough thresholds: the near-identical query face is
+        // named; impossible thresholds: it stays unknown, unnamed.
+        let loose = FaceSettings { t_high: 0.6, t_low: 0.4, margin: 0.05, ..Default::default() };
+        let rec = store.recognized_faces_for_image(&pq, &loose);
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].name.as_deref(), Some("Alice"));
+        assert!(rec[0].score.map(|s| s >= 0.6).unwrap_or(false), "score {} clears t_high", rec[0].score.unwrap_or(0.0));
+        // An impossible margin: the score clears t_high but never
+        // the margin over the runner-up, so the band stays Low.
+        let strict = FaceSettings { t_high: 0.6, t_low: 0.4, margin: 2.0, ..Default::default() };
+        let rec = store.recognized_faces_for_image(&pq, &strict);
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].name, None, "below the high bar a face is never named for describing");
+        // A confirmed face is named whatever the thresholds say.
+        let fq = store.faces_for_image_path(&pq);
+        store.confirm_face(fq[0].id, alice, None).unwrap();
+        let rec = store.recognized_faces_for_image(&pq, &strict);
+        assert_eq!(rec[0].name.as_deref(), Some("Alice"));
+        assert!(rec[0].confirmed);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
     fn moved_file_keeps_faces_by_hash() {
         let db = tmp_db("move");
         let store = FaceStore::open_at(db.clone()).unwrap();
@@ -3583,6 +5493,123 @@ mod tests {
         let settings = FaceSettings { t_high: 0.6, t_low: 0.4, margin: 0.05, ..Default::default() };
         let _ = settings;
         let _ = store.delete_all();
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn delete_person_erases_faces_and_empty_duplicate_and_unlink_keeps_rects() {
+        let db = tmp_db("delete-person");
+        let store = FaceStore::open_at(db.clone()).unwrap();
+        let dir = std::env::temp_dir().join(format!("thundercraft-faces-test-delete-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // The last argument only recolors a far-from-the-face corner
+        // patch, so each file hashes differently while its face crop
+        // (and therefore its embedding) stays put.
+        let mk = |name: &str, skin: [u8; 3], hair: [u8; 3], bg: u8| {
+            let p = dir.join(name);
+            let img = utf_image(720, 520, |x, y| {
+                let (cx, cy) = (360f32, 200f32);
+                let dx = (x as f32 - cx) / 70.0; let dy = (y as f32 - cy) / 92.0;
+                if y > 490 && x < 30 { image::Rgb([bg, bg, bg]) }
+                else if y < 145 && (x as f32 - cx).abs() < 88.0 { image::Rgb(hair) }
+                else if dx * dx + dy * dy <= 1.0 { image::Rgb(skin) }
+                else { image::Rgb([140, 140, 145]) }
+            });
+            img.save(&p).unwrap();
+            p
+        };
+        let t2010 = year_str_to_secs(2010).unwrap();
+        // Maya with 3 confirmed faces, an era and a cached thumbnail.
+        let maya = store.add_person("Maya (demo)", Some("2008")).unwrap();
+        store.add_era(maya, "Child", Some("2010"), Some("2020"), "user").unwrap();
+        let mut maya_faces = Vec::new();
+        let mut maya_paths = Vec::new();
+        for i in 0..3u8 {
+            let p = mk(&format!("maya{i}.jpg"), [232, 188, 150], [52, 36, 28], 130 + i * 9);
+            store.index_image(&p, Some(t2010 + i as i64 * 86400), true, false).unwrap();
+            let faces = store.faces_for_image_path(&p);
+            assert_eq!(faces.len(), 1, "one face in maya{i}.jpg");
+            store.confirm_face(faces[0].id, maya, None).unwrap();
+            maya_faces.push(faces[0].id);
+            maya_paths.push(p);
+        }
+        store.set_thumbnail(maya_faces[0], b"jpeg-bytes").unwrap();
+        store.set_representative(maya, maya_faces[0]).unwrap();
+        assert_eq!(store.faces_for_person(maya).len(), 3);
+        // Bob, who must survive Maya's deletion untouched.
+        let bob = store.add_person("Bob", None).unwrap();
+        let pb = mk("bob.jpg", [175, 128, 100], [22, 20, 18], 150);
+        store.index_image(&pb, Some(t2010), true, false).unwrap();
+        let fb = store.faces_for_image_path(&pb);
+        store.confirm_face(fb[0].id, bob, None).unwrap();
+        // A query face suggested as Maya, and a rejected pairing.
+        let settings = FaceSettings { t_high: 0.6, t_low: 0.4, margin: 0.05, ..Default::default() };
+        let pq = mk("query.jpg", [230, 186, 148], [54, 38, 30], 170);
+        store.index_image(&pq, Some(t2010 + 90000), true, false).unwrap();
+        let pq2 = mk("query2.jpg", [231, 187, 149], [53, 37, 29], 180);
+        store.index_image(&pq2, Some(t2010 + 180000), true, false).unwrap();
+        store.run_matching(&settings).unwrap();
+        let fq2 = store.faces_for_image_path(&pq2);
+        assert_eq!(fq2[0].suggested_person_id, Some(maya), "query2 suggests Maya before deletion");
+        let fq_id = store.faces_for_image_path(&pq)[0].id;
+        store.reject_face_person(fq_id, maya).unwrap();
+        assert!(store.is_negative(fq_id, maya));
+        // The empty duplicate namesake (the second Darlene).
+        let empty = store.add_person("Darlene", None).unwrap();
+        store.add_era(empty, "Adult", Some("2000"), None, "user").unwrap();
+
+        // Delete Maya entirely: rects, links, thumbnail, era and
+        // suggestions pointing at her go; her photo files stay.
+        store.delete_person(maya).unwrap();
+        assert!(store.person(maya).is_none(), "Maya entry gone");
+        assert!(store.eras_for(maya).is_empty(), "Maya eras gone");
+        assert!(store.get_thumbnail(maya_faces[0]).is_none(), "face thumbnail gone");
+        for (p, fid) in maya_paths.iter().zip(&maya_faces) {
+            assert!(store.faces_for_image_path(p).is_empty(), "face rect for {} erased", p.display());
+            assert!(store.face_by_id(*fid).unwrap().is_none(), "face row {fid} erased");
+            assert!(p.is_file(), "photo file {} was not touched", p.display());
+            assert!(store.image_id_by_path(p).is_some(), "photo index row kept for {}", p.display());
+        }
+        let after = store.face_by_id(fq2[0].id).unwrap().unwrap();
+        assert_eq!(after.suggested_person_id, None, "suggestion pointing at Maya cleared, face kept");
+        assert_eq!(after.status, "unassigned");
+        assert!(!store.is_negative(fq_id, maya), "learned negative for Maya gone");
+        assert!(store.person(bob).is_some());
+        assert_eq!(store.faces_for_person(bob).len(), 1, "Bob untouched");
+
+        // Deleting the empty duplicate works too.
+        store.delete_person(empty).unwrap();
+        assert!(store.person(empty).is_none(), "empty namesake gone");
+        assert!(store.eras_for(empty).is_empty());
+
+        // Unlink-only keeps the rect as an unknown face.
+        let keeper = store.add_person("Unlink Me", None).unwrap();
+        let pk = mk("keeper.jpg", [220, 180, 145], [40, 30, 25], 160);
+        store.index_image(&pk, Some(t2010), true, false).unwrap();
+        let fk = store.faces_for_image_path(&pk);
+        store.confirm_face(fk[0].id, keeper, None).unwrap();
+        store.unlink_person(keeper).unwrap();
+        assert!(store.person(keeper).is_none());
+        let kept = store.faces_for_image_path(&pk);
+        assert_eq!(kept.len(), 1, "unlinked face rect kept");
+        assert_eq!(kept[0].status, "unassigned");
+        assert_eq!(kept[0].person_id, None);
+
+        // Per-face Remove (the Gallery tile button beside Open):
+        // unassigning one face takes only that face off the person.
+        // The face rect stays as an unknown, the person entry stays,
+        // and the photo file is untouched.
+        store.unassign(fb[0].id).unwrap();
+        assert!(store.faces_for_person(bob).is_empty(), "Bob has no faces after the per-face remove");
+        assert!(store.person(bob).is_some(), "removing one face does not remove the person entry");
+        let bob_face = store.faces_for_image_path(&pb);
+        assert_eq!(bob_face.len(), 1, "the face rect is kept as an unknown");
+        assert_eq!(bob_face[0].status, "unassigned");
+        assert_eq!(bob_face[0].person_id, None);
+        assert_eq!(bob_face[0].era_id, None);
+        assert!(pb.is_file(), "photo file was not touched by the per-face remove");
+
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&db);
     }
 
