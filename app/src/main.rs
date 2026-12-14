@@ -1401,7 +1401,7 @@ fn save_png_best_whole(img: &image::DynamicImage, dst: &Path) -> bool {
         image::codecs::png::CompressionType::Best,
         image::codecs::png::FilterType::Adaptive,
     );
-    enc.write_image(src.as_bytes(), src.width(), src.height(), src.color()).is_ok()
+    enc.write_image(src.as_bytes(), src.width(), src.height(), src.color().into()).is_ok()
 }
 /// Save a Best PNG feeding the encoder ONE SCANLINE at a time, so
 /// `progress(done_lines, total_lines)` can report real "line X of N"
@@ -1412,8 +1412,8 @@ fn save_png_best_whole(img: &image::DynamicImage, dst: &Path) -> bool {
 /// `StreamWriter` filters and compresses each row as it is written,
 /// so writing row by row is genuine progress, not a guess. Settings
 /// are exactly the ones the `image` encoder used above (Best
-/// compression; the png crate's Sub filter with its adaptive mode,
-/// which is what `image`'s FilterType::Adaptive maps to), so the
+/// compression; the png crate's adaptive filter, which is what
+/// `image`'s FilterType::Adaptive maps to), so the
 /// pixels and compression level are unchanged. `progress` is called
 /// only when the whole-percent changes (at most ~100 times a file).
 /// 8-bit colour types take this path; anything else falls back to
@@ -1437,9 +1437,8 @@ fn save_png_best_progress(img: &image::DynamicImage, dst: &Path, progress: &dyn 
     let mut enc = png::Encoder::new(file, w, h);
     enc.set_color(ct);
     enc.set_depth(bits);
-    enc.set_compression(png::Compression::Best);
-    enc.set_filter(png::FilterType::Sub);
-    enc.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+    enc.set_compression(png::Compression::High);
+    enc.set_filter(png::Filter::Adaptive);
     let Ok(writer) = enc.write_header() else { return false };
     // A wide IDAT buffer (64 KiB) keeps chunk overhead negligible,
     // close to the whole-frame writer's single IDAT.
@@ -1485,7 +1484,6 @@ struct JpegProgressView<'a> {
 impl image::GenericImageView for JpegProgressView<'_> {
     type Pixel = image::Rgba<u8>;
     fn dimensions(&self) -> (u32, u32) { (self.width, self.height) }
-    fn bounds(&self) -> (u32, u32, u32, u32) { (0, 0, self.width, self.height) }
     fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
         if self.width == 0 || self.height == 0 { return image::Rgba([0, 0, 0, 0]); }
         let (cx, cy) = (x.min(self.width - 1), y.min(self.height - 1));
@@ -2039,7 +2037,7 @@ impl Photo {
         let ex = read_exif_metadata(&path);
         let mut photo_meta = ex.meta.clone();
         for (k, v) in read_iptc_map(&path) { photo_meta.entry(k).or_insert(v); }
-        let mut dims = image::io::Reader::open(&path).ok()
+        let mut dims = image::ImageReader::open(&path).ok()
             .and_then(|r| r.into_dimensions().ok())
             .unwrap_or((0, 0));
         if dims == (0, 0) {
@@ -3511,7 +3509,7 @@ fn conflict_file_info(path: &Path) -> ConflictFileInfo {
     let (width, height) = if is_dir {
         (0, 0)
     } else {
-        let mut dims = image::io::Reader::open(path).ok()
+        let mut dims = image::ImageReader::open(path).ok()
             .and_then(|r| r.into_dimensions().ok())
             .unwrap_or((0, 0));
         if dims == (0, 0) {
@@ -4948,7 +4946,7 @@ impl ImageApp {
                 if let Some(t) = exif.taken { info.taken = t; }
                 info.meta = exif.meta;
                 for (k, v) in read_iptc_map(p) { info.meta.entry(k).or_insert(v); }
-                if let Some((w, h)) = image::io::Reader::open(p).ok()
+                if let Some((w, h)) = image::ImageReader::open(p).ok()
                     .and_then(|r| r.into_dimensions().ok())
                 {
                     if (5..=8).contains(&exif.orientation) { info.width = h; info.height = w; }
@@ -6221,7 +6219,7 @@ impl ImageApp {
         if let Some(p) = self.photos.iter().find(|p| p.path == path) {
             if p.width > 0 && p.height > 0 { return Some((p.width, p.height)); }
         }
-        let dims = image::io::Reader::open(path).ok()?.into_dimensions().ok()?;
+        let dims = image::ImageReader::open(path).ok()?.into_dimensions().ok()?;
         if dims.0 == 0 || dims.1 == 0 { return None; }
         match thumbnails::exif_orientation(path) {
             Some(5..=8) => Some((dims.1, dims.0)),
@@ -13942,7 +13940,7 @@ fn sample_folder() -> PathBuf {
     // Ready only if every file exists at its intended shape, so an older
     // sample set left in Temp is regenerated once.
     let shape_ok = |p: &Path, w: u32, h: u32| {
-        image::io::Reader::open(p).ok()
+        image::ImageReader::open(p).ok()
             .and_then(|r| r.into_dimensions().ok())
             .map(|d| d == (w, h)).unwrap_or(false)
     };

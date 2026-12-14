@@ -9,13 +9,20 @@ repository = "https://github.com/jkoornneef/ThunderCraft"
 [dependencies]
 eframe = { version = "0.27.2", features = ["glow"] }
 egui = "0.27.2"
-image = { version = "0.24", features = ["bmp", "gif", "jpeg", "png", "tga", "tiff", "webp"] }
-png = "0.17"
+image = { version = "0.25", features = ["bmp", "gif", "jpeg", "png", "tga", "tiff", "webp"] }
+png = "0.18"   # only if you call it directly
 chrono = "0.4"
 rfd = "0.14"
 dirs = "5.0"
 ureq = { version = "2", features = ["tls"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[profile.dev.package."*"]
+opt-level = 3   # makes debug builds decode far faster
 
 [build-dependencies]
 winres = "0.1"

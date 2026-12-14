@@ -366,7 +366,7 @@ fn fmt_instant(secs: u64) -> Json {
 }
 
 fn image_dims(path: &Path) -> (u32, u32) {
-    let dims = image::io::Reader::open(path).ok()
+    let dims = image::ImageReader::open(path).ok()
         .and_then(|r| r.into_dimensions().ok())
         .unwrap_or((0, 0));
     if dims != (0, 0) { return dims; }
