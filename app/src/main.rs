@@ -234,6 +234,268 @@ fn paint_dotted_rect(painter: &egui::Painter, rect: egui::Rect, color: Color32) 
     }
 }
 
+// ---------- Flat toolbar chips with mono line icons ----------
+// The main-screen chrome (folder path, the Slideshow/Faces/
+// Description switches, the Manage/View/Map tabs) used to be stock
+// egui buttons: chunky boxes with no icons. These helpers draw the
+// same controls flat — transparent until hovered or selected, with
+// a small monochrome line icon drawn by the painter — so the top of
+// the window reads like the reference instead of a row of buttons.
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ToolbarIcon {
+    Manage,
+    ViewEye,
+    MapFold,
+    Timeline,
+    People,
+    Slideshow,
+    Faces,
+    Description,
+    Home,
+    Back,
+    Forward,
+    Up,
+    ChevronRight,
+    ChevronDown,
+    Refresh,
+}
+
+/// Paint one small monochrome line icon centred at `c` in a box of
+/// roughly `size` points. `color` is the ink; icons are strokes and
+/// filled dots/triangles only, so they stay crisp at any zoom.
+fn paint_toolbar_icon(painter: &egui::Painter, icon: ToolbarIcon, c: egui::Pos2, size: f32, color: Color32) {
+    let h = size / 2.0;
+    let stroke = Stroke::new(1.5_f32, color);
+    let at = |dx: f32, dy: f32| egui::pos2(c.x + dx, c.y + dy);
+    match icon {
+        ToolbarIcon::Manage => {
+            // Four little squares in a 2x2 grid.
+            for (dx, dy) in [(-4.4, -4.4), (4.4, -4.4), (-4.4, 4.4), (4.4, 4.4)] {
+                let r = egui::Rect::from_center_size(at(dx, dy), Vec2::new(6.2, 6.2));
+                painter.rect_stroke(r, 1.2, stroke);
+            }
+        }
+        ToolbarIcon::ViewEye => {
+            // An eye: almond outline with a filled pupil.
+            let mut pts: Vec<egui::Pos2> = Vec::new();
+            for i in 0..=10 {
+                let a = std::f32::consts::PI * (1.0 - i as f32 / 10.0);
+                pts.push(egui::pos2(c.x + h * a.cos(), c.y - h * 0.58 * a.sin()));
+            }
+            for i in 1..10 {
+                let a = std::f32::consts::PI * (i as f32 / 10.0);
+                pts.push(egui::pos2(c.x - h * a.cos(), c.y + h * 0.58 * a.sin()));
+            }
+            painter.add(egui::Shape::closed_line(pts, stroke));
+            painter.circle_filled(c, 2.2, color);
+        }
+        ToolbarIcon::MapFold => {
+            // A folded map: skewed outline, two fold lines, a dot.
+            let pts = vec![
+                at(-h, -h * 0.62), at(-h * 0.33, -h), at(h * 0.33, -h * 0.62), at(h, -h),
+                at(h, h * 0.62), at(h * 0.33, h), at(-h * 0.33, h * 0.62), at(-h, h),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+            let fold = Stroke::new(1.2_f32, color);
+            painter.line_segment([at(-h * 0.33, -h), at(-h * 0.33, h * 0.62)], fold);
+            painter.line_segment([at(h * 0.33, -h * 0.62), at(h * 0.33, h)], fold);
+            painter.circle_filled(at(0.0, -1.5), 1.6, color);
+        }
+        ToolbarIcon::Timeline => {
+            // A progression line: a rule with dots and an arrowhead.
+            painter.line_segment([at(-h, 2.0), at(h, 2.0)], stroke);
+            for dx in [-5.5, 0.0, 5.5] {
+                painter.circle_filled(at(dx, 2.0), 1.9, color);
+            }
+            painter.line_segment([at(h, 2.0), at(h - 3.5, -0.5)], stroke);
+            painter.line_segment([at(h, 2.0), at(h - 3.5, 4.5)], stroke);
+        }
+        ToolbarIcon::People => {
+            // One person: head circle over a shoulders dome.
+            painter.circle_stroke(at(0.0, -3.4), 3.4, stroke);
+            let mut pts: Vec<egui::Pos2> = Vec::new();
+            for i in 0..=12 {
+                let a = std::f32::consts::PI + std::f32::consts::PI * (i as f32 / 12.0);
+                pts.push(egui::pos2(c.x + 6.8 * a.cos(), c.y + 4.4 + 4.6 * a.sin()));
+            }
+            painter.add(egui::Shape::closed_line(pts, stroke));
+        }
+        ToolbarIcon::Slideshow => {
+            painter.circle_stroke(c, h, stroke);
+            painter.add(egui::Shape::convex_polygon(
+                vec![at(-3.0, -h * 0.55), at(-3.0, h * 0.55), at(h * 0.55, 0.0)],
+                color, Stroke::NONE,
+            ));
+        }
+        ToolbarIcon::Faces => {
+            // A face in a circle: two eyes and a smile.
+            painter.circle_stroke(c, h, stroke);
+            painter.circle_filled(at(-3.2, -1.6), 1.3, color);
+            painter.circle_filled(at(3.2, -1.6), 1.3, color);
+            let mut pts: Vec<egui::Pos2> = Vec::new();
+            for i in 0..=8 {
+                let a = std::f32::consts::PI * (0.22 + 0.56 * (i as f32 / 8.0));
+                pts.push(egui::pos2(c.x + 4.0 * a.cos(), c.y + 0.8 + 2.8 * a.sin()));
+            }
+            painter.add(egui::Shape::closed_line(pts, Stroke::new(1.3_f32, color)));
+        }
+        ToolbarIcon::Description => {
+            // A page with three text lines.
+            let r = egui::Rect::from_center_size(c, Vec2::new(h * 1.5, size));
+            painter.rect_stroke(r, 1.5, stroke);
+            let line = Stroke::new(1.3_f32, color);
+            for dy in [-4.0, 0.0, 4.0] {
+                painter.line_segment([at(-3.8, dy), at(3.8, dy)], line);
+            }
+        }
+        ToolbarIcon::Home => {
+            painter.line_segment([at(-h, -1.0), at(0.0, -h)], stroke);
+            painter.line_segment([at(0.0, -h), at(h, -1.0)], stroke);
+            let walls = egui::Rect::from_min_max(at(-5.0, -2.0), at(5.0, h));
+            painter.rect_stroke(walls, 1.0, stroke);
+        }
+        ToolbarIcon::Back => {
+            painter.add(egui::Shape::closed_line(
+                vec![at(3.5, -h * 0.65), at(-3.0, 0.0), at(3.5, h * 0.65)],
+                Stroke::new(1.8_f32, color),
+            ));
+        }
+        ToolbarIcon::Forward | ToolbarIcon::ChevronRight => {
+            let (dx, dy) = if icon == ToolbarIcon::Forward { (3.5, h * 0.65) } else { (2.5, h * 0.5) };
+            let (x0, top) = if icon == ToolbarIcon::Forward { (-3.5, -h * 0.65) } else { (-2.5, -h * 0.5) };
+            painter.add(egui::Shape::closed_line(
+                vec![at(x0, top), at(dx, 0.0), at(-dx, dy)],
+                Stroke::new(1.8_f32, color),
+            ));
+        }
+        ToolbarIcon::Up => {
+            painter.add(egui::Shape::closed_line(
+                vec![at(-h * 0.65, 3.0), at(0.0, -h * 0.65), at(h * 0.65, 3.0)],
+                Stroke::new(1.8_f32, color),
+            ));
+        }
+        ToolbarIcon::ChevronDown => {
+            painter.add(egui::Shape::closed_line(
+                vec![at(-4.0, -2.5), at(0.0, 2.0), at(4.0, -2.5)],
+                Stroke::new(1.6_f32, color),
+            ));
+        }
+        ToolbarIcon::Refresh => {
+            // The familiar circular-arrow glyph (drawn, not a font box).
+            painter.text(c, Align2::CENTER_CENTER, "↻", FontId::proportional(15.0), color);
+        }
+    }
+}
+
+/// Make stock `ui.menu_button`s in this scope read as flat dropdown
+/// labels (transparent until hovered/open) instead of grey buttons.
+/// Mirrors what `egui::menu::bar` does to its style, applied to one
+/// row without taking over the whole panel's layout.
+fn flatten_menu_buttons(ui: &mut egui::Ui) {
+    let s = ui.style_mut();
+    s.spacing.button_padding = egui::vec2(7.0, 3.0);
+    s.visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+    s.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+    s.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(62, 62, 62);
+    s.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+    s.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(72, 72, 72);
+    s.visuals.widgets.active.bg_stroke = Stroke::NONE;
+    s.visuals.widgets.open.weak_bg_fill = Color32::from_rgb(72, 72, 72);
+    s.visuals.widgets.open.bg_stroke = Stroke::NONE;
+}
+
+/// One flat toolbar control: an optional mono icon plus an optional
+/// label, transparent when idle, softly filled on hover, filled with
+/// `selected_fill` (and an optional blue underline) while selected.
+/// Returns the click response; `draggable` keeps drag-and-drop onto
+/// the control working (breadcrumb segments are drop targets).
+#[allow(clippy::too_many_arguments)]
+fn flat_toolbar_chip(
+    ui: &mut egui::Ui,
+    icon: Option<ToolbarIcon>,
+    label: Option<&str>,
+    selected: bool,
+    enabled: bool,
+    min_width: f32,
+    height: f32,
+    font_size: f32,
+    centered: bool,
+    underline_when_selected: bool,
+    selected_fill: Color32,
+    draggable: bool,
+) -> egui::Response {
+    let pad_x = if label.is_some() { 8.0 } else { 3.0 };
+    let icon_box = if icon.is_some() { 16.0 } else { 0.0 };
+    let gap = if icon.is_some() && label.is_some() { 6.0 } else { 0.0 };
+    let text_w = match label {
+        Some(t) => ui.fonts(|f| f.layout_no_wrap(t.to_string(), FontId::proportional(font_size), Color32::WHITE)).size().x,
+        None => 0.0,
+    };
+    let content_w = icon_box + gap + text_w;
+    let w = (content_w + pad_x * 2.0).max(min_width);
+    let sense = if !enabled {
+        egui::Sense::hover()
+    } else if draggable {
+        drag_sense()
+    } else {
+        click_sense()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), sense);
+    let dim = Color32::from_rgb(105, 105, 105);
+    let ink = if !enabled { dim } else if selected { Color32::WHITE } else { TXT };
+    let painter = ui.painter().clone();
+    if selected {
+        painter.rect_filled(rect, 4.0, selected_fill);
+        if underline_when_selected {
+            let y = rect.bottom() - 1.5;
+            painter.line_segment(
+                [egui::pos2(rect.left() + 4.0, y), egui::pos2(rect.right() - 4.0, y)],
+                Stroke::new(2.0_f32, BLUE),
+            );
+        }
+    } else if enabled && resp.hovered() {
+        painter.rect_filled(rect, 4.0, Color32::from_rgb(62, 62, 62));
+    }
+    let content_x = if centered {
+        rect.center().x - content_w / 2.0
+    } else {
+        rect.left() + pad_x
+    };
+    if let Some(ic) = icon {
+        let icon_c = egui::pos2(content_x + icon_box / 2.0, rect.center().y);
+        paint_toolbar_icon(&painter, ic, icon_c, 16.0, ink);
+    }
+    if let Some(t) = label {
+        painter.text(
+            egui::pos2(content_x + icon_box + gap, rect.center().y),
+            Align2::LEFT_CENTER,
+            t,
+            FontId::proportional(font_size),
+            ink,
+        );
+    }
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Paint the small down-arrow at the right edge of a flat dropdown
+/// label (`resp` is the menu button's response; the title carries
+/// trailing spaces to leave room). Drawn, not a ▾ glyph: the
+/// built-in font has no ▾ and showed an empty box instead.
+fn paint_dropdown_chevron(ui: &egui::Ui, rect: egui::Rect) {
+    paint_toolbar_icon(
+        ui.painter(),
+        ToolbarIcon::ChevronDown,
+        egui::pos2(rect.right() - 9.0, rect.center().y),
+        10.0,
+        MUTED,
+    );
+}
+
 // ---------- OpenStreetMap slippy-map maths ----------
 // The standard Web-Mercator tiling used by openstreetmap.org:
 // world pixel x = (lon+180)/360 * 256 * 2^z
@@ -6684,6 +6946,7 @@ impl ImageApp {
         egui::TopBottomPanel::top("topbar").frame(egui::Frame::none().fill(TOP_BG)).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
+                flatten_menu_buttons(ui);
                 ui.menu_button(RichText::new("File").color(TXT).size(12.5), |ui| {
                     if ui.button("Open Folder...    Ctrl+O").clicked() { if let Some(p) = rfd::FileDialog::new().pick_folder() { self.navigate_to(p); } ui.close_menu(); }
                     if ui.button("Open Image...").clicked() {
@@ -6780,22 +7043,24 @@ impl ImageApp {
                 ui.allocate_ui_with_layout(Vec2::new(ui.available_width() * 0.42, 18.0), egui::Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
                     ui.label(RichText::new(title).color(Color32::from_rgb(170, 170, 170)).size(12.5));
                 });
-                ui.label(RichText::new("?").color(MUTED));
+                // (Nothing after the title: the stray "?" that sat here
+                // did nothing at all — Help lives in the menu at the
+                // left — so it is gone.)
             });
             { let r = ui.max_rect(); ui.painter().line_segment([egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())], Stroke::new(1.0_f32, LINE)); }
         });
     }
 
     /// One of the top-row switches (Slideshow / Faces /
-    /// Description): lit like the selected tab while on, plain
-    /// while off, with a tick so the state reads at a glance.
-    fn view_switch(&self, ui: &mut egui::Ui, on: bool, label: &str, hint: &str) -> egui::Response {
-        let text = if on { format!("✓ {label}") } else { label.to_string() };
-        let fill = if on { TAB_SEL } else { Color32::from_rgb(48, 48, 48) };
-        let btn = egui::Button::new(
-            RichText::new(text).color(if on { Color32::WHITE } else { TXT }).size(12.5).strong(),
-        ).fill(fill);
-        ui.add(btn).on_hover_text(hint.to_string())
+    /// Description): a flat chip with a mono icon, softly filled
+    /// with a blue underline while on and plain text while off, so
+    /// its state reads at a glance without looking like a button.
+    fn view_switch(&self, ui: &mut egui::Ui, on: bool, label: &str, icon: ToolbarIcon, hint: &str) -> egui::Response {
+        flat_toolbar_chip(
+            ui, Some(icon), Some(label), on, true, 0.0, 24.0, 12.5, false, true,
+            Color32::from_rgb(74, 74, 74), false,
+        )
+        .on_hover_text(hint.to_string())
     }
 
     fn tab_row(&mut self, ctx: &Context) {
@@ -6809,15 +7074,15 @@ impl ImageApp {
                 // View: Slideshow, Faces, Description — each lit
                 // while it is on, so its state shows at a glance.
                 let slideshow_hint = format!("Slideshow: show each photo for {} seconds in the big view, then move to the next. Click again to stop. Change the timing in Tools > Settings... > Slideshow.", clamp_slideshow_secs(self.settings.slideshow_secs_per_slide));
-                if self.view_switch(ui, self.slideshow, "Slideshow", &slideshow_hint).clicked() {
+                if self.view_switch(ui, self.slideshow, "Slideshow", ToolbarIcon::Slideshow, &slideshow_hint).clicked() {
                     self.toggle_slideshow();
                 }
                 let faces_on = self.faces_effective_on();
-                if self.view_switch(ui, faces_on, "Faces", "Faces: show face boxes on the photo in the big view. Click again to hide them.").clicked() {
+                if self.view_switch(ui, faces_on, "Faces", ToolbarIcon::Faces, "Faces: show face boxes on the photo in the big view. Click again to hide them.").clicked() {
                     self.set_faces_on(!faces_on);
                 }
                 let desc_on = self.settings.show_view_description;
-                if self.view_switch(ui, desc_on, "Description", "Description: show the photo's description under the big view. Off keeps the photo clean.").clicked() {
+                if self.view_switch(ui, desc_on, "Description", ToolbarIcon::Description, "Description: show the photo's description under the big view. Off keeps the photo clean.").clicked() {
                     self.set_view_description(!desc_on);
                 }
                 // center tabs
@@ -6826,20 +7091,25 @@ impl ImageApp {
                 });
                 let avail = ui.available_width();
                 let people_label = self.face_pending_label();
-                let tabs: [(Mode, &str); 5] = [
-                    (Mode::Manage, "Manage"), (Mode::View, "View"),
-                    (Mode::Map, "Map"), (Mode::Timeline, "Timeline"), (Mode::People, "People"),
+                let tabs: [(Mode, &str, ToolbarIcon); 5] = [
+                    (Mode::Manage, "Manage", ToolbarIcon::Manage),
+                    (Mode::View, "View", ToolbarIcon::ViewEye),
+                    (Mode::Map, "Map", ToolbarIcon::MapFold),
+                    (Mode::Timeline, "Timeline", ToolbarIcon::Timeline),
+                    (Mode::People, "People", ToolbarIcon::People),
                 ];
                 let total_w = 612.0f32;
                 ui.add_space((avail - total_w).max(8.0));
-                for (m, label) in tabs {
+                for (m, label, icon) in tabs {
                     let label_owned;
                     let label: &str = if m == Mode::People { label_owned = people_label.clone(); &label_owned } else { label };
                     let sel = self.mode == m && !(m == Mode::View && self.photos.is_empty());
-                    let fill = if sel { TAB_SEL } else { BAR_BG };
-                    let btn = egui::Button::new(RichText::new(label).color(if sel { Color32::WHITE } else { TXT }).size(14.5).strong())
-                        .fill(fill).min_size(Vec2::new(120.0, 26.0));
-                    if ui.add(btn).clicked() {
+                    // Flat tab: mono icon + label centred in the tab,
+                    // grey fill only while selected (as pictured).
+                    let resp = flat_toolbar_chip(
+                        ui, Some(icon), Some(label), sel, true, 120.0, 28.0, 14.5, true, false, TAB_SEL, false,
+                    );
+                    if resp.clicked() {
                         // Clicking People always lands on the
                         // all-people list, even when a person's page
                         // is open — the way back, no hunting for a
@@ -6848,8 +7118,6 @@ impl ImageApp {
                         if m == Mode::View { self.view_zoom_mode = ZoomMode::FitImage; self.view_zoom = None; }
                     }
                 }
-                ui.add_space(6.0);
-                ui.label(RichText::new("»").color(MUTED).size(14.0));
                 let _ = total_w;
             });
             ui.add_space(2.0);
@@ -7633,10 +7901,10 @@ impl ImageApp {
             ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
             // nav buttons
             let b_enabled = !self.back_stack.is_empty();
-            if ui.add_enabled(b_enabled, egui::Button::new(RichText::new("‹").color(TXT).size(15.0))).clicked() { self.go_back(); }
+            if flat_toolbar_chip(ui, Some(ToolbarIcon::Back), None, false, b_enabled, 0.0, 22.0, 12.5, false, false, TAB_SEL, false).on_hover_text("Back").clicked() { self.go_back(); }
             let f_enabled = !self.fwd_stack.is_empty();
-            if ui.add_enabled(f_enabled, egui::Button::new(RichText::new("›").color(TXT).size(15.0))).clicked() { self.go_forward(); }
-            if ui.button(RichText::new("↑").color(TXT)).clicked() { self.go_up(); }
+            if flat_toolbar_chip(ui, Some(ToolbarIcon::Forward), None, false, f_enabled, 0.0, 22.0, 12.5, false, false, TAB_SEL, false).on_hover_text("Forward").clicked() { self.go_forward(); }
+            if flat_toolbar_chip(ui, Some(ToolbarIcon::Up), None, false, true, 0.0, 22.0, 12.5, false, false, TAB_SEL, false).on_hover_text("Up one folder").clicked() { self.go_up(); }
             ui.separator();
             if self.path_editing {
                 // Editable whole-path text (attachments picture-25/26):
@@ -7776,32 +8044,31 @@ impl ImageApp {
                     self.path_edit_lost_pending = false;
                 }
             } else {
-                // Breadcrumb chips (Windows 11 style): each folder is a
-                // chip; clicking the chip opens that folder, and the
-                // › chevron after it drops down its subfolders (the
-                // drives for This PC) — attachments picture-23/24.
+                // Breadcrumb segments (flat, as pictured in the
+                // reference): each folder is plain text — no box —
+                // with a soft fill only while hovered; clicking the
+                // text opens that folder, and the small › after it
+                // drops down its subfolders (the drives for This PC)
+                // — attachments picture-23/24.
                 let comps = breadcrumb_parts(&self.folder);
                 for (label, path) in comps {
                     let seg_path = path.clone();
-                    let btn = ui.button(RichText::new(label.clone()).color(TXT).size(12.5));
-                    if btn.hovered() {
-                        // Highlighted blue while hovered, as pictured.
-                        let p = ui.painter();
-                        p.rect_filled(btn.rect, 3.0, Color32::from_rgba_unmultiplied(0, 102, 204, 170));
-                        p.text(btn.rect.center(), Align2::CENTER_CENTER, label.clone(), FontId::proportional(12.5), Color32::WHITE);
-                    }
+                    let btn = flat_toolbar_chip(
+                        ui, None, Some(&label), false, true, 0.0, 22.0, 12.5, false, false, TAB_SEL, true,
+                    );
                     btn.clone().on_hover_text(format!("Open {}", display_name_for_path(&seg_path)));
                     if btn.clicked() { nav = Some(seg_path.clone()); }
-                    // A breadcrumb chip is a drop target too:
+                    // A breadcrumb segment is a drop target too:
                     // dragging a photo onto a folder in the path
                     // copies/moves it into that folder.
                     if !is_this_pc(&seg_path) {
                         self.handle_drop_target(ui, &btn, seg_path.clone());
                     }
                     let is_open = self.crumb_open.as_ref() == Some(&seg_path);
-                    let chev = ui.add(egui::Button::new(RichText::new("›").color(if is_open { Color32::WHITE } else { MUTED }).size(13.0))
-                        .small()
-                        .fill(if is_open { Color32::from_rgb(0, 102, 204) } else { Color32::TRANSPARENT }));
+                    let chev = flat_toolbar_chip(
+                        ui, Some(ToolbarIcon::ChevronRight), None, is_open, true, 0.0, 22.0, 12.5, false, false,
+                        Color32::from_rgb(72, 72, 72), false,
+                    );
                     chev.clone().on_hover_text("Show subfolders");
                     if is_open { anchor_rect = Some(chev.rect); }
                     if chev.clicked() {
@@ -7816,7 +8083,7 @@ impl ImageApp {
                 resp.clone().on_hover_text("Click to type or paste a folder path");
                 if resp.clicked() { self.enter_path_edit(); }
             }
-            if ui.button(RichText::new("↻").color(MUTED)).clicked() { self.load_folder(); }
+            if flat_toolbar_chip(ui, Some(ToolbarIcon::Refresh), None, false, true, 0.0, 22.0, 12.5, false, false, TAB_SEL, false).on_hover_text("Refresh this folder").clicked() { self.load_folder(); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(165.0).hint_text("Search"))
                     .on_hover_text("Search file names and descriptions. Quality words: blurry, blurry:8, subjectless, subjectless:8, has-description. Skin-tone word: deep-skin (brown-or-deep skin tone on a detected face; scan the folder for faces first)");
@@ -7826,12 +8093,15 @@ impl ImageApp {
         if let Some(a) = anchor_rect { self.crumb_anchor_rect = Some(a); }
         self.render_crumb_dropdown(ui);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(10.0, 0.0);
-            if ui.button(RichText::new("⌂").color(TXT)).clicked() {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+            flatten_menu_buttons(ui);
+            if flat_toolbar_chip(ui, Some(ToolbarIcon::Home), None, false, true, 0.0, 22.0, 12.5, false, false, TAB_SEL, false).on_hover_text("Home folder").clicked() {
                 if let Some(h) = dirs::home_dir() { self.navigate_to(h); }
             }
-            // Filter menu
-            ui.menu_button(RichText::new(format!("Filter{}", if self.ext_filter.is_empty() { String::new() } else { format!(": {}", self.ext_filter.to_uppercase()) })).color(TXT), |ui| {
+            // Filter menu — flat dropdown labels with a small arrow,
+            // not buttons: transparent at rest, soft fill on hover
+            // or while open (see flatten_menu_buttons).
+            let filter_resp = ui.menu_button(RichText::new(format!("Filter{}   ", if self.ext_filter.is_empty() { String::new() } else { format!(": {}", self.ext_filter.to_uppercase()) })).color(TXT), |ui| {
                 if ui.selectable_label(self.ext_filter.is_empty(), "All images").clicked() { self.ext_filter.clear(); ui.close_menu(); }
                 for e in ["jpg", "png", "bmp", "gif", "webp"] {
                     if ui.selectable_label(self.ext_filter == e, e.to_uppercase()).clicked() { self.ext_filter = e.to_string(); ui.close_menu(); }
@@ -7866,14 +8136,16 @@ impl ImageApp {
                 }
                 if ui.selectable_label(self.filter.is_empty(), "Clear search").clicked() { self.filter.clear(); ui.close_menu(); }
             });
+            paint_dropdown_chevron(ui, filter_resp.response.rect);
             // Group menu
-            ui.menu_button(RichText::new(format!("Group{}", if self.group_by == "None" { String::new() } else { format!(": {}", self.group_by) })).color(TXT), |ui| {
+            let group_resp = ui.menu_button(RichText::new(format!("Group{}   ", if self.group_by == "None" { String::new() } else { format!(": {}", self.group_by) })).color(TXT), |ui| {
                 for g in ["None", "Image Type", "Date Taken", "File Size"] {
                     if ui.selectable_label(self.group_by == g, g).clicked() { self.group_by = g.to_string(); ui.close_menu(); }
                 }
             });
+            paint_dropdown_chevron(ui, group_resp.response.rect);
             // Sort menu
-            ui.menu_button(RichText::new(format!("Sort: {}", self.sort_by.label())).color(TXT), |ui| {
+            let sort_resp = ui.menu_button(RichText::new(format!("Sort: {}   ", self.sort_by.label())).color(TXT), |ui| {
                 for s in SortKind::all() {
                     if ui.selectable_label(self.sort_by == s, s.label()).clicked() { self.sort_by = s; self.sort_photos(false); ui.close_menu(); }
                 }
@@ -7882,7 +8154,8 @@ impl ImageApp {
                 if ui.checkbox(&mut desc, "Sort Backward").changed() { self.sort_desc = desc; self.sort_photos(false); }
                 if ui.button(if self.sort_desc { "Sort Forward" } else { "Sort Backward" }).clicked() { self.sort_desc = !self.sort_desc; self.sort_photos(false); ui.close_menu(); }
             });
-            ui.menu_button(RichText::new("View").color(TXT), |ui| {
+            paint_dropdown_chevron(ui, sort_resp.response.rect);
+            let view_resp = ui.menu_button(RichText::new("View   ").color(TXT), |ui| {
                 if ui.button("Thumbnails: Small").clicked() { self.cell_w = 150.0; ui.close_menu(); }
                 if ui.button("Thumbnails: Medium").clicked() { self.cell_w = 215.0; ui.close_menu(); }
                 if ui.button("Thumbnails: Large").clicked() { self.cell_w = 300.0; ui.close_menu(); }
@@ -7890,7 +8163,8 @@ impl ImageApp {
                 if ui.button("Timeline").clicked() { self.mode = Mode::Timeline; ui.close_menu(); }
                 if ui.button("View Image").clicked() { if let Some(i) = self.current_photo() { self.open_in_view(i); } ui.close_menu(); }
             });
-            ui.menu_button(RichText::new("Select").color(TXT), |ui| {
+            paint_dropdown_chevron(ui, view_resp.response.rect);
+            let select_resp = ui.menu_button(RichText::new("Select   ").color(TXT), |ui| {
                 if ui.button("Select All").clicked() { self.selected = self.visible_indices(); ui.close_menu(); }
                 if ui.button("Select None").clicked() { self.selected.clear(); ui.close_menu(); }
                 if ui.button("Invert Selection").clicked() {
@@ -7901,6 +8175,7 @@ impl ImageApp {
                 if ui.button("Add Selection to Basket  Ctrl+B").clicked() { self.add_selected_to_basket(); ui.close_menu(); }
                 if ui.button("Show Basket on Map").clicked() { self.mode = Mode::Map; ui.close_menu(); }
             });
+            paint_dropdown_chevron(ui, select_resp.response.rect);
         });
         ui.separator();
     }
@@ -15122,6 +15397,79 @@ mod folder_selection_tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn flat_toolbar_chips_click_and_disabled_chip_does_not() {
+        // The polished main-screen chrome (folder-path segments,
+        // Slideshow/Faces/Description switches, Manage tabs, the
+        // Back/Forward arrows) is drawn as flat icon chips, not
+        // stock buttons: an enabled chip must still answer a real
+        // click at its centre, a disabled one (Back with an empty
+        // history) must not, the draggable path-segment chip must
+        // click too, and every icon kind must paint without trouble.
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 200.0));
+        let mut rects: Vec<egui::Rect> = Vec::new();
+        let mut clicked: Vec<bool> = Vec::new();
+        fn run_frame(ctx: &egui::Context, screen: egui::Rect, events: Vec<egui::Event>, capture: bool, rects: &mut Vec<egui::Rect>, clicked: &mut Vec<bool>) {
+            rects.clear();
+            clicked.clear();
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.events = events;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        for (icon, label, enabled) in [
+                            (ToolbarIcon::Manage, Some("Manage"), true),
+                            (ToolbarIcon::Slideshow, Some("Slideshow"), true),
+                            (ToolbarIcon::Faces, Some("Faces"), true),
+                            (ToolbarIcon::Description, Some("Description"), true),
+                            (ToolbarIcon::MapFold, Some("Map"), true),
+                            (ToolbarIcon::Timeline, Some("Timeline"), true),
+                            (ToolbarIcon::People, Some("People (10)"), true),
+                            (ToolbarIcon::ViewEye, Some("View"), true),
+                            (ToolbarIcon::Back, None, false),
+                            (ToolbarIcon::Home, None, true),
+                            (ToolbarIcon::Refresh, None, true),
+                            (ToolbarIcon::ChevronRight, None, true),
+                            (ToolbarIcon::ChevronDown, None, true),
+                            (ToolbarIcon::Up, None, true),
+                            (ToolbarIcon::Forward, None, true),
+                        ] {
+                            let r = flat_toolbar_chip(ui, Some(icon), label, false, enabled, 0.0, 24.0, 12.5, false, false, TAB_SEL, false);
+                            if capture { rects.push(r.rect); }
+                            clicked.push(r.clicked());
+                        }
+                        // A text-only folder-path segment (draggable,
+                        // like a breadcrumb drop target).
+                        let r = flat_toolbar_chip(ui, None, Some("Camera Roll"), false, true, 0.0, 22.0, 12.5, false, false, TAB_SEL, true);
+                        if capture { rects.push(r.rect); }
+                        clicked.push(r.clicked());
+                    });
+                });
+            });
+        }
+        run_frame(&ctx, screen, vec![], true, &mut rects, &mut clicked);
+        assert_eq!(rects.len(), 16, "every chip allocated its rect");
+        assert!(!clicked.iter().any(|c| *c), "no chip clicked without a pointer");
+        // Press-and-release at a chip's centre: the enabled chip
+        // (Manage, index 0) and the draggable path segment (last)
+        // must answer; the disabled Back chip (index 8) must not.
+        let targets = [
+            (rects[0].center(), 0usize, true, "enabled Manage chip"),
+            (rects[8].center(), 8usize, false, "disabled Back chip"),
+            (rects[15].center(), 15usize, true, "path-segment chip"),
+        ];
+        for (pos, idx, expect, what) in targets {
+            for pressed in [true, false] {
+                run_frame(&ctx, screen, vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default(),
+                }], false, &mut rects, &mut clicked);
+            }
+            assert_eq!(clicked[idx], expect, "{what} click answer (clicked={clicked:?})");
+        }
     }
 
     #[test]
