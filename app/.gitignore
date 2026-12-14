@@ -15,3 +15,8 @@ thundercraft-portable.txt
 cache-location.txt
 settings.txt
 *_options.txt
+
+# Vendored Cargo package metadata
+/vendor/**/.cargo-ok
+/vendor/**/.cargo_vcs_info.json
+/vendor/**/Cargo.lock

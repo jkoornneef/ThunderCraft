@@ -28,3 +28,6 @@ opt-level = 3   # makes debug builds decode far faster
 
 [build-dependencies]
 winres = "0.1"
+
+[patch.crates-io]
+ort-sys = { path = "vendor/ort-sys" }
