@@ -9,8 +9,8 @@ fn find_dist(target: &str, feature_set: &str) -> Option<Distribution> {
 		.split('\n')
 		.filter(|c| !c.is_empty() && !c.starts_with('#'))
 		.map(|c| c.split('\t').collect::<Vec<_>>())
-		.find(|c| c[0] == feature_set && c[1] == target)
-		.map(|c| Distribution { url: c[2], hash: c[3] })
+		.find(|c| c[0].trim() == feature_set && c[1].trim() == target)
+		.map(|c| Distribution { url: c[2].trim(), hash: c[3].trim() })
 }
 
 #[derive(Debug, PartialEq, Eq)]
