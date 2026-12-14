@@ -6,17 +6,23 @@
 //!   via `PRAGMA user_version`). One row per image/face/person/era/
 //!   negative/cluster; every embedding carries `model_id` and
 //!   embeddings from different models are never compared.
-//! - Detection + embedding: a built-in pipeline (skin-tone blob
-//!   detection on a bounded long edge, plus an independent
-//!   colour-blind Haar-cascade finder — a trained Viola–Jones
-//!   frontal-face cascade evaluated over an integral image —
-//!   five-landmark estimation, similarity alignment to a 112×112
-//!   template, quality scoring, and a 128-d L2-normalised crop
-//!   embedding). The store keeps `model_id` on every face, so a
-//!   future ONNX detector/embedder (YuNet/SFace or SCRFD/ArcFace
-//!   via `ort`) drops in behind the same tables and a model swap
-//!   re-embeds from the originals (`spawn_index(..., force =
-//!   true)` carries confirmed assignments over by box overlap).
+//! - Detection + embedding: a built-in pipeline whose primary
+//!   finder is the YuNet neural face detector (a small ONNX
+//!   network run through ONNX Runtime via the `od_opencv` crate —
+//!   no OpenCV install needed) returning a box plus measured
+//!   eye/nose/mouth-corner landmarks, run on the whole photo and
+//!   on overlapping tiles for small/distant faces. Behind it stand
+//!   the original colour-independent fallbacks, merged by overlap
+//!   and de-duplicated: skin-tone blob detection on a bounded long
+//!   edge and a Haar-cascade finder (a trained Viola–Jones
+//!   frontal-face cascade evaluated over an integral image).
+//!   Five landmarks (measured where YuNet found the face,
+//!   estimated from the box otherwise) drive similarity alignment
+//!   to a 112×112 template, quality scoring, and a 128-d
+//!   L2-normalised crop embedding. The store keeps `model_id` on
+//!   every face, so a future detector/embedder swap re-embeds
+//!   from the originals (`spawn_index(..., force = true)` carries
+//!   confirmed assignments over by box overlap).
 //! - `run_matching`: time-weighted, era-aware suggestions against
 //!   confirmed galleries only (section 7), with hard exclusions,
 //!   negatives, same-photo exclusion, burst bonus, per-person
@@ -52,7 +58,11 @@ pub const MODEL_ID: &str = "crop128-v1";
 /// second, colour-blind Haar-cascade finder, so a frontal face
 /// whose skin colour fails the skin test (deep shade, a strong
 /// colour cast) can still be found by its light/dark pattern.
-pub const INDEX_VERSION: i64 = 4;
+/// Index v5 adds the YuNet neural detector (whole photo +
+/// overlapping tiles, measured eye/nose/mouth landmarks instead
+/// of box-estimated ones), so folders indexed before it are
+/// re-detected once with the better boxes and alignment.
+pub const INDEX_VERSION: i64 = 5;
 pub const EMBEDDING_DIM: usize = 128;
 /// A confirmed face only *trains* matching at or above this quality
 /// (design 6.6 "gallery-worthy"); lower-quality confirmations are
@@ -139,6 +149,11 @@ pub struct FaceSettings {
     pub min_cluster_images: i64,
     pub cluster_similarity: f64,
     pub write_back: bool,
+    /// YuNet detector confidence threshold (0.30–0.95): lower
+    /// finds more faces (and more false boxes), higher is
+    /// stricter. Applies to photos scanned after the change;
+    /// already-scanned photos are redone by "Re-embed everything".
+    pub yunet_confidence: f64,
 }
 impl Default for FaceSettings {
     fn default() -> Self {
@@ -146,6 +161,7 @@ impl Default for FaceSettings {
             enabled: false, discover: false, viewer_mode: 1,
             t_high: 0.72, t_low: 0.55, margin: 0.08, lambda: 0.18,
             min_cluster_images: 8, cluster_similarity: 0.55, write_back: false,
+            yunet_confidence: YUNET_CONFIDENCE_DEFAULT,
         }
     }
 }
@@ -486,6 +502,20 @@ pub struct DetectedFace {
     /// (0–255) behind the band, when there was one.
     pub skin_tone: String,
     pub skin_luminance: Option<f64>,
+}
+
+/// One candidate face box on its way through stage 1, before the
+/// full-resolution recognize stage measures quality/embedding.
+/// `landmarks` carries *measured* fractional eye/nose/mouth points
+/// when the finder that produced the box measured them (YuNet);
+/// `None` means estimate them from the box in stage 2 (the skin,
+/// rescue and Haar finders only produce boxes).
+#[derive(Clone, Debug)]
+struct CandidateBox {
+    bbox: (f64, f64, f64, f64),
+    score: f64,
+    already_box: bool,
+    landmarks: Option<[(f64, f64); 5]>,
 }
 
 /// Skin-tone test: warm, red-dominant *in ratio*, not in absolute
@@ -1016,6 +1046,259 @@ fn haar_face_boxes(img: &image::RgbImage) -> (Vec<(f64, f64, f64, f64)>, usize) 
     (boxes, hit_count)
 }
 
+// ---------------- primary finder: YuNet (ONNX) ----------------
+//
+// YuNet (`face_detection_yunet_2023mar.onnx` from the OpenCV Zoo,
+// ~228 KB, BSD-licensed model file redistributed here embedded in
+// the binary) is a small trained neural-network face detector.
+// Run through ONNX Runtime via the `od_opencv` crate's ort
+// backend — despite that crate's name, its default backend needs
+// no OpenCV installed. Compared with the skin-colour heuristic
+// below it does not care what colour the light makes skin, how
+// pale or deep a face is, or what skin-coloured objects are in
+// frame: it recognises the face pattern itself, and it returns
+// the five landmarks (both eyes, nose, both mouth corners) it
+// measured, which feed the `TEMPLATE_112` alignment directly
+// instead of the box-fraction estimate the other finders use.
+//
+// Two passes, as suggested by the person: the whole working copy
+// first, then overlapping tiles (see `yunet_tiles`) so a small or
+// distant face, shrunk to a few pixels inside the model's
+// fixed-size input on the whole-photo pass, gets a second chance
+// at a size the network can actually see. All hits are merged
+// with non-maximum suppression before they seed the candidate
+// list; skin/rescue/Haar boxes that overlap a YuNet box are
+// duplicates of the same face and are dropped, while boxes only
+// the older finders see (a strongly turned head YuNet passes
+// over, a synthetic illustrated face, a photo scanned while the
+// model file could not be loaded) still count. If the model
+// cannot be loaded at all, detection quietly falls back to the
+// older finders alone — faces are never *blocked* by YuNet
+// failing. Orientation: callers pass the already EXIF-rotated
+// photo (`open_image_displayed`), so landmarks measured here are
+// in displayed-photo coordinates, matching every other finder.
+//
+// Tunables: the Face settings slider ("Face finder confidence",
+// stored in the face database and passed by the store when it
+// indexes photos) normally sets the threshold; for headless runs
+// `THUNDERCRAFT_YUNET_CONFIDENCE` (0.30–0.95, default 0.60 —
+// lower finds more at the risk of false boxes, higher is
+// stricter) applies when no settings value is passed, as do
+// `THUNDERCRAFT_YUNET_MODEL` (path to another YuNet ONNX file)
+// and `THUNDERCRAFT_NO_YUNET=1` (turn this finder off).
+
+/// The embedded YuNet ONNX model bytes (materialised to a temp
+/// file once per machine — see `yunet_model_path`).
+const YUNET_MODEL_BYTES: &[u8] = include_bytes!("face_detection_yunet_2023mar.onnx");
+/// Default confidence threshold for YuNet. The crate's examples
+/// use 0.7; 0.6 trades a little strictness for the pale/small
+/// faces the colour test used to miss. Env-overridable.
+pub const YUNET_CONFIDENCE_DEFAULT: f64 = 0.6;
+/// Non-maximum-suppression overlap for merging the whole-photo
+/// and tile passes (and for the final hit list).
+const YUNET_NMS_IOU: f64 = 0.4;
+
+/// One YuNet hit, in fractions of the image it was measured on:
+/// box (x, y, w, h) plus the five measured landmarks in the
+/// crate's order — right eye, left eye, nose, right mouth
+/// corner, left mouth corner (the person's right/left; in a
+/// frontal photo that is image-left first, the same order
+/// `TEMPLATE_112` expects).
+#[derive(Clone, Debug)]
+struct YunetHit {
+    bbox: (f64, f64, f64, f64),
+    landmarks_frac: [(f64, f64); 5],
+    confidence: f64,
+}
+
+fn yunet_confidence() -> f32 {
+    match std::env::var("THUNDERCRAFT_YUNET_CONFIDENCE") {
+        Ok(v) => v.trim().parse::<f64>().map(|c| c.clamp(0.30, 0.95) as f32).unwrap_or(YUNET_CONFIDENCE_DEFAULT as f32),
+        Err(_) => YUNET_CONFIDENCE_DEFAULT as f32,
+    }
+}
+
+/// Where the YuNet ONNX file is loaded from: an explicit
+/// `THUNDERCRAFT_YUNET_MODEL` first, then a copy beside the
+/// executable (plain or under `models/`), then the embedded
+/// bytes materialised into the temp folder (written once —
+/// an existing file of the right size is reused untouched, so
+/// concurrent processes and restarts don't rewrite it).
+fn yunet_model_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("THUNDERCRAFT_YUNET_MODEL") {
+        let pb = PathBuf::from(p.trim());
+        if pb.is_file() { return Some(pb); }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for cand in [
+                dir.join("face_detection_yunet_2023mar.onnx"),
+                dir.join("models").join("face_detection_yunet_2023mar.onnx"),
+            ] {
+                if cand.is_file() { return Some(cand); }
+            }
+        }
+    }
+    let dir = std::env::temp_dir().join("thundercraft-yunet");
+    let path = dir.join("face_detection_yunet_2023mar.onnx");
+    let size_ok = std::fs::metadata(&path).map(|m| m.len() as usize == YUNET_MODEL_BYTES.len()).unwrap_or(false);
+    if !size_ok {
+        if std::fs::create_dir_all(&dir).is_err() { return None; }
+        // Write via a per-process temp name then rename, so two
+        // instances starting together never leave a torn file
+        // that the other then loads.
+        let tmp = dir.join(format!("yunet-{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, YUNET_MODEL_BYTES).is_err() { return None; }
+        let _ = std::fs::rename(&tmp, &path);
+        // A racing instance may have won the rename; either way
+        // the file at `path` must now hold the right bytes.
+        let size_ok = std::fs::metadata(&path).map(|m| m.len() as usize == YUNET_MODEL_BYTES.len()).unwrap_or(false);
+        if !size_ok {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Some(path)
+}
+
+/// The loaded YuNet model, created once per process and shared
+/// behind a mutex (`forward` takes `&mut self`). `None` inside
+/// means the load failed; detection then uses the older finders.
+fn yunet_model() -> Option<&'static std::sync::Mutex<Option<od_opencv::ModelYuNetOrt>>> {
+    static MODEL: std::sync::OnceLock<std::sync::Mutex<Option<od_opencv::ModelYuNetOrt>>> = std::sync::OnceLock::new();
+    Some(MODEL.get_or_init(|| {
+        let loaded = yunet_model_path().and_then(|p| {
+            p.to_str().and_then(|s| od_opencv::Model::yunet_ort(s).ok())
+        });
+        std::sync::Mutex::new(loaded)
+    }))
+}
+
+/// Whether the YuNet finder is available in this process (model
+/// loaded, not disabled by `THUNDERCRAFT_NO_YUNET`).
+pub fn yunet_available() -> bool {
+    if std::env::var_os("THUNDERCRAFT_NO_YUNET").is_some() { return false; }
+    match yunet_model() {
+        Some(m) => m.lock().map(|g| g.is_some()).unwrap_or(false),
+        None => false,
+    }
+}
+
+/// Overlapping tile rectangles (x0, y0, x1, y1) for the tile pass
+/// on a `w`×`h` working copy: none (just the whole photo) below a
+/// 1000px long edge, where a face big enough to embed is already
+/// seen at a good size; above it, ~800px tiles stepping by 544px
+/// (256px overlap, ~32%) so no face is cut at every tile edge at
+/// once. Pure geometry — unit-tested for full coverage.
+fn yunet_tiles(w: u32, h: u32) -> Vec<(u32, u32, u32, u32)> {
+    if w < 16 || h < 16 || w.max(h) < 1000 {
+        return Vec::new();
+    }
+    fn starts(len: u32, tile: u32, step: u32) -> Vec<u32> {
+        if len <= tile { return vec![0]; }
+        let mut v = Vec::new();
+        let mut s = 0u32;
+        loop {
+            v.push(s);
+            if s + tile >= len { break; }
+            s = (s + step).min(len - tile);
+            if v.last() == Some(&s) { break; }
+        }
+        v
+    }
+    let tile = 800u32.min(w.max(h));
+    let step = tile.saturating_sub(256).max(1);
+    let mut out = Vec::new();
+    for &y in &starts(h, tile.min(h), step) {
+        for &x in &starts(w, tile.min(w), step) {
+            out.push((x, y, (x + tile.min(w)).min(w), (y + tile.min(h)).min(h)));
+        }
+    }
+    out
+}
+
+/// Convert one crate detection (box + landmarks in pixels of the
+/// region it was run on, placed at `(off_x, off_y)` in the full
+/// working copy) into fractional YuNet coordinates. Returns
+/// `None` for degenerate boxes or landmarks whose geometry is
+/// impossible for a face (nose not below the eyes, mouth not
+/// below the nose) — the alignment step would only produce
+/// garbage from those, so the hit is dropped here.
+fn yunet_hit_from_detection(
+    x: f64, y: f64, w: f64, h: f64,
+    landmarks_px: &[(f64, f64); 5],
+    confidence: f64,
+    off_x: f64, off_y: f64,
+    img_w: f64, img_h: f64,
+) -> Option<YunetHit> {
+    if !(w > 0.0 && h > 0.0) || img_w <= 0.0 || img_h <= 0.0 { return None; }
+    // Faces smaller than ~8px on the working copy cannot be
+    // embedded or recognised meaningfully; YuNet occasionally
+    // reports specks at tile edges.
+    if w.min(h) < 8.0 { return None; }
+    let bbox = ((x + off_x) / img_w, (y + off_y) / img_h, w / img_w, h / img_h);
+    if bbox.0 + bbox.2 <= 0.0 || bbox.1 + bbox.3 <= 0.0 || bbox.0 >= 1.0 || bbox.1 >= 1.0 { return None; }
+    let lm = landmarks_px.map(|(lx, ly)| ((lx + off_x) / img_w, (ly + off_y) / img_h));
+    // Geometry sanity (fractions of box height): eyes level-ish,
+    // nose below the eye line, mouth below the nose.
+    let eye_y = (lm[0].1 + lm[1].1) / 2.0;
+    let tol = 0.35 * bbox.3;
+    if (lm[0].1 - lm[1].1).abs() > tol { return None; }
+    if lm[2].1 < eye_y - tol || lm[3].1 < lm[2].1 - tol || lm[4].1 < lm[2].1 - tol { return None; }
+    if lm[2].1 < eye_y { return None; }
+    Some(YunetHit { bbox, landmarks_frac: lm, confidence: confidence.clamp(0.0, 1.0) })
+}
+
+/// Run YuNet over `img` (the scaled working copy): the whole
+/// image, then every tile from `yunet_tiles`, merged by NMS
+/// (strongest confidence wins an overlap). Returns fractional
+/// hits in `img` coordinates. Empty when the finder is disabled
+/// or the model could not be loaded.
+fn yunet_detect(img: &image::RgbImage, conf_threshold: f32) -> Vec<YunetHit> {
+    if std::env::var_os("THUNDERCRAFT_NO_YUNET").is_some() { return Vec::new(); }
+    let (iw, ih) = (img.width(), img.height());
+    if iw < 16 || ih < 16 { return Vec::new(); }
+    let mutex = match yunet_model() { Some(m) => m, None => return Vec::new() };
+    let mut guard = match mutex.lock() { Ok(g) => g, Err(p) => p.into_inner() };
+    let model = match guard.as_mut() { Some(m) => m, None => return Vec::new() };
+    let conf = conf_threshold.clamp(0.30, 0.95);
+    let mut hits: Vec<YunetHit> = Vec::new();
+    let mut regions: Vec<(u32, u32, u32, u32)> = vec![(0, 0, iw, ih)];
+    regions.extend(yunet_tiles(iw, ih));
+    for (x0, y0, x1, y1) in regions {
+        let (tw, th) = (x1 - x0, y1 - y0);
+        if tw < 16 || th < 16 { continue; }
+        let region_img: image::RgbImage = if x0 == 0 && y0 == 0 && tw == iw && th == ih {
+            img.clone()
+        } else {
+            image::imageops::crop_imm(img, x0, y0, tw, th).to_image()
+        };
+        let buf = od_opencv::ImageBuffer::from_dynamic_image(image::DynamicImage::ImageRgb8(region_img));
+        let Ok(dets) = model.forward(&buf, conf, 0.3) else { continue };
+        for d in dets {
+            let lm_px: [(f64, f64); 5] = d.landmarks.map(|p| (p[0] as f64, p[1] as f64));
+            if let Some(hit) = yunet_hit_from_detection(
+                d.x as f64, d.y as f64, d.width as f64, d.height as f64,
+                &lm_px, d.confidence as f64,
+                x0 as f64, y0 as f64, iw as f64, ih as f64,
+            ) {
+                hits.push(hit);
+            }
+        }
+    }
+    // NMS across passes: strongest confidence keeps the overlap;
+    // its measured landmarks ride along.
+    hits.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
+    let mut kept_hits: Vec<YunetHit> = Vec::new();
+    for hit in hits {
+        if kept_hits.iter().any(|k| iou(k.bbox, hit.bbox) > YUNET_NMS_IOU) { continue; }
+        kept_hits.push(hit);
+        if kept_hits.len() >= 24 { break; }
+    }
+    kept_hits
+}
+
 /// Stage timings and rejection counts for one detection run, so a
 /// slow or empty result can be explained with numbers
 /// (`--faces-check`) instead of guessed at.
@@ -1049,13 +1332,31 @@ pub struct DetectReport {
     /// tuning the scan pyramid: hits with no clusters means the
     /// step/scale grid missed alignments or they were singletons).
     pub haar_hits: usize,
+    /// YuNet hits after its own NMS (whole photo + tiles).
+    pub yunet_found: usize,
+    /// Of those, the ones seeded as candidate boxes (the rest
+    /// lost a candidate-cap race — they are still counted here
+    /// when seeded; see `yunet_found` for the raw total).
+    pub yunet_added: usize,
+    /// Time spent in the YuNet passes (model load excluded —
+    /// it happens once per process, on the first photo).
+    pub yunet_ms: u128,
+    /// Whether the YuNet model was loaded for this run.
+    pub yunet_available: bool,
+    /// Confidence threshold actually used for this run (the
+    /// settings value when the run came from the store, else the
+    /// default / environment value).
+    pub yunet_confidence: f64,
 }
 
 /// Detect faces in two stages, the way the person described it:
 ///
 /// 1. **Find** — on a scaled-down working copy (photos over
 ///    2000px shrink to a 1600px long edge; smaller photos are
-///    searched as-is), the skin mask is opened (thin bridges
+///    searched as-is), the YuNet neural detector runs first
+///    (whole copy + overlapping tiles; boxes carry *measured*
+///    eye/nose/mouth landmarks) and seeds the candidate list.
+///    Then the skin mask is opened (thin bridges
 ///    to skin-coloured surroundings break), then skin-tone
 ///    connected components with face-like size/aspect/solidity
 ///    become candidate boxes — larger ones only if a dark
@@ -1067,10 +1368,10 @@ pub struct DetectReport {
 ///    plausible spacing with a third below them seed a box,
 ///    grown into the surrounding skin. Independently, a Haar
 ///    cascade scan (see [`haar_face_boxes`]) adds any frontal
-///    face it clusters that the colour path missed — the two
-///    finders fail on different photos, so keeping both finds
-///    more faces than either alone, and boxes found by both
-///    are de-duplicated by overlap.
+///    face it clusters that the colour path missed — the finders
+///    fail on different photos, so keeping them all finds more
+///    faces than any alone, and boxes found by more than one are
+///    de-duplicated by overlap (YuNet's box and landmarks win).
 /// 2. **Recognize** — each kept box is scaled back up to
 ///    full-resolution pixels, and quality + the embedding are
 ///    measured from the *original* photo inside that box.
@@ -1224,6 +1525,13 @@ fn rect_skin_frac(integral: &[u32], iw: usize, dw: u32, dh: u32, x0: f64, y0: f6
 }
 
 pub fn detect_faces_timed(img: &image::RgbImage) -> (Vec<DetectedFace>, DetectReport) {
+    detect_faces_timed_with(img, None)
+}
+
+/// As [`detect_faces_timed`], with an explicit YuNet confidence
+/// threshold (the Face settings slider, passed by the store when
+/// indexing). `None` uses the default/environment threshold.
+pub fn detect_faces_timed_with(img: &image::RgbImage, conf_override: Option<f64>) -> (Vec<DetectedFace>, DetectReport) {
     use std::borrow::Cow;
     use std::time::Instant;
     let (iw, ih) = (img.width(), img.height());
@@ -1240,6 +1548,30 @@ pub fn detect_faces_timed(img: &image::RgbImage) -> (Vec<DetectedFace>, DetectRe
         Cow::Owned(fast_box_downscale(img, dw, dh))
     };
     report.downscale_ms = t_down.elapsed().as_millis();
+    // ---- stage 1a: YuNet neural detector (primary) ----
+    // Whole working copy plus overlapping tiles (small faces get
+    // tile-sized chances the 640px model input would otherwise
+    // shrink away). `img` here is the caller's already
+    // EXIF-orientated photo, so measured landmarks are in
+    // displayed coordinates. Seeded into the candidate list
+    // below, ahead of the skin/rescue/Haar boxes, which then
+    // de-duplicate against them instead of double-boxing a face.
+    let t_yunet = Instant::now();
+    report.yunet_available = yunet_available();
+    // Threshold order: explicit settings value > environment >
+    // built-in default (see `yunet_confidence`).
+    let conf_used = conf_override
+        .map(|c| c.clamp(0.30, 0.95))
+        .unwrap_or_else(|| yunet_confidence() as f64);
+    report.yunet_confidence = conf_used;
+    let mut yunet_hits = if report.yunet_available {
+        yunet_detect(&small, conf_used as f32)
+    } else {
+        Vec::new()
+    };
+    report.yunet_found = yunet_hits.len();
+    yunet_hits.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
+    report.yunet_ms = t_yunet.elapsed().as_millis();
     let t_scan = Instant::now();
     let sraw = small.as_raw();
     let mut mask = vec![0u8; (dw * dh) as usize];
@@ -1265,8 +1597,7 @@ pub fn detect_faces_timed(img: &image::RgbImage) -> (Vec<DetectedFace>, DetectRe
     let holes = mask_holes(&mask, sraw, dw, dh);
     // Connected components (4-neighbour flood fill over the mask).
     let mut seen = vec![0u8; mask.len()];
-    // fx, fy, fw, fh, score, area, already_a_face_box
-    let mut blobs: Vec<(f64, f64, f64, f64, f64, usize, bool)> = Vec::new();
+    let mut blobs: Vec<CandidateBox> = Vec::new();
     let mut stack: Vec<u32> = Vec::new();
     for start in 0..mask.len() {
         if mask[start] == 0 || seen[start] != 0 { continue; }
@@ -1323,17 +1654,37 @@ pub fn detect_faces_timed(img: &image::RgbImage) -> (Vec<DetectedFace>, DetectRe
         // Score: solid, face-aspect blobs first.
         let aspect_score = 1.0 - (aspect - 0.85).abs().min(0.6);
         let score = fill * 0.7 + aspect_score * 0.3;
-        blobs.push((minx as f64 / dw as f64, miny as f64 / dh as f64, bw / dw as f64, bh / dh as f64, score, area, false));
+        blobs.push(CandidateBox {
+            bbox: (minx as f64 / dw as f64, miny as f64 / dh as f64, bw / dw as f64, bh / dh as f64),
+            score,
+            already_box: false,
+            landmarks: None,
+        });
     }
-    blobs.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
-    // NMS (IoU 0.4).
-    let mut kept: Vec<(f64, f64, f64, f64, f64, usize, bool)> = Vec::new();
+    blobs.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    // Seed with the YuNet hits (strongest confidence first, their
+    // measured landmarks kept), then NMS the skin blobs against
+    // everything kept so far (IoU 0.35): a skin blob that is the
+    // same face as a YuNet box — the common case on a real photo
+    // — must not become a second, worse box beside it.
+    let mut kept: Vec<CandidateBox> = Vec::new();
+    for hit in yunet_hits {
+        if kept.len() >= 24 { break; }
+        if kept.iter().any(|k| iou(k.bbox, hit.bbox) > 0.35) { continue; }
+        kept.push(CandidateBox {
+            bbox: hit.bbox,
+            score: hit.confidence,
+            already_box: true,
+            landmarks: Some(hit.landmarks_frac),
+        });
+        report.yunet_added += 1;
+    }
     for b in blobs {
-        if kept.iter().any(|k| iou((k.0, k.1, k.2, k.3), (b.0, b.1, b.2, b.3)) > 0.4) { continue; }
+        if kept.iter().any(|k| iou(k.bbox, b.bbox) > 0.35) { continue; }
         kept.push(b);
         if kept.len() >= 24 { break; }
     }
-    kept.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    kept.sort_by(|a, b| a.bbox.0.partial_cmp(&b.bbox.0).unwrap_or(std::cmp::Ordering::Equal));
     // ---- stage 1b: rescue faces merged into the background ----
     // Warm wood panelling passes the skin test just as skin
     // does, so a face against it can end up one component with
@@ -1429,9 +1780,8 @@ pub fn detect_faces_timed(img: &image::RgbImage) -> (Vec<DetectedFace>, DetectRe
         for (_score, x0, y0, x1, y1) in cands {
             if kept.len() >= 24 { break; }
             let cand = (x0 / dwf, y0 / dhf, (x1 - x0) / dwf, (y1 - y0) / dhf);
-            if kept.iter().any(|k| iou((k.0, k.1, k.2, k.3), cand) > 0.35) { continue; }
-            let area = ((x1 - x0) * (y1 - y0) * 0.7) as usize;
-            kept.push((cand.0, cand.1, cand.2, cand.3, 0.8, area, true));
+            if kept.iter().any(|k| iou(k.bbox, cand) > 0.35) { continue; }
+            kept.push(CandidateBox { bbox: cand, score: 0.8, already_box: true, landmarks: None });
             report.rescued += 1;
         }
     }
@@ -1452,19 +1802,21 @@ pub fn detect_faces_timed(img: &image::RgbImage) -> (Vec<DetectedFace>, DetectRe
             if kept.len() >= 24 { break; }
             if hw <= 0.0 || hh <= 0.0 { continue; }
             let cand = (hx.clamp(0.0, 1.0), hy.clamp(0.0, 1.0), hw.min(1.0), hh.min(1.0));
-            if kept.iter().any(|k| iou((k.0, k.1, k.2, k.3), cand) > 0.35) { continue; }
-            let area = (cand.2 * dw as f64 * cand.3 * dh as f64 * 0.7) as usize;
-            kept.push((cand.0, cand.1, cand.2, cand.3, 0.85, area, true));
+            if kept.iter().any(|k| iou(k.bbox, cand) > 0.35) { continue; }
+            kept.push(CandidateBox { bbox: cand, score: 0.85, already_box: true, landmarks: None });
             report.haar_added += 1;
         }
-        kept.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        kept.sort_by(|a, b| a.bbox.0.partial_cmp(&b.bbox.0).unwrap_or(std::cmp::Ordering::Equal));
     }
     report.scan_ms = t_scan.elapsed().as_millis();
     // ---- stage 2: recognize, from the full-size photo ----
     let t_rec = Instant::now();
     let raw = img.as_raw();
     let mut out = Vec::new();
-    for (fx, fy, fw, fh, score, _area, already_box) in kept {
+    for cand_box in kept {
+        let (fx, fy, fw, fh) = cand_box.bbox;
+        let score = cand_box.score;
+        let already_box = cand_box.already_box;
         // Tighten a skin blob into a full face box (skin excludes
         // hair/forehead edges): widen a little, extend upward.
         // Fractions are scale-free: this box, multiplied by the
@@ -1479,8 +1831,19 @@ pub fn detect_faces_timed(img: &image::RgbImage) -> (Vec<DetectedFace>, DetectRe
             (bx, by, (fw * 1.20).min(1.0 - bx), (fh * 1.25).min(1.0 - by))
         };
         let bbox = (bx, by, bw2, bh2);
-        let landmarks_px = estimate_landmarks(bbox, iw as f64, ih as f64);
-        let landmarks_frac = LANDMARK_FRACTIONS.map(|(lx, ly)| (bx + lx * bw2, by + ly * bh2));
+        // Measured landmarks (YuNet) beat box-fraction estimates:
+        // the alignment — and therefore the fingerprint — follows
+        // the actual eyes/nose/mouth of this face, tilted or not.
+        let (landmarks_px, landmarks_frac) = match cand_box.landmarks {
+            Some(lm) => (
+                lm.map(|(lx, ly)| (lx * iw as f64, ly * ih as f64)),
+                lm,
+            ),
+            None => (
+                estimate_landmarks(bbox, iw as f64, ih as f64),
+                LANDMARK_FRACTIONS.map(|(lx, ly)| (bx + lx * bw2, by + ly * bh2)),
+            ),
+        };
         // Quality: size in original pixels, blur, detection score.
         let min_px = (bw2 * iw as f64).min(bh2 * ih as f64);
         let (cx0, cy0) = ((bx * iw as f64) as u32, (by * ih as f64) as u32);
@@ -1536,9 +1899,12 @@ pub fn faces_check(path: &Path) -> Result<String, String> {
     let rgb_ms = t1.elapsed().as_millis();
     let (faces, rep) = detect_faces_timed(&img);
     let mut out = format!(
-        "{}: {}x{} px\n  decode {} ms, to-rgb {} ms, total {} ms\n  find stage: working copy {}x{} px, downscale {} ms, scan {} ms, recognize (full size) {} ms\n  skin pixels {:.1}%, skin blobs {} (rejected: area {}, aspect {}, fill {}, too small {}, no features {})\n  {} face(s) found ({} by eye/mouth rescue, {} Haar-cascade clusters from {} raw hits, {} of them new)\n",
+        "{}: {}x{} px\n  decode {} ms, to-rgb {} ms, total {} ms\n  find stage: working copy {}x{} px, downscale {} ms, YuNet {} ({} hits, {} seeded, {} ms, confidence threshold {:.2}), scan {} ms, recognize (full size) {} ms\n  skin pixels {:.1}%, skin blobs {} (rejected: area {}, aspect {}, fill {}, too small {}, no features {})\n  {} face(s) found ({} by eye/mouth rescue, {} Haar-cascade clusters from {} raw hits, {} of them new)\n",
         path.display(), iw, ih, decode_ms, rgb_ms, t0.elapsed().as_millis(),
-        rep.working_w, rep.working_h, rep.downscale_ms, rep.scan_ms, rep.recognize_ms,
+        rep.working_w, rep.working_h, rep.downscale_ms,
+        if rep.yunet_available { "loaded" } else { "UNAVAILABLE" },
+        rep.yunet_found, rep.yunet_added, rep.yunet_ms, rep.yunet_confidence,
+        rep.scan_ms, rep.recognize_ms,
         rep.skin_frac * 100.0, rep.blobs_total,
         rep.rejected_area, rep.rejected_aspect, rep.rejected_fill, rep.rejected_small, rep.rejected_no_features,
         faces.len(), rep.rescued, rep.haar_clusters, rep.haar_hits, rep.haar_added
@@ -1549,10 +1915,14 @@ pub fn faces_check(path: &Path) -> Result<String, String> {
             Some(lum) if !f.skin_tone.is_empty() => format!("skin tone {} (median skin luminance {:.0})", f.skin_tone, lum),
             _ => "skin tone unknown".to_string(),
         };
+        // Landmark order: left eye, right eye, nose, left mouth
+        // corner, right mouth corner (fractions in the line).
+        let lm = f.landmarks_frac;
         out.push_str(&format!(
-            "  face {}: box ({:.0},{:.0})-({:.0},{:.0}) px at full size, {:.0}x{:.0} px, quality {:.2}, embed_worthy {}, {}\n",
+            "  face {}: box ({:.0},{:.0})-({:.0},{:.0}) px at full size, {:.0}x{:.0} px, quality {:.2} (det {:.2}), embed_worthy {}, landmarks L-eye ({:.3},{:.3}) R-eye ({:.3},{:.3}) nose ({:.3},{:.3}) L-mouth ({:.3},{:.3}) R-mouth ({:.3},{:.3}), {}\n",
             n + 1, x * iw as f64, y * ih as f64, (x + w) * iw as f64, (y + h) * ih as f64,
-            w * iw as f64, h * ih as f64, f.quality, f.embed_worthy, tone
+            w * iw as f64, h * ih as f64, f.quality, f.det_score, f.embed_worthy,
+            lm[0].0, lm[0].1, lm[1].0, lm[1].1, lm[2].0, lm[2].1, lm[3].0, lm[3].1, lm[4].0, lm[4].1, tone
         ));
     }
     Ok(out)
@@ -1681,6 +2051,7 @@ impl FaceStore {
                     "min_cluster_images" => s.min_cluster_images = v.parse().unwrap_or(8),
                     "cluster_similarity" => s.cluster_similarity = v.parse().unwrap_or(0.55),
                     "write_back" => s.write_back = v == "1",
+                    "yunet_confidence" => s.yunet_confidence = v.parse::<f64>().unwrap_or(s.yunet_confidence).clamp(0.30, 0.95),
                     _ => {}
                 }
             }
@@ -1688,12 +2059,13 @@ impl FaceStore {
         s
     }
     pub fn save_settings(&self, s: &FaceSettings) -> Result<(), String> {
-        let pairs: [(&str, String); 10] = [
+        let pairs: [(&str, String); 11] = [
             ("enabled", (s.enabled as u8).to_string()), ("discover", (s.discover as u8).to_string()),
             ("viewer_mode", s.viewer_mode.to_string()), ("t_high", s.t_high.to_string()),
             ("t_low", s.t_low.to_string()), ("margin", s.margin.to_string()),
             ("lambda", s.lambda.to_string()), ("min_cluster_images", s.min_cluster_images.max(1).to_string()),
             ("cluster_similarity", s.cluster_similarity.to_string()), ("write_back", (s.write_back as u8).to_string()),
+            ("yunet_confidence", s.yunet_confidence.clamp(0.30, 0.95).to_string()),
         ];
         for (k, v) in pairs {
             self.conn.execute("INSERT INTO settings(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", params![k, v]).map_err(|e| e.to_string())?;
@@ -2104,7 +2476,7 @@ impl FaceStore {
             image::DynamicImage::ImageRgb8(b) => b,
             other => other.to_rgb8(),
         };
-        let detected = detect_faces(&img);
+        let detected = detect_faces_timed_with(&img, Some(self.settings().yunet_confidence)).0;
         // Date reliability rules (6.2): pre-1990 digital, future, or
         // file-time-only dates are unreliable.
         let rel = date_reliable && capture_secs.map(|s| s > 631152000 && s <= now_secs() + 366 * 86400).unwrap_or(false);
@@ -4729,6 +5101,7 @@ impl crate::ImageApp {
                 ui.radio_value(&mut s.viewer_mode, 1u8, egui::RichText::new("On request").color(crate::TXT).size(12.0));
                 ui.radio_value(&mut s.viewer_mode, 2u8, egui::RichText::new("Always").color(crate::TXT).size(12.0));
             });
+            ui.add(egui::Slider::new(&mut s.yunet_confidence, 0.30..=0.95).text("Face finder confidence (lower finds more faces, higher is stricter; applies to newly scanned photos)"));
             ui.add(egui::Slider::new(&mut s.t_high, 0.30..=0.95).text("High-confidence match at/above"));
             ui.add(egui::Slider::new(&mut s.t_low, 0.10..=0.90).text("Review-queue match at/above"));
             ui.add(egui::Slider::new(&mut s.margin, 0.0..=0.30).text("Margin over runner-up"));
@@ -5282,6 +5655,85 @@ mod tests {
         assert_eq!(hits, 0, "gradient image: no Haar window passes");
         assert!(boxes.is_empty());
         assert!(detect_faces(&gradient).is_empty());
+    }
+
+    #[test]
+    fn yunet_tiles_cover_big_images_with_overlap_and_skip_small_ones() {
+        // Small working copies: the whole-photo pass alone is
+        // enough (a face worth embedding is already large in the
+        // 640px model input).
+        assert!(yunet_tiles(720, 440).is_empty(), "small photo: no tiles");
+        assert!(yunet_tiles(999, 800).is_empty(), "just under the long-edge threshold: no tiles");
+        // A 1600px group-shot working copy: tiles exist, every
+        // tile is within the image, tiles overlap their
+        // neighbours, and every pixel is covered by some tile
+        // (no face can hide in an unsearched seam).
+        let (w, h) = (1600u32, 1579u32);
+        let tiles = yunet_tiles(w, h);
+        assert!(!tiles.is_empty(), "big photo: tiles are searched");
+        assert!(tiles.iter().all(|&(x0, y0, x1, y1)| x0 < x1 && y1 > y0 && x1 <= w && y1 <= h),
+            "every tile lies inside the image: {tiles:?}");
+        let mut covered = vec![false; (w * h) as usize];
+        for &(x0, y0, x1, y1) in &tiles {
+            for y in y0..y1 {
+                for x in x0..x1 { covered[(y * w + x) as usize] = true; }
+            }
+        }
+        assert!(covered.iter().all(|&c| c), "tiles cover the whole working copy, no seams");
+        // Portrait big photos tile the same way.
+        let tiles = yunet_tiles(739, 1600);
+        assert!(!tiles.is_empty());
+        assert!(tiles.iter().all(|&(x0, y0, x1, y1)| x1 <= 739 && y1 <= 1600));
+    }
+
+    #[test]
+    fn yunet_hit_conversion_offsets_tiles_and_rejects_impossible_landmarks() {
+        // A detection inside a tile at offset (544, 300) of a
+        // 1600x1579 working copy becomes fractions of the whole
+        // copy, box and landmarks together.
+        let lm = [(160.0, 190.0), (240.0, 192.0), (200.0, 230.0), (165.0, 280.0), (235.0, 280.0)];
+        let hit = yunet_hit_from_detection(120.0, 140.0, 200.0, 240.0, &lm, 0.9, 544.0, 300.0, 1600.0, 1579.0)
+            .expect("a sane frontal detection converts");
+        assert!((hit.bbox.0 - 664.0 / 1600.0).abs() < 1e-9, "box x offset+scaled: {:?}", hit.bbox);
+        assert!((hit.bbox.1 - 440.0 / 1579.0).abs() < 1e-9, "box y offset+scaled: {:?}", hit.bbox);
+        assert!((hit.landmarks_frac[0].0 - 704.0 / 1600.0).abs() < 1e-9, "landmark follows the same offset: {:?}", hit.landmarks_frac);
+        assert!((hit.confidence - 0.9).abs() < 1e-9);
+        // Nose above the eyes is not a face — drop it rather than
+        // align a fingerprint to nonsense.
+        let bad = [(160.0, 230.0), (240.0, 230.0), (200.0, 190.0), (165.0, 280.0), (235.0, 280.0)];
+        assert!(yunet_hit_from_detection(120.0, 140.0, 200.0, 240.0, &bad, 0.9, 0.0, 0.0, 1600.0, 1579.0).is_none(),
+            "nose above the eye line is rejected");
+        // Degenerate / speck boxes are rejected too.
+        assert!(yunet_hit_from_detection(0.0, 0.0, 0.0, 40.0, &lm, 0.9, 0.0, 0.0, 1600.0, 1579.0).is_none());
+        assert!(yunet_hit_from_detection(0.0, 0.0, 5.0, 5.0, &lm, 0.9, 0.0, 0.0, 1600.0, 1579.0).is_none(),
+            "a sub-8px speck cannot be embedded and is dropped");
+    }
+
+    #[test]
+    fn yunet_model_is_embedded_and_loads_and_stays_silent_on_flat_images() {
+        // The embedded model file must be the real ONNX graph
+        // (an OpenCV Zoo Git LFS pointer would be ~130 bytes of
+        // text) and must load through the ort backend with no
+        // OpenCV installed.
+        assert!(YUNET_MODEL_BYTES.len() > 200_000,
+            "embedded YuNet model is the real ~228 KB ONNX file, got {} bytes", YUNET_MODEL_BYTES.len());
+        assert!(yunet_available(), "YuNet loads from the embedded model");
+        // The settings slider's value round-trips through the
+        // store (it is what indexing passes to the detector).
+        let db = tmp_db("yunet-conf");
+        let store = FaceStore::open_at(db.clone()).unwrap();
+        let mut s = FaceSettings::default();
+        assert!((s.yunet_confidence - YUNET_CONFIDENCE_DEFAULT).abs() < 1e-9, "default detector confidence");
+        s.yunet_confidence = 0.45;
+        store.save_settings(&s).unwrap();
+        assert!((store.settings().yunet_confidence - 0.45).abs() < 1e-9, "confidence survives save/load");
+        let _ = std::fs::remove_file(&db);
+        // Flat and graded patterns produce no YuNet hits (and so
+        // no faces from any finder) — the neural pass must not
+        // invent faces where there is nothing to see.
+        let flat = utf_image(480, 360, |_, _| image::Rgb([150, 150, 155]));
+        assert!(yunet_detect(&flat, YUNET_CONFIDENCE_DEFAULT as f32).is_empty(), "no YuNet hits on a flat image");
+        assert!(detect_faces(&flat).is_empty());
     }
 
     #[test]

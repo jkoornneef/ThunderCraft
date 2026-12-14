@@ -223,16 +223,38 @@ Finding faces is two stages: on photos over 2000px the search
 runs on a scaled-down copy (1600px long edge) with a fast
 averaging shrink, and each box found there is scaled back up
 so quality and recognition always use the full-size pixels.
+Photos are rotated by their stored orientation before any
+search, so sideways phone photos are searched upright.
 
-**Skin tones:** the built-in finder looks for skin-like
+**The main finder is YuNet, a small trained neural network:**
+it looks for the face pattern itself rather than skin colour,
+so lighting, shade, strong colour casts and skin tones from
+fair to deep are all handled the same way, and skin-coloured
+objects (hands, legs, wood panelling) are not mistaken for
+faces. YuNet also returns the measured eye, nose and mouth
+points of each face, and those points — not guesses from the
+box — are used to line the face up for its fingerprint. It runs
+on the whole photo **and** on overlapping tiles of big photos,
+so small or distant faces in group shots get a close look too.
+How sure YuNet must be before it boxes a face is the **Face
+finder confidence** slider in Face recognition settings (lower
+finds more, higher is stricter); it applies to photos scanned
+afterwards — use *Re-embed everything from originals* to redo
+already-scanned photos with a new value. The model file
+(about 228 KB) is embedded in the program; `--faces-check`
+reports whether it loaded, how many faces it found, and the
+confidence of each box. If the model ever cannot load, the
+two older finders below still run on their own.
+
+**Skin tones:** the older built-in finder looks for skin-like
 *colour ratios*, not an absolute brightness, so fair, medium,
 brown and deep skin in ordinary light are all looked for the
 same way (an earlier version demanded a minimum brightness
-that deep skin in good light could fail). It is still a simple
-colour test, not a trained face detector: faces in deep shade,
-under strongly coloured light, or very washed-out can still be
-missed, and beige walls are deliberately excluded so a head
-against one does not merge into the wall. Warm wood panelling
+that deep skin in good light could fail). That colour test is
+still only a fallback behind YuNet now, and on its own it can
+miss faces in deep shade, under strongly coloured light, or
+very washed-out; beige walls are deliberately excluded from it
+so a head against one does not merge into the wall. Warm wood panelling
 is the hard case — its colour ratios pass the skin test, so a
 face against it used to merge into the panelling and vanish,
 while bare legs and clasped hands (no eyes, but very
@@ -245,8 +267,8 @@ portraits used as tests find the one face in each.
 
 **A second algorithm (Haar cascade):** patching the colour
 test only goes so far — shade and coloured light can move skin
-colours out of the test's window entirely — so the finder now
-also runs a completely different, colour-blind algorithm: a
+colours out of the test's window entirely — so the finder also
+runs a completely different, colour-blind algorithm: a
 trained Viola–Jones Haar cascade (the classic frontal-face
 cascade, embedded in the program) scanned over the photo at
 many sizes. It looks for the light/dark pattern of a frontal
@@ -255,8 +277,9 @@ than any particular colour, so it can find a face the colour
 test misses; on the crew portraits it independently clusters
 the frontal and tilted faces, while planes, church pews and
 text produce no clusters. It is frontal-only — a strongly
-turned head still relies on the skin finder — so the two run
-together and overlapping boxes are merged into one face, and
+turned head still relies on the skin finder — so all the
+finders run together and overlapping boxes are merged into one
+face (YuNet's box and measured points win), and
 `--faces-check` reports how many faces each finder contributed.
 Anything still missed can be boxed by hand with **Draw a rect
 for a missed face**. Once

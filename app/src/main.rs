@@ -1095,6 +1095,20 @@ fn clamp_slideshow_secs(secs: u64) -> u64 {
 fn slideshow_due(elapsed: Duration, secs_per_slide: u64) -> bool {
     elapsed >= Duration::from_secs(clamp_slideshow_secs(secs_per_slide))
 }
+/// How long from now the window should wake itself so the next
+/// slide step can happen: exactly when the current slide is due,
+/// so a running show costs no frames between pictures. Once due
+/// (stepping can be held off while a face box is being drawn),
+/// wake again shortly to re-check instead of sleeping forever.
+/// This is the fix for "the slideshow won't progress unless the
+/// mouse is moving": egui only draws when asked, and the slide
+/// step is checked while drawing, so without a timed wake-up a
+/// still mouse meant no frames and the timer never fired.
+fn slideshow_repaint_delay(elapsed: Duration, secs_per_slide: u64) -> Duration {
+    let remaining = Duration::from_secs(clamp_slideshow_secs(secs_per_slide))
+        .saturating_sub(elapsed);
+    if remaining.is_zero() { Duration::from_millis(16) } else { remaining }
+}
 #[derive(Clone, PartialEq, Debug)]
 struct AppSettings {
     show_blurry_nudges: bool,
@@ -6905,6 +6919,34 @@ impl ImageApp {
         Duration::from_secs(clamp_slideshow_secs(self.settings.slideshow_secs_per_slide))
     }
 
+    /// The still-mouse slideshow fix: while the show is on in the
+    /// big View (where the stepping check runs), ask egui to draw
+    /// again when the current slide comes due. Without this, no
+    /// frame ran while the mouse sat still — egui is reactive and
+    /// only redraws on input or an explicit request — so the
+    /// elapsed-time check in view_mode never got the chance to
+    /// fire and the picture froze until the mouse moved. `None`
+    /// when the show is off or not in the View (nothing to step).
+    fn slideshow_wake_delay(&self) -> Option<Duration> {
+        if self.slideshow && self.mode == Mode::View && self.current_photo().is_some() {
+            Some(slideshow_repaint_delay(
+                self.slideshow_last.elapsed(),
+                self.settings.slideshow_secs_per_slide,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Schedule the next frame at the slideshow's due time (see
+    /// slideshow_wake_delay). Called once per frame from update,
+    /// alongside the folder-load / job repaint requests.
+    fn keep_slideshow_repainting(&self, ctx: &Context) {
+        if let Some(delay) = self.slideshow_wake_delay() {
+            ctx.request_repaint_after(delay);
+        }
+    }
+
     /// Set seconds per slide (Settings screen / presets): clamped
     /// to the offered range, remembered in settings.txt at once,
     /// and the running show restarts its current slide's wait so
@@ -9778,7 +9820,20 @@ impl ImageApp {
         if self.tl_play && self.tl_last.elapsed().as_secs() >= 2 {
             self.tl_last = Instant::now();
             self.tl_index = if self.tl_index + 1 >= items.len() { 0 } else { self.tl_index + 1 };
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if self.tl_play {
+            // Same still-mouse trap as the slideshow: Play only
+            // stepped on frames the mouse happened to supply,
+            // because nothing scheduled the next frame while the
+            // 2-second wait was running. Wake when the next step
+            // is due (re-checking shortly once due, mirroring
+            // slideshow_repaint_delay).
+            let remaining = Duration::from_secs(2).saturating_sub(self.tl_last.elapsed());
+            ctx.request_repaint_after(if remaining.is_zero() {
+                Duration::from_millis(50)
+            } else {
+                remaining
+            });
         }
     }
 
@@ -12992,6 +13047,10 @@ impl eframe::App for ImageApp {
         if self.folder_loading {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
+        // Slideshow: wake the window when the next slide is due,
+        // or the show only advances on frames the mouse supplies
+        // (the person's still-mouse report). No-op when it is off.
+        self.keep_slideshow_repainting(ctx);
         // Long-operation jobs (rotate, resize, convert…) advance at
         // the END of update (step_op_job_after_paint below), after
         // this frame has been drawn — stepping at the top, as before,
@@ -15589,6 +15648,92 @@ mod folder_selection_tests {
         app.set_slideshow_secs_per_slide(saved_secs);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn slideshow_advances_on_time_with_a_still_mouse() {
+        // The person's report: start the slideshow, do not move
+        // the mouse, and the picture never progresses — moving
+        // the mouse makes it step. Cause: egui is reactive (it
+        // only draws on input or an explicit repaint request),
+        // the slide-step check runs while drawing, and nothing
+        // ever scheduled the next frame, so a still mouse meant
+        // no frames and the timer check never ran.
+        //
+        // The wake-up delay maths first: exactly the rest of the
+        // current slide's wait, a short re-check once due.
+        assert_eq!(slideshow_repaint_delay(Duration::ZERO, 3), Duration::from_secs(3));
+        assert_eq!(slideshow_repaint_delay(Duration::from_secs(1), 3), Duration::from_secs(2));
+        assert_eq!(slideshow_repaint_delay(Duration::from_secs(3), 3), Duration::from_millis(16));
+        assert_eq!(slideshow_repaint_delay(Duration::from_secs(30), 3), Duration::from_millis(16), "overdue also re-checks shortly");
+        assert_eq!(slideshow_repaint_delay(Duration::ZERO, 0), Duration::from_secs(1), "clamped low");
+        assert_eq!(slideshow_repaint_delay(Duration::ZERO, 9_999), Duration::from_secs(120), "clamped high");
+
+        let root = temp_root("slideshow-still-mouse");
+        let mut app = two_photo_app(&root);
+        let saved_secs = app.settings.slideshow_secs_per_slide;
+        app.set_slideshow_secs_per_slide(3);
+        // Off, or out of the big View: nothing to schedule.
+        assert_eq!(app.slideshow_wake_delay(), None, "show off schedules nothing");
+        app.toggle_slideshow();
+        assert_eq!(app.mode, Mode::View, "the show opens the big view");
+        assert!(matches!(app.slideshow_wake_delay(), Some(d) if d > Duration::from_millis(500) && d <= Duration::from_secs(3)),
+            "show on in View schedules a wake-up for the due time");
+        app.mode = Mode::Manage;
+        assert_eq!(app.slideshow_wake_delay(), None, "show on outside the View schedules nothing (stepping lives there)");
+        app.mode = Mode::View;
+
+        // A whole frame with NO input events at all — the still
+        // mouse — must (a) schedule the next frame for when the
+        // slide is due and (b) not step before it is due.
+        let ctx = egui::Context::default();
+        // Warm-up frame: a brand-new context always asks for one
+        // immediate extra frame while it settles, which would
+        // mask the delay being measured below.
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| { app.view_mode(ui, ctx); });
+        });
+        let before = app.focused;
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            app.keep_slideshow_repainting(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| { app.view_mode(ui, ctx); });
+        });
+        assert_eq!(app.focused, before, "not due yet: the still-mouse frame does not step");
+        let scheduled = out.viewport_output.values().map(|v| v.repaint_delay).min()
+            .unwrap_or(Duration::MAX);
+        assert!(scheduled > Duration::from_millis(500) && scheduled <= Duration::from_secs(3),
+            "the still-mouse frame schedules the next one for the due time, got {:?}", scheduled);
+
+        // The scheduled frame arrives — still zero input events,
+        // the slide now due (backdated like time passing) — and
+        // the picture must step on time alone.
+        app.slideshow_last = Instant::now() - Duration::from_secs(10);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.keep_slideshow_repainting(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| { app.view_mode(ui, ctx); });
+        });
+        assert_eq!(app.focused, Some(1), "the due slide steps on a frame with zero mouse input");
+        app.set_slideshow_secs_per_slide(saved_secs);
+
+        // Timeline Play had the identical trap (it only asked for
+        // a repaint AFTER stepping, never while waiting): a
+        // still-mouse frame at the due time steps it and
+        // schedules the next step.
+        app.slideshow = false;
+        app.mode = Mode::Timeline;
+        app.tl_play = true;
+        app.tl_index = 0;
+        app.tl_last = Instant::now() - Duration::from_secs(10);
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| { app.timeline_view(ui, ctx); });
+        });
+        assert_eq!(app.tl_index, 1, "timeline Play steps on a still-mouse frame");
+        let scheduled = out.viewport_output.values().map(|v| v.repaint_delay).min()
+            .unwrap_or(Duration::MAX);
+        assert!(scheduled > Duration::ZERO && scheduled <= Duration::from_secs(2),
+            "timeline Play schedules its next step, got {:?}", scheduled);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

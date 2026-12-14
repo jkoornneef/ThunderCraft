@@ -16,6 +16,8 @@ rfd = "0.14"
 dirs = "5.0"
 ureq = { version = "2", features = ["tls"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
+od_opencv = "0.10"   # YuNet face detector via ONNX Runtime (ort-backend default; no OpenCV install needed)
+ort = "=2.0.0-rc.12" # od_opencv 0.10.x is written against this ort API; the resolver would otherwise pick rc.15, whose Session::builder signature broke it
 
 [profile.release]
 lto = "fat"
