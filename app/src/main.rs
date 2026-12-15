@@ -11048,8 +11048,9 @@ impl ImageApp {
         if self.show_resize {
             // Resize Images (attachments picture-48..53): one viewed
             // photo, or a batch of selected/basket photos, resized by
-            // percentage / pixel size / actual print size. The blue
-            // title bar reads "Batch Resize Images" for a batch and
+            // percentage / pixel size / actual print size. The dark
+            // title bar (Convert File Format style) reads
+            // "Batch Resize Images" for a batch and
             // "Resize Image" for a single photo. An Options... button
             // (bottom left) opens the overwrite/folder/format options;
             // Start Resize / Cancel / Help sit at the bottom right.
@@ -11057,12 +11058,12 @@ impl ImageApp {
             // if all operations succeed" is ticked in Options.
             let mut apply = false;
             let mut cancel = false;
-            let ink = Color32::from_rgb(28, 28, 28);
-            let ink_muted = Color32::from_rgb(80, 80, 80);
+            let ink = TXT;
+            let ink_muted = MUTED;
             let title = if self.resize_targets.len() == 1 { "Resize Image" } else { "Batch Resize Images" };
             let frame = egui::Frame::window(&ctx.style())
-                .fill(Color32::from_rgb(240, 240, 240))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 140)))
+                .fill(Color32::from_rgb(43, 43, 43))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 18)))
                 .inner_margin(egui::Margin::same(0.0));
             // Fixed height per mode (like Convert): without it the
             // frame body stretches the window far below the buttons.
@@ -11074,19 +11075,18 @@ impl ImageApp {
                 .title_bar(false).collapsible(false).resizable(false)
                 .fixed_size(Vec2::new(500.0, resize_h))
                 .show(ctx, |ui| {
-                    *ui.visuals_mut() = egui::Visuals::light();
-                    egui::Frame::none().fill(Color32::from_rgb(0, 120, 215))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).color(Color32::WHITE).size(13.5));
+                            ui.label(RichText::new(title).color(TXT).size(13.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let xbtn = egui::Button::new(RichText::new("×").color(Color32::WHITE).size(15.0))
+                                let xbtn = egui::Button::new(RichText::new("×").color(TXT).size(15.0))
                                     .fill(Color32::TRANSPARENT).min_size(Vec2::new(28.0, 20.0));
                                 if ui.add(xbtn).clicked() { cancel = true; }
                             });
                         });
                     });
-                    egui::Frame::none().fill(Color32::from_rgb(240, 240, 240))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                         ui.set_width(460.0);
                         ui.vertical(|ui| {
@@ -11118,7 +11118,7 @@ impl ImageApp {
                                         .selected_text(RichText::new(RESIZE_APPLY_LABELS[self.resize_spec.percent_apply.min(2)]).color(ink).size(12.5))
                                         .width(230.0)
                                         .show_ui(ui, |ui| {
-                                            egui::Frame::none().fill(Color32::WHITE).show(ui, |ui| {
+                                            egui::Frame::none().fill(Color32::from_rgb(43, 43, 43)).show(ui, |ui| {
                                                 for (i, label) in RESIZE_APPLY_LABELS.iter().enumerate() {
                                                     if ui.selectable_label(self.resize_spec.percent_apply == i, RichText::new(*label).color(ink).size(12.5)).clicked() {
                                                         self.resize_spec.percent_apply = i;
@@ -11137,7 +11137,7 @@ impl ImageApp {
                                         .selected_text(RichText::new(RESIZE_UNIT_LABELS[self.resize_spec.print_unit.min(2)]).color(ink).size(12.5))
                                         .width(150.0)
                                         .show_ui(ui, |ui| {
-                                            egui::Frame::none().fill(Color32::WHITE).show(ui, |ui| {
+                                            egui::Frame::none().fill(Color32::from_rgb(43, 43, 43)).show(ui, |ui| {
                                                 for (i, label) in RESIZE_UNIT_LABELS.iter().enumerate() {
                                                     if ui.selectable_label(self.resize_spec.print_unit == i, RichText::new(*label).color(ink).size(12.5)).clicked() {
                                                         self.resize_spec.print_unit = i;
@@ -11184,7 +11184,7 @@ impl ImageApp {
                                         .selected_text(RichText::new(RESIZE_FIT_LABELS[self.resize_spec.fit_within.min(3)]).color(ink).size(12.5))
                                         .width(230.0)
                                         .show_ui(ui, |ui| {
-                                            egui::Frame::none().fill(Color32::WHITE).show(ui, |ui| {
+                                            egui::Frame::none().fill(Color32::from_rgb(43, 43, 43)).show(ui, |ui| {
                                                 for (i, label) in RESIZE_FIT_LABELS.iter().enumerate() {
                                                     if ui.selectable_label(self.resize_spec.fit_within == i, RichText::new(*label).color(ink).size(12.5)).clicked() {
                                                         self.resize_spec.fit_within = i;
@@ -11224,7 +11224,7 @@ impl ImageApp {
                                         .selected_text(RichText::new(RESIZE_KIND_LABELS[self.resize_spec.resize_kind.min(2)]).color(ink).size(12.5))
                                         .width(230.0)
                                         .show_ui(ui, |ui| {
-                                            egui::Frame::none().fill(Color32::WHITE).show(ui, |ui| {
+                                            egui::Frame::none().fill(Color32::from_rgb(43, 43, 43)).show(ui, |ui| {
                                                 for (i, label) in RESIZE_KIND_LABELS.iter().enumerate() {
                                                     if ui.selectable_label(self.resize_spec.resize_kind == i, RichText::new(*label).color(ink).size(12.5)).clicked() {
                                                         self.resize_spec.resize_kind = i;
@@ -11248,7 +11248,7 @@ impl ImageApp {
                                         .selected_text(RichText::new(RESIZE_FIT_LABELS[self.resize_spec.fit_within.min(3)]).color(ink).size(12.5))
                                         .width(230.0)
                                         .show_ui(ui, |ui| {
-                                            egui::Frame::none().fill(Color32::WHITE).show(ui, |ui| {
+                                            egui::Frame::none().fill(Color32::from_rgb(43, 43, 43)).show(ui, |ui| {
                                                 for (i, label) in RESIZE_FIT_LABELS.iter().enumerate() {
                                                     if ui.selectable_label(self.resize_spec.fit_within == i, RichText::new(*label).color(ink).size(12.5)).clicked() {
                                                         self.resize_spec.fit_within = i;
@@ -11304,33 +11304,32 @@ impl ImageApp {
             let mut ok = false;
             let mut cancel = false;
             let mut help = false;
-            let ink = Color32::from_rgb(28, 28, 28);
-            let ink_muted = Color32::from_rgb(80, 80, 80);
+            let ink = TXT;
+            let ink_muted = MUTED;
             let frame = egui::Frame::window(&ctx.style())
-                .fill(Color32::from_rgb(240, 240, 240))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 140)))
+                .fill(Color32::from_rgb(43, 43, 43))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 18)))
                 .inner_margin(egui::Margin::same(0.0));
             egui::Window::new("Options")
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    *ui.visuals_mut() = egui::Visuals::light();
-                    egui::Frame::none().fill(Color32::from_rgb(0, 120, 215))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Options").color(Color32::WHITE).size(13.5));
+                            ui.label(RichText::new("Options").color(TXT).size(13.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let xbtn = egui::Button::new(RichText::new("×").color(Color32::WHITE).size(15.0))
+                                let xbtn = egui::Button::new(RichText::new("×").color(TXT).size(15.0))
                                     .fill(Color32::TRANSPARENT).min_size(Vec2::new(28.0, 20.0));
                                 if ui.add(xbtn).clicked() { cancel = true; }
                             });
                         });
                     });
-                    egui::Frame::none().fill(Color32::from_rgb(240, 240, 240))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                         ui.set_width(460.0);
-                        egui::Frame::group(ui.style()).fill(Color32::from_rgb(247, 247, 247)).show(ui, |ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.label(RichText::new("File options").color(ink).size(12.5));
                             let r0 = ui.add(egui::RadioButton::new(self.resize_options.mode == 0, RichText::new("Remove/replace original files").color(ink).size(12.5)));
                             if r0.clicked() { self.resize_options.mode = 0; }
@@ -11355,11 +11354,9 @@ impl ImageApp {
                                     .selected_text(RichText::new(RESIZE_OVERWRITE_LABELS[self.resize_options.overwrite.min(3) as usize]).color(ink).size(12.5))
                                     .width(170.0)
                                     .show_ui(ui, |ui| {
-                                        // White backing frame: the open popup uses
-                                        // the app's dark global style, so dark text
-                                        // needs a light background to stay readable
-                                        // (same fix as the File name case dropdown).
-                                        egui::Frame::none().fill(Color32::WHITE).show(ui, |ui| {
+                                        // Dark backing frame matching the dialog,
+                                        // like Convert File Format's popups.
+                                        egui::Frame::none().fill(Color32::from_rgb(43, 43, 43)).show(ui, |ui| {
                                             for (i, label) in RESIZE_OVERWRITE_LABELS.iter().enumerate() {
                                                 if ui.selectable_label(self.resize_options.overwrite as usize == i, RichText::new(*label).color(ink).size(12.5)).clicked() {
                                                     self.resize_options.overwrite = i as u8;
@@ -11390,7 +11387,7 @@ impl ImageApp {
                                     .selected_text(RichText::new(ofmt_label).color(ink).size(12.5))
                                     .width(260.0)
                                     .show_ui(ui, |ui| {
-                                        egui::Frame::none().fill(Color32::WHITE).show(ui, |ui| {
+                                        egui::Frame::none().fill(Color32::from_rgb(43, 43, 43)).show(ui, |ui| {
                                             if ui.selectable_label(self.resize_options.output_format.is_empty(), RichText::new("Keep original format").color(ink).size(12.5)).clicked() {
                                                 self.resize_options.output_format.clear();
                                             }
@@ -11451,10 +11448,10 @@ impl ImageApp {
             let mut ok = false;
             let mut cancel = false;
             let mut reset_all = false;
-            let ink = Color32::from_rgb(28, 28, 28);
+            let ink = TXT;
             let frame = egui::Frame::window(&ctx.style())
-                .fill(Color32::from_rgb(240, 240, 240))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 140)))
+                .fill(Color32::from_rgb(43, 43, 43))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 18)))
                 .inner_margin(egui::Margin::same(0.0));
             egui::Window::new("JPEG Compression Options")
                 .frame(frame)
@@ -11462,22 +11459,21 @@ impl ImageApp {
                 .fixed_size(Vec2::new(462.0, 448.0))
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::new(60.0, 40.0))
                 .show(ctx, |ui| {
-                    *ui.visuals_mut() = egui::Visuals::light();
-                    egui::Frame::none().fill(Color32::from_rgb(0, 120, 215))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("JPEG Compression Options").color(Color32::WHITE).size(13.5));
+                            ui.label(RichText::new("JPEG Compression Options").color(TXT).size(13.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let xbtn = egui::Button::new(RichText::new("×").color(Color32::WHITE).size(15.0))
+                                let xbtn = egui::Button::new(RichText::new("×").color(TXT).size(15.0))
                                     .fill(Color32::TRANSPARENT).min_size(Vec2::new(28.0, 20.0));
                                 if ui.add(xbtn).clicked() { cancel = true; }
                             });
                         });
                     });
-                    egui::Frame::none().fill(Color32::from_rgb(240, 240, 240))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                         ui.set_width(430.0);
-                        egui::Frame::group(ui.style()).fill(Color32::from_rgb(247, 247, 247)).show(ui, |ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.label(RichText::new("Image quality").color(ink).size(12.5));
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Best compression").color(ink).size(12.0));
@@ -11497,12 +11493,12 @@ impl ImageApp {
                         });
                         ui.add_space(6.0);
                         ui.columns(2, |cols| {
-                            egui::Frame::group(cols[0].style()).fill(Color32::from_rgb(247, 247, 247)).show(&mut cols[0], |ui| {
+                            egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
                                 ui.label(RichText::new("Encoding").color(ink).size(12.5));
                                 ui.checkbox(&mut self.resize_options.jpeg_progressive, RichText::new("Progressive").color(ink).size(12.5));
                                 ui.checkbox(&mut self.resize_options.jpeg_optimize, RichText::new("Optimize Huffman codes").color(ink).size(12.5));
                             });
-                            egui::Frame::group(cols[1].style()).fill(Color32::from_rgb(247, 247, 247)).show(&mut cols[1], |ui| {
+                            egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
                                 ui.label(RichText::new("Color component sampling").color(ink).size(12.5));
                                 let mut horiz = self.resize_options.jpeg_sampling == 0;
                                 if ui.checkbox(&mut horiz, RichText::new("2:1 Horizontal").color(ink).size(12.5)).changed() && horiz {
@@ -11515,7 +11511,7 @@ impl ImageApp {
                             });
                         });
                         ui.add_space(6.0);
-                        egui::Frame::group(ui.style()).fill(Color32::from_rgb(247, 247, 247)).show(ui, |ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.label(RichText::new("Embedded thumbnails").color(ink).size(12.5));
                             for (i, label) in ["Only update existing thumbnails", "Always add/update thumbnails", "Never add/update thumbnails"].iter().enumerate() {
                                 if ui.add(egui::RadioButton::new(self.resize_options.jpeg_thumb_mode as usize == i, RichText::new(*label).color(ink).size(12.5))).clicked() {
@@ -11527,7 +11523,7 @@ impl ImageApp {
                         });
                         ui.add_space(6.0);
                         ui.checkbox(&mut self.resize_options.jpeg_save_defaults, RichText::new("Save these settings as the defaults").color(ink).size(12.5));
-                        ui.label(RichText::new("Quality is used when a resized image is saved as JPEG; the other choices are kept with the settings.").color(Color32::from_rgb(80, 80, 80)).size(11.5));
+                        ui.label(RichText::new("Quality is used when a resized image is saved as JPEG; the other choices are kept with the settings.").color(MUTED).size(11.5));
                         ui.add_space(6.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add(egui::Button::new(RichText::new("Reset all").color(ink).size(12.5)).min_size(Vec2::new(88.0, 26.0))).clicked() { reset_all = true; }
@@ -11560,10 +11556,10 @@ impl ImageApp {
             let mut ok = false;
             let mut cancel = false;
             let mut reset_all = false;
-            let ink = Color32::from_rgb(28, 28, 28);
+            let ink = TXT;
             let frame = egui::Frame::window(&ctx.style())
-                .fill(Color32::from_rgb(240, 240, 240))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 140)))
+                .fill(Color32::from_rgb(43, 43, 43))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 18)))
                 .inner_margin(egui::Margin::same(0.0));
             egui::Window::new("PNG Options")
                 .frame(frame)
@@ -11571,28 +11567,27 @@ impl ImageApp {
                 .fixed_size(Vec2::new(380.0, 250.0))
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::new(60.0, 40.0))
                 .show(ctx, |ui| {
-                    *ui.visuals_mut() = egui::Visuals::light();
-                    egui::Frame::none().fill(Color32::from_rgb(0, 120, 215))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("PNG Options").color(Color32::WHITE).size(13.5));
+                            ui.label(RichText::new("PNG Options").color(TXT).size(13.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let xbtn = egui::Button::new(RichText::new("×").color(Color32::WHITE).size(15.0))
+                                let xbtn = egui::Button::new(RichText::new("×").color(TXT).size(15.0))
                                     .fill(Color32::TRANSPARENT).min_size(Vec2::new(28.0, 20.0));
                                 if ui.add(xbtn).clicked() { cancel = true; }
                             });
                         });
                     });
-                    egui::Frame::none().fill(Color32::from_rgb(240, 240, 240))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                         ui.set_width(340.0);
-                        egui::Frame::group(ui.style()).fill(Color32::from_rgb(247, 247, 247)).show(ui, |ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.label(RichText::new("Encoding Options").color(ink).size(12.5));
                             ui.checkbox(&mut self.resize_options.png_interlaced, RichText::new("Interlaced").color(ink).size(12.5));
                         });
                         ui.add_space(6.0);
                         ui.checkbox(&mut self.resize_options.png_save_default, RichText::new("Save this setting as the default").color(ink).size(12.5));
-                        ui.label(RichText::new("The interlaced choice is kept with the settings.").color(Color32::from_rgb(80, 80, 80)).size(11.5));
+                        ui.label(RichText::new("The interlaced choice is kept with the settings.").color(MUTED).size(11.5));
                         ui.add_space(6.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add(egui::Button::new(RichText::new("Reset all").color(ink).size(12.5)).min_size(Vec2::new(88.0, 26.0))).clicked() { reset_all = true; }
@@ -11619,10 +11614,10 @@ impl ImageApp {
             let mut ok = false;
             let fmt_code = self.resize_options.effective_format_code(&self.resize_targets);
             let note = format!("No extra settings for {} files in this version. Resized images are saved in that format, like Convert File Format.", fmt_code);
-            let ink = Color32::from_rgb(28, 28, 28);
+            let ink = TXT;
             let frame = egui::Frame::window(&ctx.style())
-                .fill(Color32::from_rgb(240, 240, 240))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 140)))
+                .fill(Color32::from_rgb(43, 43, 43))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 18)))
                 .inner_margin(egui::Margin::same(0.0));
             egui::Window::new(format!("{} Options", fmt_code))
                 .frame(frame)
@@ -11630,12 +11625,11 @@ impl ImageApp {
                 .fixed_size(Vec2::new(380.0, 160.0))
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::new(60.0, 40.0))
                 .show(ctx, |ui| {
-                    *ui.visuals_mut() = egui::Visuals::light();
-                    egui::Frame::none().fill(Color32::from_rgb(0, 120, 215))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
-                        ui.label(RichText::new(format!("{} Options", fmt_code)).color(Color32::WHITE).size(13.5));
+                        ui.label(RichText::new(format!("{} Options", fmt_code)).color(TXT).size(13.0).strong());
                     });
-                    egui::Frame::none().fill(Color32::from_rgb(240, 240, 240))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                         ui.set_width(340.0);
                         ui.label(RichText::new(note.clone()).color(ink).size(12.5));
@@ -11652,22 +11646,21 @@ impl ImageApp {
             let mut replace = false;
             let mut skip = false;
             let mut cancel = false;
-            let ink = Color32::from_rgb(28, 28, 28);
+            let ink = TXT;
             let frame = egui::Frame::window(&ctx.style())
-                .fill(Color32::from_rgb(240, 240, 240))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 140)))
+                .fill(Color32::from_rgb(43, 43, 43))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 18)))
                 .inner_margin(egui::Margin::same(0.0));
             egui::Window::new("Overwrite existing files?")
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    *ui.visuals_mut() = egui::Visuals::light();
-                    egui::Frame::none().fill(Color32::from_rgb(0, 120, 215))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
-                        ui.label(RichText::new("Overwrite existing files?").color(Color32::WHITE).size(13.5));
+                        ui.label(RichText::new("Overwrite existing files?").color(TXT).size(13.0).strong());
                     });
-                    egui::Frame::none().fill(Color32::from_rgb(240, 240, 240))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                         ui.set_width(380.0);
                         ui.label(RichText::new(format!("{} destination file(s) already exist. Replace them with the resized images?", conflicts)).color(ink).size(12.5));
