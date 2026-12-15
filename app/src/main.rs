@@ -4041,6 +4041,13 @@ struct ImageApp {
     /// Screenshot staging only (--blank-menu): draw the blank-space
     /// menu open so it can be photographed.
     blank_menu_demo: bool,
+    /// Screenshot staging only (--view-menu-demo): draw the big
+    /// View's right-click menu open so it can be photographed.
+    view_menu_demo: bool,
+    /// Screenshot staging only (--zoom-menu-demo): also draw the
+    /// Zoom submenu open beside it, so its rows can be checked for
+    /// a single shared left-hand column.
+    zoom_menu_demo: bool,
     /// Screenshot staging only (--drag-copy-demo / --drag-move-demo):
     /// Some(true) stages a Ctrl-drag that would copy, Some(false) a
     /// plain drag that would move, photographed over a folder tile so
@@ -4407,7 +4414,7 @@ impl ImageApp {
             basket_open: true, walkthrough_open: false,
             walkthrough_step: 0, fullscreen: false, clip_paths: Vec::new(), clip_cut: false, clip_key_prev: [false; 3],
             dragging_paths: None, drop_targets: Vec::new(), right_drag: None,
-            drop_menu: None, drop_menu_rect: None, blank_menu_demo: false, drag_demo_copy: None,
+            drop_menu: None, drop_menu_rect: None, blank_menu_demo: false, view_menu_demo: false, zoom_menu_demo: false, drag_demo_copy: None,
             back_stack: Vec::new(), fwd_stack: Vec::new(),
             screenshot_path, frames: 0, screenshot_requested: false,
             folder_load_tx, folder_load_rx, folder_load_gen: 0,
@@ -6632,6 +6639,25 @@ impl ImageApp {
         ));
         self.clip_paths = paths;
         self.clip_cut = cut;
+    }
+    /// "Copy As Path" (the big View's right-click menu): the full
+    /// path(s) as plain text on the clipboard, the Windows 11 File
+    /// Explorer way — each path in double quotes, ready to paste
+    /// into a document, a chat or a command line. This is text,
+    /// not the file clipboard above: Ctrl+V inside this app does
+    /// not paste a copy of the file from it.
+    fn copy_as_path(&mut self, ctx: &Context) {
+        let mut targets = self.target_paths();
+        if targets.is_empty() {
+            targets = self.current_photo().and_then(|i| self.photos.get(i)).map(|p| vec![p.path.clone()]).unwrap_or_default();
+        }
+        if targets.is_empty() {
+            self.set_status("No photo to copy the path of yet".to_string());
+            return;
+        }
+        let text = copy_as_path_text(&targets);
+        ctx.copy_text(text.clone());
+        self.set_status(format!("Copied path: {}", text));
     }
     /// Start the copy/move job behind Paste and drag-and-drop.
     /// `label` is "Paste", "Copy" or "Move" (what the progress box
@@ -9077,6 +9103,101 @@ impl ImageApp {
         });
     }
 
+    /// The big View's right-click menu, exactly as the person listed
+    /// it: Full Screen / Zoom, Previous / Next, the basket pair and
+    /// Auto Describe, both rotations and both flips with Resize and
+    /// Convert, Copy / Paste / Delete / Rename, then back to the
+    /// folder view, the containing folder, Copy As Path and
+    /// Properties. The slideshow, faces, description and people
+    /// entries used to sit here too; they are gone from this menu
+    /// because they are already on the bar near the top, as are
+    /// Duplicate and Batch Rename (still in the folder view's menu).
+    /// One row of the Zoom submenu. Every row — ticked or not,
+    /// checkable or not — reserves the same fixed-width tick
+    /// column on its left, and the tick itself is drawn by hand
+    /// (the font has no ✓ glyph: as text it showed as an empty
+    /// box, wider than the two ``spaces the unticked rows used).
+    /// That is the person's red-line picture: Zoom In / Zoom Out /
+    /// Zoom To... started furthest left, the tick-prefixed rows
+    /// (Full Size, Fit Width, …) a step right of them, and the
+    /// ticked Fit Image a step right of those. Now every label
+    /// starts in the same column, ticked or not.
+    fn zoom_menu_row(ui: &mut egui::Ui, checked: Option<bool>, label: &str) -> bool {
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (tick_rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
+            if checked == Some(true) {
+                let c = Pos2::new(tick_rect.left() + 9.0, tick_rect.center().y);
+                let stroke = Stroke::new(1.6_f32, TXT);
+                ui.painter().line_segment([c + Vec2::new(-4.0, 0.0), c + Vec2::new(-1.0, 3.5)], stroke);
+                ui.painter().line_segment([c + Vec2::new(-1.0, 3.5), c + Vec2::new(5.0, -4.5)], stroke);
+            }
+            clicked = ui.button(label).clicked();
+        });
+        clicked
+    }
+
+    /// The contents of the Zoom submenu, exactly as pictured: the
+    /// current sizing mode (and each lock) carries the tick, drawn
+    /// in the shared column by `zoom_menu_row`.
+    fn zoom_submenu(&mut self, ui: &mut egui::Ui, nat: Vec2, vp: Vec2) {
+        // `zoom`/`natural` are inside view_mode's texture block, so
+        // the menu reads the last painted frame's values instead
+        // (cur_zoom) and the photo's own dimensions (nat).
+        let cur_zoom = self.view_effective_zoom;
+        if Self::zoom_menu_row(ui, None, "Zoom In    Num +") { self.view_zoom_mode = ZoomMode::Custom; self.view_zoom = Some(zoom_step_in(cur_zoom)); ui.close_menu(); }
+        if Self::zoom_menu_row(ui, None, "Zoom Out    Num -") { self.view_zoom_mode = ZoomMode::Custom; self.view_zoom = Some(zoom_step_out(cur_zoom)); ui.close_menu(); }
+        ui.separator();
+        if Self::zoom_menu_row(ui, Some(self.view_zoom_mode == ZoomMode::FullSize), "Full Size    /") { self.view_zoom_mode = ZoomMode::FullSize; self.view_zoom = Some(1.0); ui.close_menu(); }
+        if Self::zoom_menu_row(ui, Some(self.view_zoom_mode == ZoomMode::FitImage), "Fit Image    Num *") { self.view_zoom_mode = ZoomMode::FitImage; self.view_zoom = None; self.view_pan = Vec2::ZERO; ui.close_menu(); }
+        if Self::zoom_menu_row(ui, Some(self.view_zoom_mode == ZoomMode::FitWidth), "Fit Width    Alt+Right") { self.view_zoom_mode = ZoomMode::FitWidth; self.view_zoom = Some(fit_width_zoom(vp, nat)); ui.close_menu(); }
+        if Self::zoom_menu_row(ui, Some(self.view_zoom_mode == ZoomMode::FitHeight), "Fit Height    Alt+Down") { self.view_zoom_mode = ZoomMode::FitHeight; self.view_zoom = Some(fit_height_zoom(vp, nat)); ui.close_menu(); }
+        if Self::zoom_menu_row(ui, Some(self.zoom_lock), "Zoom Lock    Ctrl+Num /") { self.zoom_lock = !self.zoom_lock; self.set_status(if self.zoom_lock { "Zoom Lock on — the next photo keeps this %" } else { "Zoom Lock off" }.to_string()); ui.close_menu(); }
+        ui.separator();
+        if Self::zoom_menu_row(ui, None, "Zoom To...    Z") { self.zoom_to_text = view_percent(cur_zoom).to_string(); self.zoom_to_focus = true; self.show_zoom_to = true; ui.close_menu(); }
+        if Self::zoom_menu_row(ui, Some(self.pan_lock), "Pan Lock    L") { self.pan_lock = !self.pan_lock; self.set_status(if self.pan_lock { "Pan Lock on — the next photo keeps this pan offset" } else { "Pan Lock off" }.to_string()); ui.close_menu(); }
+    }
+
+    fn view_context_menu(&mut self, ui: &mut egui::Ui, ctx: &Context, photo: &Photo, vp: Vec2) {
+        // `zoom`/`natural` are inside view_mode's texture block, so
+        // the menu reads the last painted frame's values instead.
+        let cur_zoom = self.view_effective_zoom;
+        let nat = Vec2::new(photo.width as f32, photo.height as f32);
+        if ui.button("Full Screen    F").clicked() { self.fullscreen = !self.fullscreen; ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen)); ui.close_menu(); }
+        // The Zoom submenu, exactly as pictured (picture-21): the
+        // current sizing mode carries the tick.
+        let _ = cur_zoom;
+        ui.menu_button("Zoom", |ui| self.zoom_submenu(ui, nat, vp));
+        ui.separator();
+        if ui.button("Previous Image").clicked() { self.step_photo(-1); ui.close_menu(); }
+        if ui.button("Next Image").clicked() { self.step_photo(1); ui.close_menu(); }
+        ui.separator();
+        if ui.button("Add to Image Basket    Ctrl+B").clicked() { self.add_selected_to_basket(); ui.close_menu(); }
+        if ui.button("Remove from Image Basket    Alt+X").clicked() { self.remove_selected_from_basket(); ui.close_menu(); }
+        if ui.button("Auto Describe Photo...").clicked() { let p = photo.path.clone(); ui.close_menu(); self.start_auto_describe_photo(p); }
+        ui.separator();
+        if ui.button("Rotate Right").clicked() { self.rotate_selected(true); ui.close_menu(); }
+        if ui.button("Rotate Left").clicked() { self.rotate_selected(false); ui.close_menu(); }
+        if ui.button("Flip Horizontally").clicked() { self.flip_selected(true); ui.close_menu(); }
+        if ui.button("Flip Vertically").clicked() { self.flip_selected(false); ui.close_menu(); }
+        if ui.button("Resize...").clicked() { self.open_resize(); ui.close_menu(); }
+        ui.menu_button("Convert File Format", |ui| {
+            if ui.button("Convert...    Ctrl+Alt+F").clicked() { self.open_convert(false); ui.close_menu(); }
+            if ui.button("Last Used Settings").clicked() { let t = self.image_target_paths(); let s = self.convert.clone(); self.do_convert(t, s, None); ui.close_menu(); }
+        });
+        ui.separator();
+        if ui.button("Copy    Ctrl+C").clicked() { let t = self.target_paths(); self.set_file_clipboard(t, false); ui.close_menu(); }
+        if ui.button("Paste    Ctrl+V").clicked() { self.paste_clipboard(); ui.close_menu(); }
+        if ui.button("Delete").clicked() { self.show_delete = true; ui.close_menu(); }
+        if ui.button("Rename    F2").clicked() { self.open_rename(); ui.close_menu(); }
+        ui.separator();
+        if ui.button("Back to Folder View    Enter/Esc").clicked() { self.mode = Mode::Manage; ui.close_menu(); }
+        if ui.button("Open Containing Folder").clicked() { self.open_containing(); ui.close_menu(); }
+        if ui.button("Copy As Path").clicked() { self.copy_as_path(ctx); ui.close_menu(); }
+        if ui.button("Properties...").clicked() { self.show_props = true; ui.close_menu(); }
+    }
+
     // ======================= view mode =======================
     fn view_mode(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         // A stale focus/selection index (e.g. the list was replaced
@@ -9293,84 +9414,30 @@ impl ImageApp {
             self.view_wheel_acc = 0.0;
         }
         let _ = effective_zoom;
-        // right-click menu
-        resp.context_menu(|ui| {
-            // `zoom`/`natural` live inside the texture block above, so
-            // the menu reads the last painted frame's values instead.
-            let cur_zoom = self.view_effective_zoom;
-            let nat = Vec2::new(photo.width as f32, photo.height as f32);
-            let vp = rect.size();
-            if ui.button("Full Screen    F").clicked() { self.fullscreen = !self.fullscreen; ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen)); ui.close_menu(); }
-            // The Zoom submenu, exactly as pictured (picture-21): the
-            // current sizing mode carries the tick.
-            ui.menu_button("Zoom", |ui| {
-                let tick = |on: bool| -> &'static str { if on { "✓ " } else { "  " } };
-                if ui.button("Zoom In    Num +").clicked() { self.view_zoom_mode = ZoomMode::Custom; self.view_zoom = Some(zoom_step_in(cur_zoom)); ui.close_menu(); }
-                if ui.button("Zoom Out    Num -").clicked() { self.view_zoom_mode = ZoomMode::Custom; self.view_zoom = Some(zoom_step_out(cur_zoom)); ui.close_menu(); }
-                ui.separator();
-                if ui.button(format!("{}Full Size    /", tick(self.view_zoom_mode == ZoomMode::FullSize))).clicked() { self.view_zoom_mode = ZoomMode::FullSize; self.view_zoom = Some(1.0); ui.close_menu(); }
-                if ui.button(format!("{}Fit Image    Num *", tick(self.view_zoom_mode == ZoomMode::FitImage))).clicked() { self.view_zoom_mode = ZoomMode::FitImage; self.view_zoom = None; self.view_pan = Vec2::ZERO; ui.close_menu(); }
-                if ui.button(format!("{}Fit Width    Alt+Right", tick(self.view_zoom_mode == ZoomMode::FitWidth))).clicked() { self.view_zoom_mode = ZoomMode::FitWidth; self.view_zoom = Some(fit_width_zoom(vp, nat)); ui.close_menu(); }
-                if ui.button(format!("{}Fit Height    Alt+Down", tick(self.view_zoom_mode == ZoomMode::FitHeight))).clicked() { self.view_zoom_mode = ZoomMode::FitHeight; self.view_zoom = Some(fit_height_zoom(vp, nat)); ui.close_menu(); }
-                if ui.button(format!("{}Zoom Lock    Ctrl+Num /", tick(self.zoom_lock))).clicked() { self.zoom_lock = !self.zoom_lock; self.set_status(if self.zoom_lock { "Zoom Lock on — the next photo keeps this %" } else { "Zoom Lock off" }.to_string()); ui.close_menu(); }
-                ui.separator();
-                if ui.button("Zoom To...    Z").clicked() { self.zoom_to_text = view_percent(cur_zoom).to_string(); self.zoom_to_focus = true; self.show_zoom_to = true; ui.close_menu(); }
-                if ui.button(format!("{}Pan Lock    L", tick(self.pan_lock))).clicked() { self.pan_lock = !self.pan_lock; self.set_status(if self.pan_lock { "Pan Lock on — the next photo keeps this pan offset" } else { "Pan Lock off" }.to_string()); ui.close_menu(); }
+        // right-click menu (view_context_menu above)
+        let vp = rect.size();
+        resp.context_menu(|ui| self.view_context_menu(ui, ctx, &photo, vp));
+        if self.view_menu_demo || self.zoom_menu_demo {
+            // Screenshot staging (--view-menu-demo): the same menu,
+            // drawn open over the photo so it can be photographed.
+            let pos = rect.min + Vec2::new(90.0, 36.0);
+            egui::Area::new(egui::Id::new("view_menu_demo")).fixed_pos(pos).show(ui.ctx(), |ui| {
+                ui.set_width(248.0);
+                egui::Frame::popup(ui.style()).show(ui, |ui| self.view_context_menu(ui, ctx, &photo, vp));
             });
-            ui.separator();
-            if ui.button("Previous Image").clicked() { self.step_photo(-1); ui.close_menu(); }
-            if ui.button("Next Image").clicked() { self.step_photo(1); ui.close_menu(); }
-            if ui.button(format!("{}Slideshow ({} sec per slide)", if self.slideshow { "✓ " } else { "" }, clamp_slideshow_secs(self.settings.slideshow_secs_per_slide))).clicked() { self.toggle_slideshow(); ui.close_menu(); }
-            if ui.button("Slideshow Settings...").clicked() { self.show_settings = true; ui.close_menu(); }
-            ui.separator();
-            // The same three switches as the top row, plus the two
-            // faces helpers that used to sit in the floating
-            // toolbar over the photo.
-            let faces_on = self.faces_effective_on();
-            if ui.button(if faces_on { "✓ Faces (on)" } else { "Faces" }).clicked() { self.set_faces_on(!faces_on); ui.close_menu(); }
-            if faces_on {
-                let unrec = self.face_ui.show_unrecognised;
-                if ui.button(format!("{}Show unrecognised faces", if unrec { "✓ " } else { "  " })).clicked() { self.face_ui.show_unrecognised = !unrec; ui.close_menu(); }
-                // The same actions as the face picker in the window
-                // (top-left of the big View, while Faces is on):
-                // scan again, or draw a rect for a missed face.
-                if ui.button("Scan this photo for faces").clicked() { let p = photo.clone(); ui.close_menu(); self.face_scan_photo(&p, true); }
-                if ui.button("Scan folder for faces").clicked() { ui.close_menu(); if self.face_ui.index_rx.is_none() { self.face_index_current_folder(); } }
-                let drawing = self.face_ui.add_face_mode;
-                if ui.button(if drawing { "Stop drawing a face" } else { "Add a missed face..." }).clicked() {
-                    self.face_toggle_draw_mode();
-                    ui.close_menu();
-                }
+            if self.zoom_menu_demo {
+                // Screenshot staging (--zoom-menu-demo): the Zoom
+                // submenu drawn open beside its parent row too, so
+                // the shared left-hand column (and the hand-drawn
+                // tick on Fit Image) can be photographed.
+                let nat = Vec2::new(photo.width as f32, photo.height as f32);
+                let zpos = pos + Vec2::new(254.0, 24.0);
+                egui::Area::new(egui::Id::new("zoom_menu_demo")).fixed_pos(zpos).show(ui.ctx(), |ui| {
+                    ui.set_width(208.0);
+                    egui::Frame::popup(ui.style()).show(ui, |ui| self.zoom_submenu(ui, nat, vp));
+                });
             }
-            {
-                let d = self.settings.show_view_description;
-                if ui.button(format!("{}Description", if d { "✓ " } else { "  " })).clicked() { self.set_view_description(!d); ui.close_menu(); }
-            }
-            if ui.button("People (face recognition)...").clicked() { self.go_to_people_all(); ui.close_menu(); }
-            ui.separator();
-            if ui.button("Add to Image Basket    Ctrl+B").clicked() { self.add_selected_to_basket(); ui.close_menu(); }
-            if ui.button("Remove from Image Basket    Alt+X").clicked() { self.remove_selected_from_basket(); ui.close_menu(); }
-            if ui.button("Auto Describe Photo...").clicked() { let p = photo.path.clone(); ui.close_menu(); self.start_auto_describe_photo(p); }
-            ui.separator();
-            if ui.button("Rotate Right").clicked() { self.rotate_selected(true); ui.close_menu(); }
-            if ui.button("Flip Horizontally").clicked() { self.flip_selected(true); ui.close_menu(); }
-            if ui.button("Resize...").clicked() { self.open_resize(); ui.close_menu(); }
-            ui.menu_button("Convert File Format", |ui| {
-                if ui.button("Convert...    Ctrl+Alt+F").clicked() { self.open_convert(false); ui.close_menu(); }
-                if ui.button("Last Used Settings").clicked() { let t = self.image_target_paths(); let s = self.convert.clone(); self.do_convert(t, s, None); ui.close_menu(); }
-            });
-            ui.separator();
-            if ui.button("Copy    Ctrl+C").clicked() { let t = self.target_paths(); self.set_file_clipboard(t, false); ui.close_menu(); }
-            if ui.button("Paste    Ctrl+V").clicked() { self.paste_clipboard(); ui.close_menu(); }
-            if ui.button("Duplicate").clicked() { let t = self.target_paths(); self.duplicate_paths(t); ui.close_menu(); }
-            if ui.button("Delete").clicked() { self.show_delete = true; ui.close_menu(); }
-            if ui.button("Rename    F2").clicked() { self.open_rename(); ui.close_menu(); }
-            if ui.button("Batch Rename...").clicked() { self.open_batch_rename(); ui.close_menu(); }
-            ui.separator();
-            if ui.button("Back to Folder View    Enter/Esc").clicked() { self.mode = Mode::Manage; ui.close_menu(); }
-            if ui.button("Open Containing Folder").clicked() { self.open_containing(); ui.close_menu(); }
-            if ui.button("Properties...").clicked() { self.show_props = true; ui.close_menu(); }
-        });
+        }
         // No in-view button strip: as in the person's pictures the
         // photo fills the window down to the bottom status bar (which
         // carries position, format, size, dimensions, date, scale and
@@ -13471,6 +13538,14 @@ fn right_drag_dest(targets: &[(egui::Rect, PathBuf)], press: egui::Pos2, release
     drop_dest_at(targets, release)
 }
 
+/// The text "Copy As Path" puts on the clipboard, as in Windows 11
+/// File Explorer: each full path in double quotes (a Windows file
+/// name can never contain a quote, so no escaping is needed), one
+/// path per line when there are several.
+fn copy_as_path_text(paths: &[PathBuf]) -> String {
+    paths.iter().map(|p| format!("\"{}\"", p.display())).collect::<Vec<_>>().join("\n")
+}
+
 // -- Windows file clipboard (CF_HDROP) -----------------------------
 // Ctrl+C here must be pasteable in Explorer and vice-versa, so the
 // paths travel as real clipboard files. The byte layout is the
@@ -14343,6 +14418,12 @@ fn main() -> Result<(), eframe::Error> {
     // (Paste / New Folder…) with a copied photo on the internal
     // clipboard, so it can be photographed for checking.
     let mut start_blank_menu = false;
+    // --view-menu-demo stages the big View with its right-click
+    // menu drawn open, so the menu can be photographed for checking.
+    let mut start_view_menu_demo = false;
+    // --zoom-menu-demo additionally draws the Zoom submenu open
+    // beside it, so the rows' shared left column can be checked.
+    let mut start_zoom_menu_demo = false;
     let mut start_describe_demo = false;
     // --drag-copy-demo / --drag-move-demo stage a folder drag in
     // progress (Ctrl copy / plain move) over the first subfolder, so
@@ -14452,6 +14533,12 @@ fn main() -> Result<(), eframe::Error> {
             start_progress_demo = true;
         } else if args[i] == "--blank-menu" {
             start_blank_menu = true;
+        } else if args[i] == "--view-menu-demo" {
+            start_view_menu_demo = true;
+            initial_mode = Some(Mode::View);
+        } else if args[i] == "--zoom-menu-demo" {
+            start_zoom_menu_demo = true;
+            initial_mode = Some(Mode::View);
         } else if args[i] == "--describe-demo" {
             start_describe_demo = true;
         } else if args[i] == "--drag-copy-demo" {
@@ -14703,6 +14790,8 @@ fn main() -> Result<(), eframe::Error> {
             if let Some(p) = app.photos.first() { app.clip_paths = vec![p.path.clone()]; app.clip_cut = false; }
             app.blank_menu_demo = true;
         }
+        if start_view_menu_demo { app.view_menu_demo = true; }
+        if start_zoom_menu_demo { app.zoom_menu_demo = true; }
         if start_describe_demo {
             // Stage the Auto Describe modal mid-run for a screenshot:
             // no worker, just the progress state it would paint.
@@ -16221,6 +16310,18 @@ mod folder_selection_tests {
         // The Windows file clipboard block round-trips.
         let clip_paths = vec![PathBuf::from("C:\\pics\\a.jpg"), PathBuf::from("D:\\x b.png")];
         assert_eq!(parse_dropfiles_bytes(&dropfiles_bytes(&clip_paths)), clip_paths);
+
+        // "Copy As Path" text, as in Windows 11 File Explorer: the
+        // full path in double quotes (spaces and all), one per line.
+        assert_eq!(
+            copy_as_path_text(&[PathBuf::from("C:\\Users\\jim\\Downloads\\2026-12-14 10_31_40-Corel PaintShop Pro 2022 - 20261114_164947.jpg.png")]),
+            "\"C:\\Users\\jim\\Downloads\\2026-12-14 10_31_40-Corel PaintShop Pro 2022 - 20261114_164947.jpg.png\""
+        );
+        assert_eq!(
+            copy_as_path_text(&clip_paths),
+            "\"C:\\pics\\a.jpg\"\n\"D:\\x b.png\""
+        );
+        assert_eq!(copy_as_path_text(&[]), "");
         let _ = fs::remove_dir_all(&root);
     }
 
