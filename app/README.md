@@ -181,7 +181,12 @@ a person's page — each lands at the top of the list.
   face is compared mostly with 2014 faces), a birth year helps
   more, and each person may have **eras** (Infant, Child, Teen…)
   — one person with labelled chapters, fine-tuned by dragging
-  their segments on the timeline. If a photo's date disagrees
+  their segments on the timeline. Matching combines a person's
+  eras into that person's one score first — a face matching
+  both the Child and Teen eras moderately counts for the
+  person as a whole, not as two weak rivals — with each extra
+  era at half weight, so corroboration helps (0.50 + 0.50
+  counts as 0.63) without inflating to certainty. If a photo's date disagrees
   with the era you file it under, you'll be asked whether to fix
   the photo date instead. The coverage timeline on a person's
   page shows which years still need a few labels.

@@ -24,7 +24,9 @@
 //!   from the originals (`spawn_index(..., force = true)` carries
 //!   confirmed assignments over by box overlap).
 //! - `run_matching`: time-weighted, era-aware suggestions against
-//!   confirmed galleries only (section 7), with hard exclusions,
+//!   confirmed galleries only (section 7) — era scores are
+//!   combined per person (`combine_era_scores`), never treated
+//!   as rivals — with hard exclusions,
 //!   negatives, same-photo exclusion, burst bonus, per-person
 //!   calibration, and a greedy per-image assignment so one person
 //!   is not suggested for two faces in one photo. Suggestions never
@@ -357,6 +359,42 @@ pub fn decide_band(s1: f32, s2: Option<f32>, t_high: f64, t_low: f64, margin: f6
     if s1 as f64 >= t_high && (s1 - s2.unwrap_or(0.0)) as f64 >= margin { Band::High }
     else if s1 as f64 >= t_low { Band::Low }
     else { Band::None }
+}
+
+/// Combine the per-era scores of ONE person into that person's
+/// single score, before any comparison with other people.
+/// Eras are chapters of the same person, never rivals of each
+/// other, so a face that moderately matches Joe-as-a-child and
+/// Joe-as-a-teen is stronger evidence for Joe than either era
+/// alone — discarding the weaker era (the old best-era rule)
+/// threw that corroboration away. But the scores are
+/// similarities, not probabilities, and the era galleries are
+/// correlated views of the same person, so neither a plain sum
+/// (0.5 + 0.5 = a certain 1.0) nor a full noisy-or (treating
+/// the eras as independent) is honest. This is a discounted
+/// probabilistic sum: sorted strongest first, the best era
+/// counts in full and each corroborating era counts at half
+/// the weight of the one before it:
+/// `1 - (1-p1)(1-p2/2)(1-p3/4)...` with each `p` clamped to
+/// 0..=1. Joe Child 0.50 + Joe Teen 0.50 therefore counts as
+/// 0.625 for Joe — a clear win over a single-era Frank at
+/// 0.40, and enough for the review queue, but not a claim of
+/// certainty. A single era is returned unchanged, so the
+/// calibrated thresholds keep their meaning.
+pub fn combine_era_scores(scores: &[f32]) -> f32 {
+    let Some(&best) = scores.iter().max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)) else {
+        return 0.0;
+    };
+    if best <= 0.0 { return best; }
+    let mut sorted: Vec<f64> = scores.iter().map(|s| *s as f64).collect();
+    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let mut remaining = 1.0 - sorted[0].clamp(0.0, 1.0);
+    let mut weight = 0.5f64;
+    for s in sorted.iter().skip(1) {
+        remaining *= 1.0 - weight * s.clamp(0.0, 1.0);
+        weight *= 0.5;
+    }
+    (1.0 - remaining) as f32
 }
 
 // ---------------- detection, alignment, quality, embedding ----------------
@@ -2588,7 +2626,9 @@ struct EraGallery {
 
 impl FaceStore {
     /// Score a query against one person (design 7, era-aware):
-    /// best era wins; with a reliable date the containing era is
+    /// the era scores are combined into the person's one score
+    /// (`combine_era_scores` — the best-matching era is also the
+    /// one reported); with a reliable date the containing era is
     /// full-weight and others are discounted, never excluded.
     /// person-level exclusions (negatives, before-birth,
     /// same-photo, active range) are applied by the caller.
@@ -2622,7 +2662,7 @@ impl FaceStore {
                 if let Some(first) = galleries.first_mut() { first.faces.extend(rest); }
             }
         }
-        let mut best: Option<(f32, Option<i64>)> = None;
+        let mut era_scores: Vec<(f32, Option<i64>)> = Vec::new();
         for g in &galleries {
             let gal: Vec<(Vec<f32>, Option<i64>, bool)> = g.faces.iter()
                 .filter(|f| f.model_id == q.model_id)
@@ -2639,9 +2679,11 @@ impl FaceStore {
                 }
             }
             let era_id = g.era.as_ref().map(|e| e.id);
-            if best.map(|(bv, _)| s > bv).unwrap_or(true) { best = Some((s, era_id)); }
+            era_scores.push((s, era_id));
         }
-        let (mut score, era_id) = best?;
+        era_scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let (_, era_id) = *era_scores.first()?;
+        let mut score = combine_era_scores(&era_scores.iter().map(|(s, _)| *s).collect::<Vec<_>>());
         if burst { score += 0.04; }
         // Soft penalty outside the active range (never a filter).
         if q.date_reliable {
@@ -3356,6 +3398,125 @@ impl FaceStore {
         let mut stmt = match self.conn.prepare("SELECT path FROM images ORDER BY path") { Ok(s) => s, Err(_) => return Vec::new() };
         let rows = match stmt.query_map([], |r| r.get::<_, String>(0)) { Ok(r) => r, Err(_) => return Vec::new() };
         rows.flatten().map(PathBuf::from).collect()
+    }
+
+    fn image_rows(&self) -> Vec<(i64, String, String)> {
+        let mut stmt = match self.conn.prepare("SELECT id, path, COALESCE(content_hash,'') FROM images ORDER BY path") { Ok(s) => s, Err(_) => return Vec::new() };
+        let rows = match stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) { Ok(r) => r, Err(_) => return Vec::new() };
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    /// Forget one indexed image completely: its faces, face
+    /// suggestions, negatives and face thumbnails go with it (the
+    /// photo file itself is never touched here). Returns true when
+    /// an image row existed.
+    fn delete_image_row(&self, image_id: i64) -> bool {
+        // Cluster memberships and representative-face pointers go
+        // with the faces (mirroring `delete_person`), or they would
+        // leave cluster rows pointing at faces that no longer exist.
+        let _ = self.conn.execute("DELETE FROM cluster_members WHERE face_id IN (SELECT id FROM faces WHERE image_id=?1)", params![image_id]);
+        let _ = self.conn.execute("UPDATE clusters SET representative_face_id=NULL WHERE representative_face_id IN (SELECT id FROM faces WHERE image_id=?1)", params![image_id]);
+        let _ = self.conn.execute("UPDATE people SET representative_face_id=NULL WHERE representative_face_id IN (SELECT id FROM faces WHERE image_id=?1)", params![image_id]);
+        let _ = self.conn.execute("UPDATE eras SET representative_face_id=NULL WHERE representative_face_id IN (SELECT id FROM faces WHERE image_id=?1)", params![image_id]);
+        let _ = self.conn.execute("DELETE FROM face_suggestions WHERE face_id IN (SELECT id FROM faces WHERE image_id=?1)", params![image_id]);
+        let _ = self.conn.execute("DELETE FROM negatives WHERE face_id IN (SELECT id FROM faces WHERE image_id=?1)", params![image_id]);
+        let _ = self.conn.execute("DELETE FROM thumbnails WHERE face_id IN (SELECT id FROM faces WHERE image_id=?1)", params![image_id]);
+        let _ = self.conn.execute("DELETE FROM faces WHERE image_id=?1", params![image_id]);
+        // Clusters left with no faces are gone too.
+        let _ = self.conn.execute("DELETE FROM clusters WHERE id NOT IN (SELECT cluster_id FROM cluster_members)", []);
+        self.conn.execute("DELETE FROM images WHERE id=?1", params![image_id]).map(|n| n > 0).unwrap_or(false)
+    }
+
+    pub fn forget_image(&self, path: &Path) -> bool {
+        match self.image_id_by_path(path) {
+            Some(id) => self.delete_image_row(id),
+            None => false,
+        }
+    }
+
+    /// Forget every indexed image in/under a folder branch (used
+    /// when the app itself deletes a folder).
+    pub fn forget_branch(&self, root: &Path) -> usize {
+        let branch = crate::cache_db::norm_key(&root.display().to_string());
+        let mut removed = 0usize;
+        for (id, p, _) in self.image_rows() {
+            if crate::cache_db::is_same_or_under(&crate::cache_db::norm_key(&p), &branch) && self.delete_image_row(id) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Drop indexed images whose files no longer exist, within the
+    /// caller's scope (`keep`): the entered folder branch, or the
+    /// whole database with its folder still present. A deleted
+    /// path's row is forgotten even when an identical copy exists
+    /// at another path — that copy keeps its own row, and the
+    /// deleted path must not linger in the database.
+    fn prune_missing_matching(&self, keep: impl Fn(&str, &Path) -> bool) -> usize {
+        let rows = self.image_rows();
+        let mut removed = 0usize;
+        for (id, p, _) in &rows {
+            let path = Path::new(p);
+            if path.exists() || !keep(p, path) {
+                continue;
+            }
+            if self.delete_image_row(*id) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Entering a folder: forget indexed images under it
+    /// (subfolders included, even a subfolder deleted entirely)
+    /// whose files no longer exist. Scoped to the entered branch,
+    /// so drives that are not connected are never touched.
+    pub fn prune_missing_under(&self, root: &Path) -> usize {
+        if !root.exists() {
+            return 0;
+        }
+        let branch = crate::cache_db::norm_key(&root.display().to_string());
+        self.prune_missing_matching(|p, _| crate::cache_db::is_same_or_under(&crate::cache_db::norm_key(p), &branch))
+    }
+
+    /// Whole-database sweep for files deleted outside the app:
+    /// forget an image only when its file is gone but its folder
+    /// is still there (rows on disconnected drives stay).
+    pub fn prune_missing_images(&self) -> usize {
+        self.prune_missing_matching(|_, path| path.parent().map(|par| par.exists()).unwrap_or(false))
+    }
+
+    /// A file moved/renamed by the app: its image row (and faces)
+    /// follow it. When the destination path already has its own
+    /// row, the stale source row is dropped instead.
+    pub fn rename_path(&self, old: &Path, new: &Path) -> bool {
+        let Some(id) = self.image_id_by_path(old) else { return false };
+        if let Some(other) = self.image_id_by_path(new) {
+            if other != id {
+                self.delete_image_row(id);
+            }
+            return true;
+        }
+        self.conn.execute("UPDATE images SET path=?1 WHERE id=?2", params![new.to_string_lossy().to_string(), id]).map(|n| n > 0).unwrap_or(false)
+    }
+
+    /// A whole folder moved/renamed by the app: every image row
+    /// under the old branch gets the new prefix (faces stay).
+    pub fn rename_branch(&self, old: &Path, new: &Path) -> usize {
+        let old_key = crate::cache_db::norm_key(&old.display().to_string());
+        let new_display = new.display().to_string().trim_end_matches(['\\', '/']).to_string();
+        let mut moved = 0usize;
+        for (id, p, _) in self.image_rows() {
+            let key = crate::cache_db::norm_key(&p);
+            if !crate::cache_db::is_same_or_under(&key, &old_key) {
+                continue;
+            }
+            let rest = if key.len() >= old_key.len() { &p[old_key.len().min(p.len())..] } else { "" };
+            let np = format!("{}{}", new_display, rest);
+            moved += self.conn.execute("UPDATE images SET path=?1 WHERE id=?2", params![np, id]).unwrap_or(0);
+        }
+        moved
     }
 }
 
@@ -5091,7 +5252,9 @@ impl crate::ImageApp {
         let mut act_reembed = false;
         let mut act_delete_all = false;
         let mut open = self.face_ui.show_settings;
-        egui::Window::new("Face recognition settings").open(&mut open).show(ctx, |ui| {
+        egui::Window::new("Face recognition settings").open(&mut open)
+            .pivot(egui::Align2::CENTER_CENTER).fixed_pos(crate::modal_center(ctx)).constrain_to(ctx.screen_rect())
+            .show(ctx, |ui| {
             ui.set_min_width(380.0);
             ui.checkbox(&mut s.enabled, egui::RichText::new("Face recognition on").color(crate::TXT));
             ui.checkbox(&mut s.discover, egui::RichText::new("Discover mode (group recurring unknowns)").color(crate::TXT));
@@ -5105,6 +5268,7 @@ impl crate::ImageApp {
             ui.add(egui::Slider::new(&mut s.t_high, 0.30..=0.95).text("High-confidence match at/above"));
             ui.add(egui::Slider::new(&mut s.t_low, 0.10..=0.90).text("Review-queue match at/above"));
             ui.add(egui::Slider::new(&mut s.margin, 0.0..=0.30).text("Margin over runner-up"));
+            ui.add(egui::Label::new(egui::RichText::new("Eras of one person count together, as that one person: two eras that both match moderately (say 0.50 as a child and 0.50 as a teen) count as stronger evidence for that person (0.63 here) than either alone, clearly ahead of another person at 0.40. Each extra era counts at half the weight of the one before, so corroboration helps without ever adding up to certainty. A person with one era is scored exactly as before.").color(crate::MUTED).size(11.5)).wrap(true));
             ui.add(egui::Slider::new(&mut s.lambda, 0.0..=0.50).text("Time-distance penalty (λ)"));
             let mut mci = s.min_cluster_images as usize;
             if ui.add(egui::Slider::new(&mut mci, 1..=50usize).text("Minimum photos for a Discover group")).changed() {
@@ -5793,6 +5957,71 @@ mod tests {
     }
 
     #[test]
+    fn era_scores_combine_for_the_person_before_comparing_with_rivals() {
+        // The person's example: Joe(Child)=0.50 and Joe(Teen)=0.50
+        // against Frank=0.40. The eras must not be discarded as
+        // two weak matches, nor added into a certain 1.0.
+        let joe = combine_era_scores(&[0.5, 0.5]);
+        assert!((joe - 0.625).abs() < 1e-6, "two 0.50 eras combine to 0.625, got {joe}");
+        assert!(joe > 0.4, "combined Joe beats single-era Frank");
+        assert!((joe - 0.4) >= 0.08, "and by more than the default margin");
+        // Order of the eras does not matter.
+        assert!((combine_era_scores(&[0.4, 0.6]) - combine_era_scores(&[0.6, 0.4])).abs() < 1e-6);
+        // One era is scored exactly as before (thresholds keep
+        // their meaning), and a lone weak era still fails alone.
+        assert!((combine_era_scores(&[0.5]) - 0.5).abs() < 1e-6);
+        assert_eq!(decide_band(0.5, Some(0.4), 0.72, 0.55, 0.08), Band::None, "either era alone would be discarded");
+        // Combined, Joe lands in the review queue — not
+        // discarded, but not auto-named either, because neither
+        // era alone was strong.
+        assert_eq!(decide_band(joe, Some(0.4), 0.72, 0.55, 0.08), Band::Low);
+        // Stronger corroboration does clear the high bar.
+        let strong = combine_era_scores(&[0.65, 0.6]);
+        assert!((strong - 0.755).abs() < 1e-6, "0.65 + 0.60 corroborating eras = 0.755, got {strong}");
+        assert_eq!(decide_band(strong, Some(0.4), 0.72, 0.55, 0.08), Band::High);
+        // Many eras cannot inflate to certainty: each extra era
+        // counts at half the weight of the one before.
+        let many = combine_era_scores(&[0.5; 8]);
+        assert!(many > joe && many < 0.75, "eight 0.50 eras stay bounded: {many}");
+        // No evidence stays no evidence.
+        assert!((combine_era_scores(&[-0.2, -0.5]) + 0.2).abs() < 1e-6);
+        assert_eq!(combine_era_scores(&[]), 0.0);
+    }
+
+    #[test]
+    fn score_person_combines_a_persons_eras_into_one_score() {
+        // Wiring check: score_person (used by both run_matching
+        // and recognized_faces_for_image) applies the combining
+        // above, so Joe's Child+Teen galleries together outscore
+        // Frank's single gallery at the person's own example
+        // numbers.
+        let db = tmp_db("era-combine");
+        let store = FaceStore::open_at(db.clone()).unwrap();
+        let basis = |idx: usize| { let mut v = vec![0f32; 128]; v[idx] = 1.0; v };
+        // A unit vector whose cosine with the query (basis 0) is a.
+        let mix = |a: f32, idx: usize| { let mut v = vec![0f32; 128]; v[0] = a; v[idx] = (1.0 - a * a).sqrt(); v };
+        let query = face_with(basis(0), 1.0, None, None);
+        let joe = Person { id: 1, name: "Joe".into(), birth_date: None, active_from: None, active_to: None, representative_face_id: None, calibrated_threshold: None, hidden: false };
+        let frank = Person { id: 2, name: "Frank".into(), birth_date: None, active_from: None, active_to: None, representative_face_id: None, calibrated_threshold: None, hidden: false };
+        let era = |id: i64, label: &str| Era { id, person_id: 1, label: label.into(), start_date: None, end_date: None, origin: "user".into(), calibrated_threshold: None, representative_face_id: None, sort_order: 0 };
+        let mut child = face_with(mix(0.5, 1), 1.0, None, Some(1));
+        child.era_id = Some(11);
+        let mut teen = face_with(mix(0.5, 2), 1.0, None, Some(1));
+        teen.era_id = Some(12);
+        let settings = FaceSettings::default();
+        let (joe_score, joe_era, _) = store.score_person(&query, &joe, &[era(11, "Child"), era(12, "Teen")], &[child, teen], &settings, false).unwrap();
+        assert!((joe_score - 0.625).abs() < 1e-5, "Joe Child 0.50 + Joe Teen 0.50 = 0.625, got {joe_score}");
+        assert!(matches!(joe_era, Some(11) | Some(12)), "the best era is still reported: {joe_era:?}");
+        let frank_gallery = vec![face_with(mix(0.4, 3), 1.0, None, Some(2))];
+        let (frank_score, _, _) = store.score_person(&query, &frank, &[], &frank_gallery, &settings, false).unwrap();
+        assert!((frank_score - 0.4).abs() < 1e-5, "single-era Frank stays 0.40, got {frank_score}");
+        assert_eq!(decide_band(joe_score, Some(frank_score), settings.t_high, settings.t_low, settings.margin), Band::Low, "combined Joe reaches the review queue instead of being discarded");
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(db.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db.with_extension("db-shm"));
+    }
+
+    #[test]
     fn store_confirm_reject_negative_and_matching_exclusions() {
         let db = tmp_db("match");
         let store = FaceStore::open_at(db.clone()).unwrap();
@@ -5924,6 +6153,96 @@ mod tests {
         assert_eq!(after.len(), before.len(), "faces follow the content hash to the new path");
         assert_eq!(after[0].status, "confirmed");
         assert_eq!(after[0].person_id, Some(person));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn prune_forget_and_rename_clean_deleted_images_from_both_scopes() {
+        let db = tmp_db("prune-faces");
+        let store = FaceStore::open_at(db.clone()).unwrap();
+        let dir = std::env::temp_dir().join(format!("thundercraft-faces-test-prune-{}", std::process::id()));
+        let root = dir.join("Roll");
+        let sub = root.join("Sub");
+        let _ = std::fs::create_dir_all(&sub);
+        // A different background shade per file so each photo hashes
+        // differently while its face crop stays put.
+        let mk = |p: &Path, shade: u8| {
+            let img = utf_image(400, 400, |x, y| {
+                let dx = (x as f32 - 200.0) / 70.0; let dy = (y as f32 - 180.0) / 90.0;
+                if dx * dx + dy * dy <= 1.0 && y > 90 { image::Rgb([226, 182, 140]) } else { image::Rgb([120 + shade, 120, 120]) }
+            });
+            img.save(p).unwrap();
+            store.index_image(p, None, false, false).unwrap()
+        };
+        let a = root.join("a.jpg");
+        let b = sub.join("b.jpg");
+        assert!(mk(&a, 0) > 0);
+        assert!(mk(&b, 10) > 0);
+        assert_eq!(store.all_image_paths().len(), 2);
+        // Give a.jpg's first face a cluster, so the sweep below must
+        // clean up its cluster membership and the empty cluster too.
+        let a_face = store.faces_for_image_path(&a).first().expect("face in a.jpg").id;
+        store.conn.execute("INSERT INTO clusters(representative_face_id,size,image_count) VALUES(?1,1,1)", rusqlite::params![a_face]).unwrap();
+        let cid = store.conn.last_insert_rowid();
+        store.conn.execute("INSERT INTO cluster_members(cluster_id,face_id) VALUES(?1,?2)", rusqlite::params![cid, a_face]).unwrap();
+
+        // File deleted in a surviving folder: the whole-database
+        // sweep forgets it (faces included).
+        std::fs::remove_file(&a).unwrap();
+        assert_eq!(store.prune_missing_images(), 1);
+        assert!(store.faces_for_image_path(&a).is_empty());
+        let members: i64 = store.conn.query_row("SELECT COUNT(*) FROM cluster_members", [], |r| r.get(0)).unwrap();
+        assert_eq!(members, 0, "cluster membership of the deleted face is gone");
+        let clusters_left: i64 = store.conn.query_row("SELECT COUNT(*) FROM clusters", [], |r| r.get(0)).unwrap();
+        assert_eq!(clusters_left, 0, "cluster left empty by the deletion is gone");
+        assert_eq!(store.all_image_paths(), vec![b.clone()]);
+
+        // App-side rename: the row follows the file.
+        let c = root.join("c.jpg");
+        std::fs::rename(&b, &c).unwrap();
+        assert!(store.rename_path(&b, &c));
+        assert!(!store.faces_for_image_path(&c).is_empty());
+        assert!(store.faces_for_image_path(&b).is_empty());
+
+        // Whole subfolder deleted outside the app: entering the
+        // parent folder forgets its rows; a missing root prunes 0.
+        let d = sub.join("d.jpg");
+        assert!(mk(&d, 20) > 0);
+        std::fs::remove_dir_all(&sub).unwrap();
+        assert_eq!(store.prune_missing_under(&sub), 0, "root itself gone: scoped sweep must not run");
+        assert_eq!(store.prune_missing_under(&root), 1);
+        assert!(store.faces_for_image_path(&d).is_empty());
+        assert_eq!(store.all_image_paths(), vec![c.clone()]);
+
+        // Explicit forget (in-app delete) drops the rest.
+        assert!(store.forget_image(&c));
+        assert!(store.all_image_paths().is_empty());
+        assert!(!store.forget_image(&c), "already gone");
+
+        // Identical copy at another indexed path: the deleted
+        // path's row is still cleaned (the copy keeps its own row).
+        let e1 = root.join("e1.jpg");
+        let e2 = root.join("e2.jpg");
+        assert!(mk(&e1, 0) > 0);
+        std::fs::copy(&e1, &e2).unwrap();
+        let hash: String = store.conn.query_row("SELECT COALESCE(content_hash,'') FROM images WHERE path=?1", rusqlite::params![e1.to_string_lossy().to_string()], |r| r.get(0)).unwrap();
+        assert!(!hash.is_empty());
+        store.conn.execute("INSERT INTO images(path,content_hash) VALUES(?1,?2)", rusqlite::params![e2.to_string_lossy().to_string(), hash]).unwrap();
+        std::fs::remove_file(&e1).unwrap();
+        assert_eq!(store.prune_missing_images(), 1, "deleted path cleaned even though identical content exists at e2");
+        assert_eq!(store.all_image_paths(), vec![e2.clone()], "the surviving copy keeps its row");
+        assert_eq!(store.forget_branch(&root), 1, "explicit branch forget drops the rest");
+        assert!(store.all_image_paths().is_empty());
+
+        // A drive that is not connected stays untouched by both
+        // sweeps: its folder is gone, so nothing may be forgotten.
+        let offline = PathBuf::from(r"Z:\OfflineDrive998\photo.jpg");
+        store.conn.execute("INSERT INTO images(path,content_hash) VALUES(?1,'offlinehash')", rusqlite::params![offline.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(store.prune_missing_images(), 0, "parent folder gone (drive not connected): kept");
+        assert_eq!(store.prune_missing_under(&root), 0, "outside the opened branch: kept");
+        assert!(store.all_image_paths().contains(&offline), "disconnected-drive entry remains in the database");
+
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&db);
     }

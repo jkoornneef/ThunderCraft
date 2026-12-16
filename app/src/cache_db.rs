@@ -18,9 +18,11 @@
 //! full-file SHA-256 still matches the bytes on disk — so an edit
 //! that preserves the date stamp (same time, even same size) is
 //! still caught and the row + thumbnail are rebuilt. Entering a
-//! folder prunes rows for files that no longer exist there, and
-//! every move / delete / rename / convert / resize path in the app
-//! updates the rows. The same hash is stored per photo so a future
+//! folder prunes rows for files under it (subfolders included, even
+//! a subfolder deleted entirely) that no longer exist, a startup
+//! sweep drops rows whose file is gone while its folder remains,
+//! and every move / delete / rename / convert / resize path in the
+//! app updates the rows. The same hash is stored per photo so a future
 //! duplicate finder can group identical files by it (not built yet).
 //!
 //! The database file defaults to the per-user app-data folder
@@ -708,6 +710,46 @@ impl PhotoCache {
         removed
     }
 
+    /// Entering a folder: drop rows for files under it — subfolders
+    /// included, even a subfolder deleted entirely — that no longer
+    /// exist. Scoped to the entered branch, whose root the caller
+    /// has just listed, so drives that are not connected are never
+    /// touched (their folders cannot be entered). This is the
+    /// guarantee the direct-folder prune above could not give: rows
+    /// for a deleted subfolder (its parent folder is gone, so a
+    /// whole-database sweep must keep them) are removed here.
+    pub fn prune_missing_under(&self, root: &Path) -> usize {
+        if !root.exists() {
+            return 0;
+        }
+        let branch = path_key(root);
+        let mut removed = 0usize;
+        for p in self.all_paths() {
+            if is_same_or_under(&norm_key(&p), &branch) && !Path::new(&p).exists() {
+                removed += self.conn.execute("DELETE FROM photos WHERE path = ?1", params![p]).unwrap_or(0);
+            }
+        }
+        removed
+    }
+
+    /// Whole-database sweep for files deleted outside the app:
+    /// drop a row only when the file is gone but its folder is
+    /// still there. Rows whose folder is missing too (a drive that
+    /// is not connected, a folder since deleted) are kept —
+    /// entering the parent folder removes those with
+    /// `prune_missing_under`, and a reconnected drive finds its
+    /// cached thumbnails intact.
+    pub fn prune_missing_files(&self) -> usize {
+        let mut removed = 0usize;
+        for p in self.all_paths() {
+            let path = Path::new(&p);
+            if !path.exists() && path.parent().map(|par| par.exists()).unwrap_or(false) {
+                removed += self.conn.execute("DELETE FROM photos WHERE path = ?1", params![p]).unwrap_or(0);
+            }
+        }
+        removed
+    }
+
     /// Exclude a branch from the cache: remember the exclusion and
     /// remove every cached photo in/under it.
     pub fn exclude_folder(&mut self, folder: &Path) -> Result<usize, String> {
@@ -1222,6 +1264,58 @@ mod tests {
         assert!(cache.get(Path::new(&a.path)).is_some());
         assert!(cache.get(Path::new(&b.path)).is_none());
         assert!(cache.get(Path::new(&c.path)).is_some(), "other folders untouched");
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn prune_sweeps_remove_deleted_files_and_deleted_folders_but_keep_offline_rows() {
+        let dir = std::env::temp_dir().join(format!("thundercraft-prune2-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()));
+        let root = dir.join("Camera Roll");
+        let sub = root.join("Sub");
+        let gone_dir = root.join("Deleted Folder");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&gone_dir).unwrap();
+        let keep = root.join("keep.jpg");
+        let gone_file = sub.join("gone.jpg");
+        let gone_folder_file = gone_dir.join("gone2.jpg");
+        for f in [&keep, &gone_file, &gone_folder_file] {
+            fs::write(f, b"fake jpeg bytes").unwrap();
+        }
+        let db = temp_db("prune2");
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        for f in [&keep, &gone_file, &gone_folder_file] {
+            let mut e = sample(&f.display().to_string());
+            let (nanos, size) = fs_stamp(f).unwrap();
+            e.modified_nanos = nanos;
+            e.file_size = size;
+            cache.put_metadata(&e).unwrap();
+            cache.put_thumbnail(f, b"THUMB").unwrap();
+        }
+        let offline = sample(r"Z:\OfflineDrive998\photo.jpg");
+        cache.put_metadata(&offline).unwrap();
+
+        // Deleted outside the app: one file in a surviving
+        // subfolder, and a whole subfolder.
+        fs::remove_file(&gone_file).unwrap();
+        fs::remove_dir_all(&gone_dir).unwrap();
+
+        // Whole-database sweep: only the file in the surviving
+        // folder goes; the deleted-folder and offline rows stay.
+        assert_eq!(cache.prune_missing_files(), 1, "deleted file in an existing folder");
+        assert!(cache.get(&gone_folder_file).is_some(), "deleted folder kept for the scoped sweep");
+        assert!(cache.get(Path::new(&offline.path)).is_some(), "unconnected drive kept");
+
+        // Entering the parent folder: the deleted subfolder's row
+        // (thumbnail included) goes too; keep + offline stay.
+        assert_eq!(cache.prune_missing_under(&root), 1, "deleted subfolder under the opened folder");
+        assert!(cache.get(&keep).is_some());
+        assert!(cache.thumbnail_jpeg(&gone_folder_file).is_none());
+        assert!(cache.get(Path::new(&offline.path)).is_some(), "outside the opened branch: untouched");
+
+        // A root that does not exist prunes nothing.
+        assert_eq!(cache.prune_missing_under(&gone_dir), 0);
+        assert!(cache.get(Path::new(&offline.path)).is_some());
+        let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(db.parent().unwrap());
     }
 

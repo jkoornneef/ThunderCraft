@@ -69,6 +69,23 @@ fn fitted_rect(space: egui::Rect, natural: Vec2) -> egui::Rect {
     egui::Rect::from_center_size(space.center(), natural * scale)
 }
 
+/// Centre of the WHOLE app window, for placing modal dialogs.
+///
+/// Do NOT use `Window::anchor(CENTER_CENTER, ..)` for this: in
+/// egui 0.27 an anchored area is placed inside
+/// `Context::available_rect()`, which by the time `dialogs()` runs
+/// has already been shrunk by the top, bottom and left panels — so
+/// "centred" meant centred in the thumbnail pane (the person's
+/// report: dialogs sitting half a folder-pane to the right).
+/// Pairing this point with `.pivot(CENTER_CENTER)` and
+/// `.constrain_to(ctx.screen_rect())` centres a dialog on the
+/// full window and keeps it there even when it is wider/taller
+/// than the pane. The progress boxes already position themselves
+/// from `screen_rect()` by hand the same way.
+pub(crate) fn modal_center(ctx: &Context) -> Pos2 {
+    ctx.screen_rect().center()
+}
+
 /// Zoom that fits an image inside `space`, as the single-image View does:
 /// shrink to fit when the photo is larger than the window, but NEVER
 /// enlarge it past 100% (1.0). A small photo therefore sits at its true
@@ -2246,6 +2263,7 @@ fn run_folder_load(
     generation: u64,
     counter: Arc<AtomicU64>,
     cache: Option<Arc<Mutex<cache_db::PhotoCache>>>,
+    faces: Option<Arc<Mutex<faces::FaceStore>>>,
     tx: mpsc::Sender<FolderLoadMsg>,
 ) {
     let superseded = || counter.load(Ordering::SeqCst) != generation;
@@ -2349,11 +2367,17 @@ fn run_folder_load(
     }
     if superseded() { return; }
     // Cache maintenance on entry, off the UI thread: rows for files
-    // that no longer exist in this folder are removed.
+    // under this folder (subfolders included, even a subfolder
+    // deleted entirely) that no longer exist are removed from both
+    // databases.
     if let Some(c) = &cache {
         if let Ok(g) = c.lock() {
-            let present: HashSet<PathBuf> = image_entries.iter().map(|(p, _, _)| p.clone()).collect();
-            g.prune_missing_in_folder(&folder, &present);
+            g.prune_missing_under(&folder);
+        }
+    }
+    if let Some(f) = &faces {
+        if let Ok(g) = f.lock() {
+            let _ = g.prune_missing_under(&folder);
         }
     }
     // Enrichment: full details per photo, and the full-file hash
@@ -4444,6 +4468,27 @@ impl ImageApp {
         // `install_thumbnail_cache`).
         app.install_thumbnail_cache();
         app.face_refresh();
+        if !cfg!(test) {
+            // Startup sweep (background): forget THUMBNAIL-cache
+            // entries whose files were deleted outside the app while
+            // their folder is still there — including files in
+            // subfolders that are never re-opened. Rows whose folder
+            // is gone too are kept: that is a drive that is not
+            // connected (or a subfolder deleted entirely, which
+            // opening its parent folder then cleans up). The face
+            // database is deliberately NOT swept at startup: face
+            // confirmations cannot be regenerated, so they are only
+            // pruned on folder entry (scoped, in the loader) or by
+            // the explicit Cache Maintenance button.
+            let sweep_cache = app.photo_cache.clone();
+            let _ = std::thread::spawn(move || {
+                if let Some(c) = &sweep_cache {
+                    if let Ok(g) = c.lock() {
+                        let _ = g.prune_missing_files();
+                    }
+                }
+            });
+        }
         app.load_folder();
         if let Some(f) = &initial_file {
             if app.folder_loading {
@@ -4519,10 +4564,11 @@ impl ImageApp {
         let tx = self.folder_load_tx.clone();
         let counter = self.folder_load_counter.clone();
         let cache = self.photo_cache.clone();
+        let faces = self.face_store.clone();
         let folder = self.folder.clone();
         let spawned = std::thread::Builder::new()
             .name("folder-load".into())
-            .spawn(move || run_folder_load(folder, generation, counter, cache, tx));
+            .spawn(move || run_folder_load(folder, generation, counter, cache, faces, tx));
         if spawned.is_err() {
             // No worker: report an empty, finished load rather than
             // spinning forever in the Loading state.
@@ -5137,15 +5183,27 @@ impl ImageApp {
     }
     fn cache_rename_path(&self, old: &Path, new: &Path) {
         // `old` usually no longer exists by now (it moved), so the
-        // destination decides file-vs-branch.
+        // destination decides file-vs-branch. The face database
+        // follows the same move so its rows never point at the
+        // missing old path.
         if new.is_dir() {
             let _ = self.with_cache(|c| {
                 c.rename_branch(old, new);
             });
+            if let Some(sa) = &self.face_store {
+                if let Ok(st) = sa.lock() {
+                    let _ = st.rename_branch(old, new);
+                }
+            }
         } else {
             let _ = self.with_cache(|c| {
                 c.rename_path(old, new);
             });
+            if let Some(sa) = &self.face_store {
+                if let Ok(st) = sa.lock() {
+                    let _ = st.rename_path(old, new);
+                }
+            }
         }
     }
     fn cache_duplicate_entry(&self, src: &Path, dst: &Path) {
@@ -5232,7 +5290,9 @@ impl ImageApp {
         let store_cache = cache.clone();
         let store: thumbnails::CacheStore = Arc::new(move |path: PathBuf, jpeg: Vec<u8>| {
             if let Ok(c) = store_cache.lock() {
-                if !c.is_excluded(&path) {
+                // A thumbnail finishing for a photo deleted while
+                // it rendered must not resurrect its cache row.
+                if !c.is_excluded(&path) && path.exists() {
                     let _ = c.put_thumbnail(&path, &jpeg);
                 }
             }
@@ -5934,6 +5994,20 @@ impl ImageApp {
                         self.cache_remove_path(p);
                     }
                 }
+                // Faces: the same deleted photos (and branches) are
+                // forgotten from the face database too.
+                if let Some(sa) = &self.face_store {
+                    if let Ok(st) = sa.lock() {
+                        for (p, was_dir) in &deleted {
+                            if *was_dir {
+                                st.forget_branch(p);
+                            } else {
+                                st.forget_image(p);
+                            }
+                        }
+                    }
+                }
+                self.face_refresh();
                 let msg = format!("Deleted {} item(s)", deleted.len());
                 self.set_status(msg.clone());
                 self.load_folder();
@@ -10126,7 +10200,7 @@ impl ImageApp {
         egui::Window::new("Confirm File Replace")
             .frame(frame)
             .title_bar(false).collapsible(false).resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
             .show(ctx, |ui| {
                 *ui.visuals_mut() = egui::Visuals::light();
                 // Title bar: blue, with the ✕ at the right.
@@ -10613,7 +10687,7 @@ impl ImageApp {
             egui::Window::new("Replace description?")
                 .collapsible(false)
                 .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
                     ui.set_min_width(360.0);
                     ui.label(RichText::new(format!("{} already has a description beside it.", path.file_name().unwrap_or_default().to_string_lossy())).color(TXT));
@@ -10705,6 +10779,7 @@ impl ImageApp {
             egui::Window::new("Settings")
                 .collapsible(false)
                 .resizable(false)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
                     ui.set_min_width(430.0);
                     ui.label(RichText::new("Photo quality nudges").strong().color(TXT));
@@ -10798,6 +10873,7 @@ impl ImageApp {
             egui::Window::new("Automation \u{2014} CLI and MCP")
                 .collapsible(false)
                 .resizable(true)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
                     ui.set_min_width(540.0);
                     ui.label(RichText::new("The same photo jobs work three ways: here in the window, from the command line, and through MCP for AI helpers.").color(TXT));
@@ -10840,6 +10916,7 @@ impl ImageApp {
             egui::Window::new("Cache Maintenance")
                 .collapsible(false)
                 .resizable(true)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
                     ui.set_min_width(520.0);
                     match &snapshot {
@@ -10878,6 +10955,17 @@ impl ImageApp {
                                         Some(Err(e)) => format!("Compact failed: {}", e),
                                         None => "The cache is not available.".to_string(),
                                     };
+                                }
+                                if ui.button("Remove Missing Files...").clicked() {
+                                    let removed = self.with_cache(|c| c.prune_missing_files()).unwrap_or(0);
+                                    let faces_removed = self.face_store.as_ref()
+                                        .and_then(|sa| sa.lock().ok().map(|st| st.prune_missing_images()))
+                                        .unwrap_or(0);
+                                    self.face_refresh();
+                                    self.cache_maint_msg = format!(
+                                        "Removed {} cached photo(s) and {} face record(s) whose files no longer exist. Entries for folders that are not connected were left alone.",
+                                        removed, faces_removed
+                                    );
                                 }
                                 if self.cache_confirm_all {
                                     ui.label(RichText::new("Remove ALL cached photos?").strong().color(TXT));
@@ -11074,6 +11162,7 @@ impl ImageApp {
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
                 .fixed_size(Vec2::new(500.0, resize_h))
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
                     egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
@@ -11313,7 +11402,7 @@ impl ImageApp {
             egui::Window::new("Options")
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
                     egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
@@ -11457,7 +11546,7 @@ impl ImageApp {
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
                 .fixed_size(Vec2::new(462.0, 448.0))
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::new(60.0, 40.0))
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
                     egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
@@ -11565,7 +11654,7 @@ impl ImageApp {
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
                 .fixed_size(Vec2::new(380.0, 250.0))
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::new(60.0, 40.0))
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
                     egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
@@ -11623,7 +11712,7 @@ impl ImageApp {
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
                 .fixed_size(Vec2::new(380.0, 160.0))
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::new(60.0, 40.0))
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
                     egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
@@ -11654,7 +11743,7 @@ impl ImageApp {
             egui::Window::new("Overwrite existing files?")
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
                     egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
@@ -11713,7 +11802,7 @@ impl ImageApp {
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
                 .fixed_size(Vec2::new(545.0, conv_h))
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
                     egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 8.0)).show(ui, |ui| {
@@ -11872,33 +11961,32 @@ impl ImageApp {
             let mut ok = false;
             let mut cancel = false;
             let mut reset_all = false;
-            let ink = Color32::from_rgb(28, 28, 28);
+            let ink = TXT;
             let frame = egui::Frame::window(&ctx.style())
-                .fill(Color32::from_rgb(240, 240, 240))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 140)))
+                .fill(Color32::from_rgb(43, 43, 43))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 18)))
                 .inner_margin(egui::Margin::same(0.0));
             egui::Window::new("JPEG Options")
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
                 .fixed_size(Vec2::new(462.0, 448.0))
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::new(50.0, 30.0))
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
-                    *ui.visuals_mut() = egui::Visuals::light();
-                    egui::Frame::none().fill(Color32::from_rgb(0, 120, 215))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("JPEG Options").color(Color32::WHITE).size(13.5));
+                            ui.label(RichText::new("JPEG Options").color(TXT).size(13.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let xbtn = egui::Button::new(RichText::new("×").color(Color32::WHITE).size(15.0))
+                                let xbtn = egui::Button::new(RichText::new("×").color(TXT).size(15.0))
                                     .fill(Color32::TRANSPARENT).min_size(Vec2::new(28.0, 20.0));
                                 if ui.add(xbtn).clicked() { cancel = true; }
                             });
                         });
                     });
-                    egui::Frame::none().fill(Color32::from_rgb(240, 240, 240))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                         ui.set_width(430.0);
-                        egui::Frame::group(ui.style()).fill(Color32::from_rgb(247, 247, 247)).show(ui, |ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.label(RichText::new("Image quality").color(ink).size(12.5));
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Best compression").color(ink).size(12.0));
@@ -11918,12 +12006,12 @@ impl ImageApp {
                         });
                         ui.add_space(6.0);
                         ui.columns(2, |cols| {
-                            egui::Frame::group(cols[0].style()).fill(Color32::from_rgb(247, 247, 247)).show(&mut cols[0], |ui| {
+                            egui::Frame::group(cols[0].style()).show(&mut cols[0], |ui| {
                                 ui.label(RichText::new("Encoding").color(ink).size(12.5));
                                 ui.checkbox(&mut self.convert.jpeg_progressive, RichText::new("Progressive").color(ink).size(12.5));
                                 ui.checkbox(&mut self.convert.jpeg_optimize, RichText::new("Optimize Huffman codes").color(ink).size(12.5));
                             });
-                            egui::Frame::group(cols[1].style()).fill(Color32::from_rgb(247, 247, 247)).show(&mut cols[1], |ui| {
+                            egui::Frame::group(cols[1].style()).show(&mut cols[1], |ui| {
                                 ui.label(RichText::new("Color component sampling").color(ink).size(12.5));
                                 let mut horiz = self.convert.jpeg_sampling == 0;
                                 if ui.checkbox(&mut horiz, RichText::new("2:1 Horizontal").color(ink).size(12.5)).changed() && horiz {
@@ -11936,7 +12024,7 @@ impl ImageApp {
                             });
                         });
                         ui.add_space(6.0);
-                        egui::Frame::group(ui.style()).fill(Color32::from_rgb(247, 247, 247)).show(ui, |ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.label(RichText::new("Embedded thumbnails").color(ink).size(12.5));
                             for (i, label) in ["Only update existing thumbnails", "Always add/update thumbnails", "Never add/update thumbnails"].iter().enumerate() {
                                 if ui.add(egui::RadioButton::new(self.convert.jpeg_thumb_mode as usize == i, RichText::new(*label).color(ink).size(12.5))).clicked() {
@@ -11948,7 +12036,7 @@ impl ImageApp {
                         });
                         ui.add_space(6.0);
                         ui.checkbox(&mut self.convert.jpeg_save_defaults, RichText::new("Save these settings as the defaults").color(ink).size(12.5));
-                        ui.label(RichText::new("Quality is used when writing JPEGs; the other choices are kept with the settings.").color(Color32::from_rgb(80, 80, 80)).size(11.5));
+                        ui.label(RichText::new("Quality is used when writing JPEGs; the other choices are kept with the settings.").color(MUTED).size(11.5));
                         ui.add_space(6.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add(egui::Button::new(RichText::new("Reset all").color(ink).size(12.5)).min_size(Vec2::new(88.0, 26.0))).clicked() { reset_all = true; }
@@ -11980,39 +12068,38 @@ impl ImageApp {
             let mut ok = false;
             let mut cancel = false;
             let mut reset_all = false;
-            let ink = Color32::from_rgb(28, 28, 28);
+            let ink = TXT;
             let frame = egui::Frame::window(&ctx.style())
-                .fill(Color32::from_rgb(240, 240, 240))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 140)))
+                .fill(Color32::from_rgb(43, 43, 43))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 18)))
                 .inner_margin(egui::Margin::same(0.0));
             egui::Window::new("PNG Options")
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
                 .fixed_size(Vec2::new(380.0, 250.0))
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::new(50.0, 30.0))
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
-                    *ui.visuals_mut() = egui::Visuals::light();
-                    egui::Frame::none().fill(Color32::from_rgb(0, 120, 215))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("PNG Options").color(Color32::WHITE).size(13.5));
+                            ui.label(RichText::new("PNG Options").color(TXT).size(13.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let xbtn = egui::Button::new(RichText::new("×").color(Color32::WHITE).size(15.0))
+                                let xbtn = egui::Button::new(RichText::new("×").color(TXT).size(15.0))
                                     .fill(Color32::TRANSPARENT).min_size(Vec2::new(28.0, 20.0));
                                 if ui.add(xbtn).clicked() { cancel = true; }
                             });
                         });
                     });
-                    egui::Frame::none().fill(Color32::from_rgb(240, 240, 240))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                         ui.set_width(340.0);
-                        egui::Frame::group(ui.style()).fill(Color32::from_rgb(247, 247, 247)).show(ui, |ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.label(RichText::new("Encoding Options").color(ink).size(12.5));
                             ui.checkbox(&mut self.convert.png_interlaced, RichText::new("Interlaced").color(ink).size(12.5));
                         });
                         ui.add_space(6.0);
                         ui.checkbox(&mut self.convert.png_save_default, RichText::new("Save this setting as the default").color(ink).size(12.5));
-                        ui.label(RichText::new("The interlaced choice is kept with the settings.").color(Color32::from_rgb(80, 80, 80)).size(11.5));
+                        ui.label(RichText::new("The interlaced choice is kept with the settings.").color(MUTED).size(11.5));
                         ui.add_space(6.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add(egui::Button::new(RichText::new("Reset all").color(ink).size(12.5)).min_size(Vec2::new(88.0, 26.0))).clicked() { reset_all = true; }
@@ -12039,23 +12126,22 @@ impl ImageApp {
             let mut ok = false;
             let fmt = convert_format(self.convert.format_idx);
             let note = format!("No extra settings for {} files in this version.", fmt.code);
-            let ink = Color32::from_rgb(28, 28, 28);
+            let ink = TXT;
             let frame = egui::Frame::window(&ctx.style())
-                .fill(Color32::from_rgb(240, 240, 240))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 140)))
+                .fill(Color32::from_rgb(43, 43, 43))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 18)))
                 .inner_margin(egui::Margin::same(0.0));
             egui::Window::new(format!("{} Options", fmt.code))
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
                 .fixed_size(Vec2::new(380.0, 160.0))
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::new(50.0, 30.0))
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
-                    *ui.visuals_mut() = egui::Visuals::light();
-                    egui::Frame::none().fill(Color32::from_rgb(0, 120, 215))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
-                        ui.label(RichText::new(format!("{} Options", fmt.code)).color(Color32::WHITE).size(13.5));
+                        ui.label(RichText::new(format!("{} Options", fmt.code)).color(TXT).size(13.0).strong());
                     });
-                    egui::Frame::none().fill(Color32::from_rgb(240, 240, 240))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                         ui.set_width(340.0);
                         ui.label(RichText::new(note.clone()).color(ink).size(12.5));
@@ -12072,23 +12158,22 @@ impl ImageApp {
             let mut replace = false;
             let mut skip = false;
             let mut cancel = false;
-            let ink = Color32::from_rgb(28, 28, 28);
+            let ink = TXT;
             let frame = egui::Frame::window(&ctx.style())
-                .fill(Color32::from_rgb(240, 240, 240))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 140)))
+                .fill(Color32::from_rgb(43, 43, 43))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 18)))
                 .inner_margin(egui::Margin::same(0.0));
             egui::Window::new("Overwrite existing files?")
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
                 .fixed_size(Vec2::new(415.0, 180.0))
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
-                    *ui.visuals_mut() = egui::Visuals::light();
-                    egui::Frame::none().fill(Color32::from_rgb(0, 120, 215))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
-                        ui.label(RichText::new("Overwrite existing files?").color(Color32::WHITE).size(13.5));
+                        ui.label(RichText::new("Overwrite existing files?").color(TXT).size(13.0).strong());
                     });
-                    egui::Frame::none().fill(Color32::from_rgb(240, 240, 240))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                         ui.set_width(380.0);
                         ui.label(RichText::new(format!("{} destination file(s) already exist. Replace them with the converted images?", conflicts)).color(ink).size(12.5));
@@ -12121,7 +12206,10 @@ impl ImageApp {
             let mut go = self.rename_confirm_requested;
             self.rename_confirm_requested = false;
             let target0 = self.target_paths().first().cloned();
-            egui::Window::new("Rename").collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new("Rename")
+                .collapsible(false).resizable(false)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
+                .show(ctx, |ui| {
                 let is_folder = target0.as_ref().map(|p| p.is_dir()).unwrap_or(false);
                 if let Some(p) = &target0 {
                     ui.label(RichText::new(format!("Rename “{}”", p.file_name().unwrap_or_default().to_string_lossy())).color(TXT));
@@ -12149,9 +12237,10 @@ impl ImageApp {
         }
         if self.show_bulk_rename {
             // The full Batch Rename wizard (attachments picture-27..29):
-            // blue title bar, three tabs on the left, a live Preview on
-            // the right, File name case under the tabs, and Start
-            // Rename / Cancel / Help at the bottom right.
+            // dark title bar (Convert File Format style), three tabs on
+            // the left, a live Preview on the right, File name case
+            // under the tabs, and Start Rename / Cancel / Help at the
+            // bottom right.
             if self.rn_settings != self.rn_prev_settings {
                 self.rn_ext_confirmed = false;
                 self.rn_prev_settings = self.rn_settings.clone();
@@ -12207,31 +12296,31 @@ impl ImageApp {
             let mut go = self.rn_start_requested;
             self.rn_start_requested = false;
             let mut cancel = false;
-            let ink = Color32::from_rgb(28, 28, 28);
-            let ink_muted = Color32::from_rgb(80, 80, 80);
+            let ink = TXT;
+            let ink_muted = MUTED;
             let frame = egui::Frame::window(&ctx.style())
-                .fill(Color32::from_rgb(240, 240, 240))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(140, 140, 140)))
+                .fill(Color32::from_rgb(43, 43, 43))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 18)))
                 .inner_margin(egui::Margin::same(0.0));
             egui::Window::new("Batch Rename")
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
                 .fixed_size(Vec2::new(892.0, 552.0))
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
-                    *ui.visuals_mut() = egui::Visuals::light();
-                    // blue title bar
-                    egui::Frame::none().fill(Color32::from_rgb(0, 120, 215))
+                    // dark title bar
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Batch Rename").color(Color32::WHITE).size(13.5));
+                            ui.label(RichText::new("Batch Rename").color(TXT).size(13.0).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let xbtn = egui::Button::new(RichText::new("×").color(Color32::WHITE).size(15.0))
+                                let xbtn = egui::Button::new(RichText::new("×").color(TXT).size(15.0))
                                     .fill(Color32::TRANSPARENT).min_size(Vec2::new(28.0, 20.0));
                                 if ui.add(xbtn).clicked() { cancel = true; }
                             });
                         });
                     });
-                    egui::Frame::none().fill(Color32::from_rgb(240, 240, 240))
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
                         .inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
                         ui.label(RichText::new("Set rename options").color(ink).size(14.5).strong());
                         ui.label(RichText::new("Use * to insert the original file name into the Template field.").color(ink).size(12.5));
@@ -12244,14 +12333,14 @@ impl ImageApp {
                                     for (tab, label) in [(RenameTab::Template, "Template"), (RenameTab::SearchReplace, "Search and Replace"), (RenameTab::Advanced, "Advanced Options")] {
                                         let sel = self.rn_tab == tab;
                                         let btn = egui::Button::new(RichText::new(label).color(ink).size(12.5))
-                                            .fill(if sel { Color32::WHITE } else { Color32::from_rgb(222, 222, 222) })
-                                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(170, 170, 170)))
+                                            .fill(if sel { TAB_SEL } else { CELL_BG })
+                                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(110, 110, 110)))
                                             .min_size(Vec2::new(if tab == RenameTab::Template { 72.0 } else if tab == RenameTab::SearchReplace { 138.0 } else { 128.0 }, 26.0));
                                         if ui.add(btn).clicked() { self.rn_tab = tab; }
                                     }
                                 });
-                                egui::Frame::none().fill(Color32::from_rgb(247, 247, 247))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(190, 190, 190)))
+                                egui::Frame::none().fill(Color32::from_rgb(37, 37, 37))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(110, 110, 110)))
                                     .inner_margin(egui::Margin::same(10.0))
                                     .show(ui, |ui| {
                                     ui.allocate_ui_with_layout(Vec2::new(372.0, 252.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
@@ -12351,14 +12440,9 @@ impl ImageApp {
                                     .selected_text(RichText::new(RENAME_CASE_LABELS[self.rn_settings.case_idx.min(6)]).color(ink).size(12.5))
                                     .width(380.0)
                                     .show_ui(ui, |ui| {
-                                        // The open dropdown popup is drawn with the
-                                        // app's dark global style (egui popup areas
-                                        // take the context style, not this window's
-                                        // light visuals), so painting the items on a
-                                        // white frame behind them keeps the dark
-                                        // text readable — black on dark grey was
-                                        // unreadable in the person's sample.
-                                        egui::Frame::none().fill(Color32::WHITE).show(ui, |ui| {
+                                        // Dark backing frame matching the dialog,
+                                        // like Convert File Format's popups.
+                                        egui::Frame::none().fill(Color32::from_rgb(43, 43, 43)).show(ui, |ui| {
                                             for (i, label) in RENAME_CASE_LABELS.iter().enumerate() {
                                                 if ui.selectable_label(self.rn_settings.case_idx == i, RichText::new(*label).color(ink).size(12.5)).clicked() {
                                                     self.rn_settings.case_idx = i;
@@ -12371,8 +12455,8 @@ impl ImageApp {
                             ui.add_space(10.0);
                             ui.allocate_ui_with_layout(Vec2::new(438.0, 352.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
                                 ui.label(RichText::new("Preview").color(ink).size(12.5));
-                                egui::Frame::none().fill(Color32::WHITE)
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(170, 170, 170)))
+                                egui::Frame::none().fill(Color32::from_rgb(37, 37, 37))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(110, 110, 110)))
                                     .inner_margin(egui::Margin::same(8.0))
                                     .show(ui, |ui| {
                                     ui.allocate_ui_with_layout(Vec2::new(418.0, 322.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
@@ -12392,7 +12476,7 @@ impl ImageApp {
                                                     ui.add_sized([185.0, 18.0], egui::Label::new(RichText::new(shorten(&cur, 28)).color(ink).size(12.5)));
                                                     ui.label(RichText::new(shorten(&newn, 30)).color(ink).size(12.5));
                                                     if conflicts.get(i).copied().unwrap_or(false) {
-                                                        ui.label(RichText::new("⚠").color(Color32::from_rgb(200, 40, 40)).size(13.0)).on_hover_text("This new name is used twice, or already exists — it will be skipped unless “Automatically resolve naming conflicts” is ticked.");
+                                                        ui.label(RichText::new("⚠").color(Color32::from_rgb(255, 110, 110)).size(13.0)).on_hover_text("This new name is used twice, or already exists — it will be skipped unless “Automatically resolve naming conflicts” is ticked.");
                                                     }
                                                 });
                                             }
@@ -12410,10 +12494,10 @@ impl ImageApp {
                             });
                         });
                         if self.rn_warn_ext && ext_changes && self.rn_ext_confirmed {
-                            ui.label(RichText::new("⚠ This will change some file extensions. Click Start Rename again to continue.").color(Color32::from_rgb(190, 30, 30)).size(12.5));
+                            ui.label(RichText::new("⚠ This will change some file extensions. Click Start Rename again to continue.").color(Color32::from_rgb(255, 110, 110)).size(12.5));
                         }
                         if self.rn_help_open {
-                            egui::Frame::group(ui.style()).fill(Color32::from_rgb(247, 247, 247)).show(ui, |ui| {
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
                                 ui.label(RichText::new("Template:  * = original name · each run of # = a number (or letter), padded to the run's width, e.g. Photo_### → Photo_001 · Insert Metadata... opens Choose Properties (EXIF, IPTC, File Properties and Image Attributes) and inserts the ticked properties at the cursor as <Group:Property>, e.g. <Image Attributes:Height> by <Image Attributes:Width> → 1080 by 1631 · {DateTaken}, {YYYY}, {MM}, {DD}, {Width}, {Height} also insert photo facts. Search and Replace runs after the Template, then the File name case. Enter starts the rename, Esc cancels.").color(ink).size(12.0));
                             });
                         }
@@ -12459,7 +12543,7 @@ impl ImageApp {
             egui::Window::new("Choose Properties")
                 .frame(frame)
                 .title_bar(false).collapsible(false).resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
                     *ui.visuals_mut() = egui::Visuals::dark();
                     egui::Frame::none().fill(Color32::from_rgb(24, 24, 24))
@@ -12580,7 +12664,10 @@ impl ImageApp {
             let targets = self.target_paths();
             let mut go = false;
             let mut cancel = false;
-            egui::Window::new("Delete").collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new("Delete")
+                .collapsible(false).resizable(false)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
+                .show(ctx, |ui| {
                 let what = if targets.iter().any(|p| p.is_dir()) { "item(s) — a folder is deleted with everything inside it" } else { "image(s)" };
                 ui.label(RichText::new(format!("Delete {} {} permanently?", targets.len(), what)).color(TXT));
                 for p in targets.iter().take(5) { ui.label(RichText::new(p.file_name().unwrap_or_default().to_string_lossy()).color(MUTED).size(11.5)); }
@@ -12596,7 +12683,10 @@ impl ImageApp {
         if self.show_props {
             let folder_prop = self.selected_folders.first().cloned();
             let idx = self.current_photo();
-            egui::Window::new("Properties").collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new("Properties")
+                .collapsible(false).resizable(false)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
+                .show(ctx, |ui| {
                 if let Some(fp) = &folder_prop {
                     ui.label(RichText::new(fp.file_name().unwrap_or_default().to_string_lossy().to_string()).color(TXT).strong());
                     let (n_items, n_photos) = fs::read_dir(fp).map(|rd| {
@@ -12719,7 +12809,10 @@ impl ImageApp {
             let mut cancel = false;
             let mut invalid = false;
             let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-            egui::Window::new("Zoom To").collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Window::new("Zoom To")
+                .collapsible(false).resizable(false)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
+                .show(ctx, |ui| {
                 ui.label(RichText::new("Zoom to (percent):").color(TXT));
                 ui.horizontal(|ui| {
                     let resp = ui.text_edit_singleline(&mut self.zoom_to_text);
@@ -14482,6 +14575,10 @@ fn main() -> Result<(), eframe::Error> {
     // list with one person's Remove confirmation open (every card
     // shows its Remove button), so the list removal can be photographed.
     let mut start_faces_delete_demo = false;
+    // --faces-settings-demo is the People demo with the Face
+    // recognition settings window open, so the threshold sliders
+    // and the era-combining explanation can be photographed.
+    let mut start_faces_settings_demo = false;
     let mut control_requested = false;
     let mut control_port: u16 = 8791;
     let mut i = 1;
@@ -14591,6 +14688,10 @@ fn main() -> Result<(), eframe::Error> {
             start_faces_demo = true;
             start_faces_delete_demo = true;
             initial_mode = Some(Mode::People);
+        } else if args[i] == "--faces-settings-demo" {
+            start_faces_demo = true;
+            start_faces_settings_demo = true;
+            initial_mode = Some(Mode::People);
         } else if args[i] == "--descriptions-demo-nudges-off" {
             start_descriptions_demo = true;
             start_nudges_off = true;
@@ -14673,6 +14774,9 @@ fn main() -> Result<(), eframe::Error> {
                     app.face_ui.selected_person = Some(s.person.id);
                     app.face_ui.edit_for = None;
                 }
+            }
+            if start_faces_settings_demo {
+                app.face_ui.show_settings = true;
             }
             if start_faces_delete_demo {
                 // People list (every card has Remove) with the
@@ -18132,6 +18236,47 @@ mod folder_selection_tests {
         assert_eq!((w, h), (368.0, 158.0), "no measurement yet uses the running estimate (two bars)");
         let (_, h) = op_progress_box_size(368.0, 150.0, true, true, &"x".repeat(500));
         assert!(h <= 230.0, "a long result message is capped, got {h}");
+    }
+
+    #[test]
+    fn modal_dialogs_centre_on_the_whole_window_not_the_thumb_pane() {
+        // The person's report: modal dialogs looked centred to
+        // the thumbnail pane rather than the whole app window.
+        // egui's Window::anchor(CENTER_CENTER) anchors inside
+        // Context::available_rect(), which the top/bottom/left
+        // panels have already shrunk to the central pane by the
+        // time dialogs() runs — the Settings box sat half a
+        // folder-pane to the right (centre ~765px in a 1280px
+        // window). Draw the panels first (the real update order),
+        // then the real Settings dialog, and its rect must be
+        // centred on the full 1280x800 window (640, 400).
+        let root = temp_root("modalcenter");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([120, 60, 30])).save(root.join("a.png")).expect("a.png");
+        let mut app = ImageApp::new(Some(root.clone()), None, None, None);
+        app.show_settings = true;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        for _ in 0..4 {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            let _ = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("test-top").exact_height(70.0)
+                    .show(ctx, |ui| { ui.label("top"); });
+                egui::TopBottomPanel::bottom("test-bottom").exact_height(30.0)
+                    .show(ctx, |ui| { ui.label("bottom"); });
+                egui::SidePanel::left("test-left").exact_width(250.0)
+                    .show(ctx, |ui| { ui.label("left"); });
+                egui::CentralPanel::default().show(ctx, |ui| { ui.label("thumbs"); });
+                app.dialogs(ctx);
+            });
+        }
+        let rect = ctx.memory(|m| m.area_rect(egui::Id::new("Settings")))
+            .expect("Settings dialog measured");
+        assert!(rect.width() > 100.0 && rect.height() > 100.0, "dialog has a real size: {rect:?}");
+        let c = rect.center();
+        assert!((c.x - 640.0).abs() <= 3.0, "dialog centre x {c:?} must be the window centre 640, not the thumb pane centre");
+        assert!((c.y - 400.0).abs() <= 3.0, "dialog centre y {c:?} must be the window centre 400, not the thumb pane centre");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
