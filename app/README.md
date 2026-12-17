@@ -18,6 +18,32 @@ not placeholders:
   top of that folder's list; reloading the same folder (after a
   rename, delete or edit) keeps your scroll place.
 
+## Crop (in the big view)
+
+**Tools → Crop…**, or right-click a photo → **Crop…**, opens the
+crop tool on the photo in the big view: the part that will be
+removed is dimmed, and the rectangle can be dragged by its body
+or resized by its edges and corners. The rectangle is always
+square to the photo — there is no rotate handle. The floating
+toolbar under the rectangle has **Accept** (saves the cropped
+photo as a new `*-crop.*` file beside the original — the
+original is unchanged, and cropping an already-cropped
+`*-crop.*` photo simply overwrites it — then shows the new
+photo in the big view), **Clear** (exits crop without touching
+the photo; Esc does the same), **Rotate Crop Rectangle** (turns
+the rectangle 90°, so 8x10 becomes 10x8), a **Display Helper**
+dropdown (Rule of Thirds, Golden Spiral — the golden-rectangle
+arcs, starting at the bottom-left corner and stretching to fill
+the box at any shape, Golden Ratio — guide lines at the phi
+divisions, about 0.382 and 0.618 along each axis — Diagonal —
+four true 45° lines, one in from each corner, Triangle — the
+bottom-left to top-right diagonal with a perpendicular in from
+each of the other two corners, Grid 10x10) and a **Ratio** dropdown
+(Free Form, Last Applied — the last ratio chosen this session,
+Original Proportions, 16x9, 2x3, 3x4, 4x5, 5x7, Square).
+Pressing Enter accepts, like Accept — and so does double-clicking
+inside the crop rectangle.
+
 ## The three switches at the top
 
 **Slideshow**, **Faces** and **Description** sit at the top-left

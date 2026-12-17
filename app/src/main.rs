@@ -604,6 +604,375 @@ impl SortKind {
     fn all() -> [SortKind; 6] { [SortKind::Name, SortKind::Size, SortKind::Type, SortKind::DateTaken, SortKind::Modified, SortKind::Dimensions] }
 }
 
+// ---------- Crop tool (single-image View) ----------
+// An axis-aligned crop rectangle over the displayed photo: the
+// area outside the rectangle is dimmed (it will be removed), the
+// rectangle can be dragged and resized by its edges/corners, and
+// a floating toolbar sits under the rectangle with Accept,
+// Clear, a Display Helper dropdown, Rotate Crop Rectangle and a
+// Ratio dropdown. There is deliberately NO rotate handle: the
+// rectangle is always square to the photo (the person's rule).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CropHelper { RuleOfThirds, GoldenSpiral, GoldenRatio, Diagonal, Triangle, Grid10 }
+impl CropHelper {
+    fn label(self) -> &'static str {
+        match self {
+            CropHelper::RuleOfThirds => "Rule of Thirds",
+            CropHelper::GoldenSpiral => "Golden Spiral",
+            CropHelper::GoldenRatio => "Golden Ratio",
+            CropHelper::Diagonal => "Diagonal",
+            CropHelper::Triangle => "Triangle",
+            CropHelper::Grid10 => "Grid",
+        }
+    }
+    fn all() -> [CropHelper; 6] {
+        [CropHelper::RuleOfThirds, CropHelper::GoldenSpiral, CropHelper::GoldenRatio,
+         CropHelper::Diagonal, CropHelper::Triangle, CropHelper::Grid10]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CropRatio { FreeForm, LastApplied, OriginalProportions, Landscape16x9, Portrait2x3, Portrait3x4, Portrait4x5, Portrait5x7, Square }
+impl CropRatio {
+    fn label(self) -> &'static str {
+        match self {
+            CropRatio::FreeForm => "Free Form",
+            CropRatio::LastApplied => "Last Applied",
+            CropRatio::OriginalProportions => "Original Proportions",
+            CropRatio::Landscape16x9 => "16x9",
+            CropRatio::Portrait2x3 => "2x3 (4x6)",
+            CropRatio::Portrait3x4 => "3x4",
+            CropRatio::Portrait4x5 => "4x5 (8x10)",
+            CropRatio::Portrait5x7 => "5x7",
+            CropRatio::Square => "Square",
+        }
+    }
+    fn all() -> [CropRatio; 9] {
+        [CropRatio::FreeForm, CropRatio::LastApplied, CropRatio::OriginalProportions,
+         CropRatio::Landscape16x9, CropRatio::Portrait2x3, CropRatio::Portrait3x4,
+         CropRatio::Portrait4x5, CropRatio::Portrait5x7, CropRatio::Square]
+    }
+    /// Fixed width:height for the named ratios (None for free /
+    /// last-applied / original, whose value depends on the photo
+    /// or on what was last applied).
+    fn fixed_dims(self) -> Option<(f32, f32)> {
+        match self {
+            CropRatio::Landscape16x9 => Some((16.0, 9.0)),
+            CropRatio::Portrait2x3 => Some((2.0, 3.0)),
+            CropRatio::Portrait3x4 => Some((3.0, 4.0)),
+            CropRatio::Portrait4x5 => Some((4.0, 5.0)),
+            CropRatio::Portrait5x7 => Some((5.0, 7.0)),
+            CropRatio::Square => Some((1.0, 1.0)),
+            _ => None,
+        }
+    }
+}
+
+/// The crop rectangle as fractions of the displayed photo:
+/// [x0, y0, x1, y1], each 0..=1.
+type CropRectF = [f32; 4];
+
+#[derive(Clone)]
+struct CropState {
+    path: PathBuf,
+    rect: CropRectF,
+    helper: CropHelper,
+    ratio: CropRatio,
+    /// True after Rotate Crop Rectangle flipped a locked ratio
+    /// (a 3x4 rectangle becomes 4x3, 8x10 becomes 10x8, ...).
+    swapped: bool,
+}
+
+/// Effective width/height ratio for a ratio choice on a photo of
+/// `img_w`x`img_h` pixels, or None for free form. `last` is the
+/// last concrete ratio chosen this session — picked in the Ratio
+/// dropdown or applied with Accept (for Last Applied; None — or a
+/// free/last choice stored there — means no lock yet).
+fn crop_ratio_value(ratio: CropRatio, swapped: bool, img_w: u32, img_h: u32, last: Option<CropRatio>) -> Option<f32> {
+    let invert = |v: f32| if swapped { 1.0 / v } else { v };
+    match ratio {
+        CropRatio::FreeForm => None,
+        CropRatio::LastApplied => match last {
+            None | Some(CropRatio::LastApplied) | Some(CropRatio::FreeForm) => None,
+            Some(other) => crop_ratio_value(other, swapped, img_w, img_h, None),
+        },
+        CropRatio::OriginalProportions => {
+            if img_h == 0 { None } else { Some(invert(img_w as f32 / img_h as f32)) }
+        }
+        _ => ratio.fixed_dims().map(|(w, h)| invert(w / h)),
+    }
+}
+
+/// Keep a fraction rectangle inside the photo with a sane minimum
+/// size (about 16 px on each side), shifting rather than
+/// stretching whenever possible.
+fn crop_clamp_rect(rect: CropRectF, img_w: u32, img_h: u32) -> CropRectF {
+    let min_w = (16.0 / (img_w.max(1) as f32)).min(0.5);
+    let min_h = (16.0 / (img_h.max(1) as f32)).min(0.5);
+    let mut x0 = rect[0].clamp(0.0, 1.0);
+    let mut y0 = rect[1].clamp(0.0, 1.0);
+    let mut x1 = rect[2].clamp(0.0, 1.0);
+    let mut y1 = rect[3].clamp(0.0, 1.0);
+    if x1 - x0 < min_w { x1 = (x0 + min_w).min(1.0); x0 = (x1 - min_w).max(0.0); }
+    if y1 - y0 < min_h { y1 = (y0 + min_h).min(1.0); y0 = (y1 - min_h).max(0.0); }
+    [x0, y0, x1, y1]
+}
+
+/// Shift a fraction rectangle (keeping its size) so it lies fully
+/// inside the photo; scale it down only if it is bigger than the
+/// photo itself.
+fn crop_shift_inside(rect: CropRectF) -> CropRectF {
+    let mut w = (rect[2] - rect[0]).clamp(0.0, 1.0);
+    let mut h = (rect[3] - rect[1]).clamp(0.0, 1.0);
+    let mut x0 = rect[0].clamp(0.0, 1.0 - w);
+    let mut y0 = rect[1].clamp(0.0, 1.0 - h);
+    if rect[0] + w > 1.0 { x0 = 1.0 - w; }
+    if rect[1] + h > 1.0 { y0 = 1.0 - h; }
+    let _ = (&mut w, &mut h);
+    [x0, y0, x0 + w, y0 + h]
+}
+
+/// Size a rectangle to `ratio_wh` (width/height in pixels) about
+/// its centre: keeps the current width when it fits, otherwise
+/// scales down to fit inside the photo. Used when a ratio is
+/// picked from the Ratio dropdown.
+fn crop_fit_ratio(rect: CropRectF, img_w: u32, img_h: u32, ratio_wh: f32) -> CropRectF {
+    if ratio_wh <= 0.0 || img_w == 0 || img_h == 0 { return crop_clamp_rect(rect, img_w, img_h); }
+    let (iw, ih) = (img_w as f32, img_h as f32);
+    let cx = (rect[0] + rect[2]) / 2.0 * iw;
+    let cy = (rect[1] + rect[3]) / 2.0 * ih;
+    let mut w_px = (rect[2] - rect[0]) * iw;
+    let mut h_px = w_px / ratio_wh;
+    if h_px > ih { h_px = ih; w_px = h_px * ratio_wh; }
+    if w_px > iw { w_px = iw; h_px = w_px / ratio_wh; }
+    let out = [(cx - w_px / 2.0) / iw, (cy - h_px / 2.0) / ih,
+               (cx + w_px / 2.0) / iw, (cy + h_px / 2.0) / ih];
+    crop_clamp_rect(crop_shift_inside(out), img_w, img_h)
+}
+
+/// Force `rect` to `ratio_wh` after a drag. `drive_width` keeps
+/// the width and recomputes the height (side/corner drags);
+/// otherwise the height drives the width (top/bottom drags).
+fn crop_constrain_ratio(rect: CropRectF, img_w: u32, img_h: u32, ratio_wh: f32, drive_width: bool) -> CropRectF {
+    if ratio_wh <= 0.0 || img_w == 0 || img_h == 0 { return crop_clamp_rect(rect, img_w, img_h); }
+    let (iw, ih) = (img_w as f32, img_h as f32);
+    let cx = (rect[0] + rect[2]) / 2.0 * iw;
+    let cy = (rect[1] + rect[3]) / 2.0 * ih;
+    let mut w_px = (rect[2] - rect[0]) * iw;
+    let mut h_px = (rect[3] - rect[1]) * ih;
+    if drive_width { h_px = w_px / ratio_wh; } else { w_px = h_px * ratio_wh; }
+    if w_px > iw { w_px = iw; h_px = w_px / ratio_wh; }
+    if h_px > ih { h_px = ih; w_px = h_px * ratio_wh; }
+    let out = [(cx - w_px / 2.0) / iw, (cy - h_px / 2.0) / ih,
+               (cx + w_px / 2.0) / iw, (cy + h_px / 2.0) / ih];
+    crop_clamp_rect(crop_shift_inside(out), img_w, img_h)
+}
+
+/// Rotate Crop Rectangle: turn the rectangle 90 degrees about its
+/// centre by swapping its pixel width and height (an 8x10
+/// rectangle becomes 10x8), scaling down only if the swapped
+/// rectangle no longer fits inside the photo.
+fn crop_rotate_rect(rect: CropRectF, img_w: u32, img_h: u32) -> CropRectF {
+    if img_w == 0 || img_h == 0 { return rect; }
+    let (iw, ih) = (img_w as f32, img_h as f32);
+    let cx = (rect[0] + rect[2]) / 2.0 * iw;
+    let cy = (rect[1] + rect[3]) / 2.0 * ih;
+    let mut w_px = (rect[3] - rect[1]) * ih;
+    let mut h_px = (rect[2] - rect[0]) * iw;
+    if w_px > iw { let s = iw / w_px; w_px *= s; h_px *= s; }
+    if h_px > ih { let s = ih / h_px; w_px *= s; h_px *= s; }
+    let out = [(cx - w_px / 2.0) / iw, (cy - h_px / 2.0) / ih,
+               (cx + w_px / 2.0) / iw, (cy + h_px / 2.0) / ih];
+    crop_clamp_rect(crop_shift_inside(out), img_w, img_h)
+}
+
+/// Pixel box (x, y, width, height) of a fraction rectangle,
+/// clamped inside an `img_w`x`img_h` photo with at least 1 px.
+fn crop_pixels(rect: CropRectF, img_w: u32, img_h: u32) -> (u32, u32, u32, u32) {
+    let w = img_w.max(1) as f32;
+    let h = img_h.max(1) as f32;
+    let x0 = (rect[0].clamp(0.0, 1.0) * w).floor() as u32;
+    let y0 = (rect[1].clamp(0.0, 1.0) * h).floor() as u32;
+    let x1 = ((rect[2].clamp(0.0, 1.0) * w).ceil() as u32).max(x0 + 1).min(img_w.max(1));
+    let y1 = ((rect[3].clamp(0.0, 1.0) * h).ceil() as u32).max(y0 + 1).min(img_h.max(1));
+    (x0.min(img_w.max(1) - 1), y0.min(img_h.max(1) - 1), (x1 - x0).max(1), (y1 - y0).max(1))
+}
+
+/// Crop a decoded photo to a fraction rectangle.
+fn apply_crop_frac(img: &image::DynamicImage, rect: CropRectF) -> image::DynamicImage {
+    let (x, y, w, h) = crop_pixels(rect, img.width(), img.height());
+    img.crop_imm(x, y, w, h)
+}
+
+/// File an accepted crop is saved to, beside its source:
+/// `photo.jpg` becomes `photo-crop.jpg`. A source that already
+/// ends in `-crop` (a previous crop result) keeps its name, so
+/// re-cropping a `*-crop.*` photo overwrites that same file
+/// instead of stacking `-crop-crop` suffixes.
+fn crop_output_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = if stem.to_ascii_lowercase().ends_with("-crop") {
+        stem
+    } else {
+        format!("{stem}-crop")
+    };
+    let mut name = stem;
+    if let Some(ext) = path.extension() {
+        name.push('.');
+        name.push_str(&ext.to_string_lossy());
+    }
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+/// Guide lines for a display helper inside screen rect `r`
+/// (the Golden Spiral is a curve, drawn from
+/// `crop_golden_spiral_points` instead).
+fn crop_helper_segments(helper: CropHelper, r: egui::Rect) -> Vec<(egui::Pos2, egui::Pos2)> {
+    let v = |f: f32| egui::pos2(r.left() + f * r.width(), r.top());
+    let vb = |f: f32| egui::pos2(r.left() + f * r.width(), r.bottom());
+    let hl = |f: f32| egui::pos2(r.left(), r.top() + f * r.height());
+    let hr = |f: f32| egui::pos2(r.right(), r.top() + f * r.height());
+    match helper {
+        CropHelper::RuleOfThirds => vec![
+            (v(1.0 / 3.0), vb(1.0 / 3.0)), (v(2.0 / 3.0), vb(2.0 / 3.0)),
+            (hl(1.0 / 3.0), hr(1.0 / 3.0)), (hl(2.0 / 3.0), hr(2.0 / 3.0)),
+        ],
+        CropHelper::GoldenRatio => {
+            // Phi divisions: guide lines at 1/phi^2 (~0.382) and
+            // 1/phi (~0.618) along each axis.
+            let phi = 1.618_033_988_75f32;
+            let a = 1.0 / phi; let b = 1.0 / (phi * phi);
+            vec![
+                (v(a), vb(a)), (v(b), vb(b)),
+                (hl(a), hr(a)), (hl(b), hr(b)),
+            ]
+        }
+        CropHelper::Diagonal => {
+            // Four lines at true 45 degrees (in screen pixels, so
+            // the angle stays 45 degrees whatever the box shape),
+            // one inward from each corner, stopping at the far
+            // edge they meet first. On the person's red capture
+            // (about 3:2) the top-left line ends on the bottom
+            // edge about two-thirds across, and they cross to
+            // leave a diamond around the centre.
+            let t = r.width().min(r.height());
+            vec![
+                (r.left_top(), egui::pos2(r.left() + t, r.top() + t)),
+                (r.right_top(), egui::pos2(r.right() - t, r.top() + t)),
+                (egui::pos2(r.left(), r.bottom()), egui::pos2(r.left() + t, r.bottom() - t)),
+                (r.right_bottom(), egui::pos2(r.right() - t, r.bottom() - t)),
+            ]
+        }
+        CropHelper::Triangle => {
+            // The pictured helper (green capture): the main
+            // diagonal from bottom-left to top-right, plus a line
+            // from each of the other two corners perpendicular to
+            // that diagonal (perpendicular in screen pixels, feet
+            // found by projecting the corners onto the diagonal).
+            // The feet sit at H^2/(W^2+H^2) and W^2/(W^2+H^2)
+            // along the diagonal, about 0.31 / 0.69 in the capture.
+            let bl = egui::pos2(r.left(), r.bottom());
+            let tr = egui::pos2(r.right(), r.top());
+            let d = tr - bl;
+            let denom = d.x * d.x + d.y * d.y;
+            if denom <= 0.0 {
+                return Vec::new();
+            }
+            let foot = |p: egui::Pos2| bl + d * ((p - bl).dot(d) / denom);
+            let tl = r.left_top();
+            let br = r.right_bottom();
+            vec![
+                (bl, tr),
+                (tl, foot(tl)),
+                (br, foot(br)),
+            ]
+        }
+        CropHelper::Grid10 => {
+            let mut out = Vec::with_capacity(18);
+            for i in 1..10 {
+                let f = i as f32 / 10.0;
+                out.push((v(f), vb(f)));
+                out.push((hl(f), hr(f)));
+            }
+            out
+        }
+        CropHelper::GoldenSpiral => Vec::new(),
+    }
+}
+
+/// Points of the Golden Spiral guide inside screen rect `r`,
+/// as in the person's blue captures (shown at three box ratios:
+/// about 3:2, square-ish and wide). The spiral is the classic
+/// golden-rectangle construction: in a canonical rectangle
+/// `phi` wide by 1 high, cut off successive squares (side 1,
+/// 1/phi, 1/phi^2, ... rotating left, top, right, bottom) and
+/// draw a quarter arc in each, centred on the square corner the
+/// spiral arrives at. The result starts at the bottom-left
+/// corner, touches the top edge at 1/phi across, the right edge
+/// 1/phi down, the bottom edge about 0.764 across, and winds in
+/// to a small curl in the lower-right area. That canonical
+/// spiral is then stretched to fill whatever box it is drawn in
+/// (the captures at different ratios have identical points in
+/// box fractions), so at any box shape it keeps the same
+/// fractions. Arcs are drawn while their square is still at
+/// least about 0.04 of the canonical height (the seventh arc,
+/// side ~0.056); the exact stopping point of the innermost curl
+/// is the one detail the captures cannot settle closer than
+/// that, as the editor handles sit on the box edges there.
+fn crop_golden_spiral_points(r: egui::Rect) -> Vec<egui::Pos2> {
+    if r.width() <= 0.0 || r.height() <= 0.0 {
+        return Vec::new();
+    }
+    let phi = 1.618_033_988_75f32;
+    let to_screen = |cx: f32, cy: f32| {
+        egui::pos2(
+            r.left() + (cx / phi) * r.width(),
+            r.top() + cy * r.height(),
+        )
+    };
+    // Remaining canonical rectangle (x, y, width, height).
+    let (mut rx, mut ry, mut rw, mut rh) = (0.0f32, 0.0f32, phi, 1.0f32);
+    let mut pts: Vec<egui::Pos2> = Vec::new();
+    // Arc k starts at angle PI + k*PI/2 (west point of the first
+    // arc, at the bottom-left corner) and sweeps a quarter turn.
+    for k in 0..16usize {
+        let side = rw.min(rh);
+        if side < 0.04 {
+            break;
+        }
+        // Square placement rotates left, top, right, bottom; the
+        // arc centre is the square corner the spiral reaches:
+        // left -> its SE corner, top -> SW, right -> NW,
+        // bottom -> NE.
+        let (sx, sy, centre) = match k % 4 {
+            0 => (rx, ry, (rx + side, ry + side)),
+            1 => (rx, ry, (rx, ry + side)),
+            2 => (rx + rw - side, ry, (rx + rw - side, ry)),
+            _ => (rx, ry + rh - side, (rx + side, ry + rh - side)),
+        };
+        let _ = (sx, sy);
+        let start = std::f32::consts::PI + k as f32 * std::f32::consts::FRAC_PI_2;
+        let steps = 40usize;
+        for i in 0..=steps {
+            let theta = start + (i as f32 / steps as f32) * std::f32::consts::FRAC_PI_2;
+            pts.push(to_screen(
+                centre.0 + side * theta.cos(),
+                centre.1 + side * theta.sin(),
+            ));
+        }
+        match k % 4 {
+            0 => { rx += side; rw -= side; }
+            1 => { ry += side; rh -= side; }
+            2 => { rw -= side; }
+            _ => { rh -= side; }
+        }
+    }
+    pts
+}
+
 // ---------- Windows default image viewer ----------
 // "Assign File Open default": register this program (the current
 // exe) as the opening app for the common picture extensions, the
@@ -3902,6 +4271,14 @@ struct ImageApp {
     slideshow: bool,
     slideshow_last: Instant,
     view_cache: HashMap<PathBuf, TextureHandle>,
+    // Crop tool (single-image View): the active crop rectangle
+    // for one photo (None = not cropping), the ratio last
+    // applied with Accept (for the Last Applied ratio choice),
+    // and screenshot staging (--crop-demo opens View cropping).
+    crop: Option<CropState>,
+    crop_last_ratio: Option<CropRatio>,
+    crop_demo: bool,
+    crop_demo_helper: Option<CropHelper>,
     // map / timeline — real OpenStreetMap slippy tiles: integer tile
     // zoom, the lat/lon shown at the map centre (None = fit the folder's
     // GPS points the first time the map is shown), tile textures keyed
@@ -4405,6 +4782,7 @@ impl ImageApp {
             view_scale_pct: 0, view_load_times: HashMap::new(),
             view_press_since: None, view_hold_saved: None, view_hold_pan: Vec2::ZERO,
             slideshow: false, slideshow_last: Instant::now(), view_cache: HashMap::new(),
+            crop: None, crop_last_ratio: None, crop_demo: false, crop_demo_helper: None,
             map_tile_zoom: 15, map_center_ll: None, map_pan: Vec2::ZERO,
             map_tiles: HashMap::new(), tile_in_flight: HashSet::new(), tile_failed: HashSet::new(),
             tile_tx, tile_rx, map_needed_tiles: HashSet::new(), map_wheel_acc: 0.0,
@@ -6277,6 +6655,83 @@ impl ImageApp {
         let title = if horizontal { "Flip horizontally" } else { "Flip vertically" };
         self.start_op_job(OpJob::Flip { queue: targets.clone(), targets, idx: 0, horizontal }, title);
     }
+    /// Start cropping `path` in the big View (Tools > Crop…, the
+    /// View right-click menu, or a gallery right-click). The
+    /// rectangle starts inset from the photo edges, free-form,
+    /// with the Rule of Thirds helper — as in the person's
+    /// pictured tool.
+    fn start_crop(&mut self, path: PathBuf) {
+        self.crop = Some(CropState {
+            path,
+            rect: [0.17, 0.13, 0.83, 0.87],
+            helper: CropHelper::RuleOfThirds,
+            ratio: CropRatio::FreeForm,
+            swapped: false,
+        });
+        self.mode = Mode::View;
+        self.set_status("Crop: drag the rectangle or its handles, then press Accept under the rectangle or double-click inside the rectangle — Clear or Esc exits crop without changing the photo".to_string());
+    }
+    /// Crop... from menus usable outside View: jump to the big
+    /// View on the current photo first, then start cropping it.
+    fn open_crop_current(&mut self) {
+        match self.current_photo().and_then(|i| self.photos.get(i)).map(|p| p.path.clone()) {
+            Some(p) => {
+                if let Some(i) = self.photos.iter().position(|x| x.path == p) { self.open_in_view(i); }
+                self.start_crop(p);
+            }
+            None => self.set_status("Open a photo first, then Crop".to_string()),
+        }
+    }
+    /// Accept (the toolbar's ✓): crop the displayed photo to the
+    /// rectangle and save it to a NEW file beside it,
+    /// `<stem>-crop.<ext>` (see `crop_output_path`), leaving the
+    /// original photo untouched. Cropping an already-cropped
+    /// `*-crop.*` photo overwrites that same `-crop` file instead
+    /// of creating a `-crop-crop` one. The folder then reloads
+    /// with the new file selected, so the View switches straight
+    /// to the cropped photo. The concrete ratio in force becomes
+    /// the Last Applied ratio for the rest of this session.
+    fn crop_accept(&mut self) {
+        let Some(c) = self.crop.take() else { return };
+        if !matches!(c.ratio, CropRatio::FreeForm | CropRatio::LastApplied) {
+            self.crop_last_ratio = Some(c.ratio);
+        }
+        let full = c.rect[0] <= 0.001 && c.rect[1] <= 0.001 && c.rect[2] >= 0.999 && c.rect[3] >= 0.999;
+        if full {
+            self.set_status("Crop cleared — picture unchanged".to_string());
+            return;
+        }
+        match thumbnails::open_image_displayed(&c.path) {
+            Ok(img) => {
+                let cropped = apply_crop_frac(&img, c.rect);
+                let (w, h) = (cropped.width(), cropped.height());
+                let out_path = crop_output_path(&c.path);
+                if save_image_over(&cropped, &out_path) {
+                    self.cache_remove_path(&out_path);
+                    self.view_cache.remove(&out_path);
+                    let saved_name = out_path.file_name().map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| out_path.display().to_string());
+                    self.set_status(format!("Cropped — saved as {} ({}x{} px)", saved_name, w, h));
+                    // Replace the View with the new photo: stay in
+                    // View (a background reload restores this path
+                    // as the selection when its listing lands).
+                    self.mode = Mode::View;
+                    self.reload_keep_selection(vec![out_path]);
+                } else {
+                    self.set_status("Could not write the cropped photo".to_string());
+                }
+            }
+            Err(_) => self.set_status("Could not load this photo to crop it".to_string()),
+        }
+    }
+    /// Clear (the toolbar's Clear button, and Esc): exit the crop
+    /// tool, abandoning the crop rectangle without touching the
+    /// photo (the View stays on the same photo, uncropped).
+    fn crop_clear(&mut self) {
+        if self.crop.take().is_some() {
+            self.set_status("Crop cleared — picture unchanged".to_string());
+        }
+    }
     /// Open Resize on the pictured targets: the viewed/selected
     /// photo for a single resize, the multi-selection for a batch
     /// (the basket when nothing is selected). The targets are
@@ -6951,6 +7406,7 @@ impl ImageApp {
 
     fn open_in_view(&mut self, idx: usize) {
         if self.photos.get(idx).is_none() { return; }
+        self.crop = None;
         self.selected_folders.clear();
         self.selected = vec![idx]; self.focused = Some(idx); self.last_clicked = Some(idx);
         self.mode = Mode::View;
@@ -6977,6 +7433,7 @@ impl ImageApp {
         // Next on the last photo stays on the last.
         let np = (pos + delta).clamp(0, vis.len() as isize - 1) as usize;
         let idx = vis[np];
+        self.crop = None;
         self.selected_folders.clear();
         self.selected = vec![idx]; self.focused = Some(idx); self.last_clicked = Some(idx);
         // Stepping to another photo: Fit Image / Full Size / Fit Width /
@@ -7145,6 +7602,7 @@ impl ImageApp {
                     if ui.button("Rotate Left").clicked() { self.rotate_selected(false); ui.close_menu(); }
                     if ui.button("Flip Horizontally").clicked() { self.flip_selected(true); ui.close_menu(); }
                     if ui.button("Flip Vertically").clicked() { self.flip_selected(false); ui.close_menu(); }
+                    if ui.button("Crop...").clicked() { self.open_crop_current(); ui.close_menu(); }
                     if ui.button("Resize...").clicked() { self.open_resize(); ui.close_menu(); }
                     if ui.button("Convert File Format...").clicked() { self.open_convert(false); ui.close_menu(); }
                     ui.menu_button("Auto Describe", |ui| {
@@ -9089,6 +9547,7 @@ impl ImageApp {
             if ui.button("Rotate Left").clicked() { self.rotate_selected(false); ui.close_menu(); }
             if ui.button("Flip Horizontally").clicked() { self.flip_selected(true); ui.close_menu(); }
             if ui.button("Flip Vertically").clicked() { self.flip_selected(false); ui.close_menu(); }
+            if ui.button("Crop...").clicked() { let p = self.photos.get(idx).map(|ph| ph.path.clone()); ui.close_menu(); if let Some(p) = p { self.open_in_view(idx); self.start_crop(p); } }
             if ui.button("Resize...").clicked() { self.open_resize(); ui.close_menu(); }
             ui.menu_button("Convert File Format", |ui| {
                 // Pictured submenu (attachment 43): Convert... opens
@@ -9255,6 +9714,7 @@ impl ImageApp {
         if ui.button("Rotate Left").clicked() { self.rotate_selected(false); ui.close_menu(); }
         if ui.button("Flip Horizontally").clicked() { self.flip_selected(true); ui.close_menu(); }
         if ui.button("Flip Vertically").clicked() { self.flip_selected(false); ui.close_menu(); }
+        if ui.button("Crop...").clicked() { let p = photo.path.clone(); ui.close_menu(); self.start_crop(p); }
         if ui.button("Resize...").clicked() { self.open_resize(); ui.close_menu(); }
         ui.menu_button("Convert File Format", |ui| {
             if ui.button("Convert...    Ctrl+Alt+F").clicked() { self.open_convert(false); ui.close_menu(); }
@@ -9272,6 +9732,236 @@ impl ImageApp {
         if ui.button("Properties...").clicked() { self.show_props = true; ui.close_menu(); }
     }
 
+    /// The crop overlay over the displayed photo (`img_rect` is
+    /// the photo's on-screen rect, `natural` its pixel size):
+    /// handles/body dragging first (so painting uses this
+    /// frame's rectangle), then the dimmed outside, helper
+    /// guides and handles, then the floating toolbar. No-ops
+    /// when no crop is active. The rectangle is always
+    /// axis-aligned — no rotation handle, by the person's rule.
+    /// Double-clicking inside the rectangle accepts and applies
+    /// the crop, like the toolbar's Accept and Enter.
+    fn crop_overlay(&mut self, ui: &mut egui::Ui, ctx: &Context, img_rect: egui::Rect, natural: Vec2) {
+        let Some(crop) = self.crop.clone() else { return };
+        let (iw, ih) = (natural.x.max(1.0) as u32, natural.y.max(1.0) as u32);
+        let last_ratio = self.crop_last_ratio;
+        let to_screen = |r: CropRectF| egui::Rect::from_min_max(
+            egui::pos2(img_rect.left() + r[0] * img_rect.width(), img_rect.top() + r[1] * img_rect.height()),
+            egui::pos2(img_rect.left() + r[2] * img_rect.width(), img_rect.top() + r[3] * img_rect.height()),
+        );
+        let mut rect = crop.rect;
+        let screen0 = to_screen(rect);
+        // Handles: 0 TL, 1 T, 2 TR, 3 R, 4 BR, 5 B, 6 BL, 7 L.
+        let handle_pts: [(usize, egui::Pos2, egui::CursorIcon); 8] = [
+            (0, screen0.left_top(), egui::CursorIcon::ResizeNwSe),
+            (1, egui::pos2(screen0.center().x, screen0.top()), egui::CursorIcon::ResizeVertical),
+            (2, screen0.right_top(), egui::CursorIcon::ResizeNeSw),
+            (3, egui::pos2(screen0.right(), screen0.center().y), egui::CursorIcon::ResizeHorizontal),
+            (4, screen0.right_bottom(), egui::CursorIcon::ResizeNwSe),
+            (5, egui::pos2(screen0.center().x, screen0.bottom()), egui::CursorIcon::ResizeVertical),
+            (6, egui::pos2(screen0.left(), screen0.bottom()), egui::CursorIcon::ResizeNeSw),
+            (7, egui::pos2(screen0.left(), screen0.center().y), egui::CursorIcon::ResizeHorizontal),
+        ];
+        let mut hover_handle = false;
+        let mut accept_on_double_click = false;
+        let mut drag: Option<(usize, Vec2)> = None;
+        for (kind, pt, cursor) in handle_pts {
+            let hr = egui::Rect::from_center_size(pt, Vec2::new(13.0, 13.0));
+            let resp = ui.interact(hr, egui::Id::new(format!("crop_handle_{kind}")), Sense::drag());
+            if resp.hovered() { hover_handle = true; ctx.set_cursor_icon(cursor); }
+            if resp.dragged() { drag = Some((kind, resp.drag_delta())); }
+        }
+        if let Some((kind, delta)) = drag {
+            let dx = delta.x / img_rect.width().max(1.0);
+            let dy = delta.y / img_rect.height().max(1.0);
+            let old_w_px = (rect[2] - rect[0]) * iw as f32;
+            let old_h_px = (rect[3] - rect[1]) * ih as f32;
+            match kind {
+                0 => { rect[0] += dx; rect[1] += dy; }
+                1 => { rect[1] += dy; }
+                2 => { rect[2] += dx; rect[1] += dy; }
+                3 => { rect[2] += dx; }
+                4 => { rect[2] += dx; rect[3] += dy; }
+                5 => { rect[3] += dy; }
+                6 => { rect[0] += dx; rect[3] += dy; }
+                _ => { rect[0] += dx; }
+            }
+            rect = crop_clamp_rect(rect, iw, ih);
+            if let Some(ratio) = crop_ratio_value(crop.ratio, crop.swapped, iw, ih, last_ratio) {
+                let dw = ((rect[2] - rect[0]) * iw as f32 - old_w_px).abs();
+                let dh = ((rect[3] - rect[1]) * ih as f32 - old_h_px).abs();
+                let drive_width = match kind {
+                    3 | 7 => true,
+                    1 | 5 => false,
+                    _ => dw >= dh,
+                };
+                rect = crop_constrain_ratio(rect, iw, ih, ratio, drive_width);
+            }
+        } else if !hover_handle {
+            // Dragging the rectangle body moves it whole.
+            let body = ui.interact(screen0.shrink(2.0), egui::Id::new("crop_body"), Sense::click_and_drag());
+            if body.hovered() { ctx.set_cursor_icon(egui::CursorIcon::Move); }
+            // Double-clicking inside the crop box accepts and
+            // applies the crop, exactly like the toolbar's Accept
+            // (and Enter): the cropped *-crop file is saved and
+            // shown. Applied below, after this frame's rectangle
+            // has been painted, so the latest rect is the one used.
+            if body.double_clicked() { accept_on_double_click = true; }
+            if body.dragged() {
+                let d = body.drag_delta();
+                rect[0] += d.x / img_rect.width().max(1.0);
+                rect[1] += d.y / img_rect.height().max(1.0);
+                rect[2] += d.x / img_rect.width().max(1.0);
+                rect[3] += d.y / img_rect.height().max(1.0);
+                rect = crop_clamp_rect(crop_shift_inside(rect), iw, ih);
+            }
+        }
+        if rect != crop.rect {
+            if let Some(c) = &mut self.crop { c.rect = rect; }
+        }
+        let screen = to_screen(rect);
+        // Dim the part of the photo that will be removed.
+        let dim = Color32::from_rgba_unmultiplied(0, 0, 0, 165);
+        let clipped = ui.painter().with_clip_rect(img_rect);
+        let strips = [
+            egui::Rect::from_min_max(img_rect.min, egui::pos2(img_rect.right(), screen.top())),
+            egui::Rect::from_min_max(egui::pos2(img_rect.left(), screen.bottom()), img_rect.max),
+            egui::Rect::from_min_max(egui::pos2(img_rect.left(), screen.top()), egui::pos2(screen.left(), screen.bottom())),
+            egui::Rect::from_min_max(egui::pos2(screen.right(), screen.top()), egui::pos2(img_rect.right(), screen.bottom())),
+        ];
+        for s in strips {
+            let s = s.intersect(img_rect);
+            if s.width() > 0.0 && s.height() > 0.0 { clipped.rect_filled(s, 0.0, dim); }
+        }
+        // Display helper guides inside the rectangle.
+        let guide = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 185));
+        if crop.helper == CropHelper::GoldenSpiral {
+            let pts = crop_golden_spiral_points(screen);
+            let gp = clipped.with_clip_rect(screen);
+            for w in pts.windows(2) {
+                gp.line_segment([w[0], w[1]], guide);
+            }
+        } else {
+            for (a, b) in crop_helper_segments(crop.helper, screen) {
+                clipped.line_segment([a, b], guide);
+            }
+        }
+        // Rectangle border and handles (axis-aligned only).
+        let painter = ui.painter();
+        painter.rect_stroke(screen.shrink(0.5), 0.0, Stroke::new(1.5_f32, Color32::WHITE));
+        for (kind, pt, _) in handle_pts {
+            let sz = if matches!(kind, 0 | 2 | 4 | 6) { 10.0 } else { 9.0 };
+            let hr = egui::Rect::from_center_size(pt, Vec2::new(sz, sz));
+            painter.rect_filled(hr, 1.0, Color32::WHITE);
+            painter.rect_stroke(hr.shrink(0.5), 1.0, Stroke::new(1.0_f32, Color32::BLACK));
+        }
+        // Centre move grip, as pictured.
+        painter.circle_stroke(screen.center(), 5.0, Stroke::new(1.5_f32, Color32::WHITE));
+        painter.circle_filled(screen.center(), 1.6, Color32::WHITE);
+        // Double-click inside the box: apply the crop now (the
+        // same path as Accept), instead of drawing the toolbar
+        // for a crop that has just ended.
+        if accept_on_double_click {
+            self.crop_accept();
+            return;
+        }
+        self.crop_toolbar(ctx, screen, iw, ih);
+    }
+
+    /// The floating toolbar under the crop rectangle: Accept,
+    /// Clear, Rotate Crop Rectangle, the Display Helper
+    /// dropdown and the Ratio dropdown (the person's list).
+    /// Applied after the bar is drawn so actions can freely
+    /// end or restart the crop.
+    fn crop_toolbar(&mut self, ctx: &Context, crop_screen: egui::Rect, iw: u32, ih: u32) {
+        let Some(crop) = self.crop.clone() else { return };
+        let vp = ctx.input(|i| i.screen_rect);
+        let bar_w = 380.0f32;
+        let bar_h = 38.0f32;
+        let mut pos = egui::pos2(crop_screen.left(), crop_screen.bottom() + 8.0);
+        if pos.y + bar_h > vp.bottom() - 4.0 {
+            pos.y = (crop_screen.top() - bar_h - 8.0).max(vp.top() + 4.0);
+        }
+        pos.x = pos.x.clamp(vp.left() + 4.0, (vp.right() - bar_w - 4.0).max(vp.left() + 4.0));
+        let mut accept = false;
+        let mut clear = false;
+        let mut rotate = false;
+        let mut new_helper: Option<CropHelper> = None;
+        let mut new_ratio: Option<CropRatio> = None;
+        egui::Area::new(egui::Id::new("crop_toolbar"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(38, 38, 41))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(95, 95, 100)))
+                    .rounding(4.0)
+                    .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button(RichText::new("Accept").color(Color32::from_rgb(120, 220, 130)).strong())
+                                .on_hover_text("Accept — save the cropped photo as a new *-crop file and show it (the original is unchanged). Double-clicking inside the crop rectangle does the same")
+                                .clicked() { accept = true; }
+                            if ui.button(RichText::new("Clear").color(TXT))
+                                .on_hover_text("Clear — exit crop, the photo is unchanged")
+                                .clicked() { clear = true; }
+                            if ui.button(RichText::new("⟳").color(TXT).size(16.0))
+                                .on_hover_text("Rotate Crop Rectangle (90°) — a 3x4 rectangle becomes 4x3, 8x10 becomes 10x8")
+                                .clicked() { rotate = true; }
+                            ui.menu_button(RichText::new(format!("{}...", crop.helper.label())).color(TXT), |ui| {
+                                ui.label(RichText::new("Display Helper").color(MUTED).size(11.0));
+                                for h in CropHelper::all() {
+                                    let tick = if h == crop.helper { "• " } else { "  " };
+                                    if ui.button(format!("{tick}{}", h.label())).clicked() {
+                                        new_helper = Some(h);
+                                        ui.close_menu();
+                                    }
+                                }
+                            }).response.on_hover_text("Display Helper — how the guides are drawn inside the rectangle");
+                            ui.menu_button(RichText::new(format!("{}...", crop.ratio.label())).color(TXT), |ui| {
+                                ui.label(RichText::new("Ratio").color(MUTED).size(11.0));
+                                for r in CropRatio::all() {
+                                    let tick = if r == crop.ratio { "• " } else { "  " };
+                                    if ui.button(format!("{tick}{}", r.label())).clicked() {
+                                        new_ratio = Some(r);
+                                        ui.close_menu();
+                                    }
+                                }
+                            }).response.on_hover_text("Ratio — lock the rectangle's width to height");
+                        });
+                    });
+            });
+        if let Some(h) = new_helper {
+            if let Some(c) = &mut self.crop { c.helper = h; }
+        }
+        if rotate {
+            if let Some(c) = &mut self.crop {
+                c.rect = crop_rotate_rect(c.rect, iw, ih);
+                let locked = crop_ratio_value(c.ratio, false, iw, ih, self.crop_last_ratio).is_some();
+                if locked { c.swapped = !c.swapped; }
+            }
+        }
+        if let Some(r) = new_ratio {
+            let last = self.crop_last_ratio;
+            if let Some(c) = &mut self.crop {
+                c.ratio = r;
+                c.swapped = false;
+                if let Some(v) = crop_ratio_value(r, false, iw, ih, last) {
+                    c.rect = crop_fit_ratio(c.rect, iw, ih, v);
+                }
+            }
+            // Last Applied = the last concrete ratio chosen this
+            // session: picking one in this dropdown is enough,
+            // Accept does not have to happen first. Free Form and
+            // Last Applied themselves do not replace it.
+            if !matches!(r, CropRatio::FreeForm | CropRatio::LastApplied) {
+                self.crop_last_ratio = Some(r);
+            }
+        }
+        if accept { self.crop_accept(); }
+        else if clear { self.crop_clear(); }
+    }
+
     // ======================= view mode =======================
     fn view_mode(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         // A stale focus/selection index (e.g. the list was replaced
@@ -9283,13 +9973,33 @@ impl ImageApp {
             return;
         }};
         let photo = self.photos[idx].clone();
+        // Screenshot staging (--crop-demo): start cropping the
+        // photo being shown so the dimmed rectangle and its
+        // floating toolbar can be photographed.
+        if self.crop_demo {
+            self.crop_demo = false;
+            let p = photo.path.clone();
+            self.start_crop(p);
+            if let Some(h) = self.crop_demo_helper.take() {
+                if let Some(c) = &mut self.crop { c.helper = h; }
+            }
+        }
+        // A crop started on another photo (folder switched under
+        // it) does not carry over.
+        if self.crop.as_ref().map(|c| c.path != photo.path).unwrap_or(false) {
+            self.crop = None;
+        }
+        let cropping = self.crop.is_some();
         // Drawing a missed-face box is a mouse drag on this same view:
         // while it is on, the photo must sit completely still — no
         // press-and-hold jump to 100%, no pan, no wheel/double-click/
         // slideshow photo steps (all gated on `drawing_face` below).
         // If a peek were somehow active when drawing starts, cancel it
         // and restore the resting view right away.
-        let drawing_face = self.face_ui.add_face_mode;
+        // Cropping freezes the photo the same way face-drawing
+        // does: no hold-peek, pan, wheel photo steps, double-click
+        // exit or slideshow while the rectangle is being dragged.
+        let drawing_face = self.face_ui.add_face_mode || cropping;
         if drawing_face {
             self.view_press_since = None;
             if let Some((saved_zoom, saved_pan, saved_mode)) = self.view_hold_saved.take() {
@@ -9337,6 +10047,11 @@ impl ImageApp {
             // view_mode (after the caption strip), when the view's
             // own painter borrow has ended.
             face_img_rect = Some(img_rect);
+            // Crop tool overlay: dimmed outside, draggable
+            // rectangle + handles, helper guides, and the
+            // floating toolbar under the rectangle (no-ops unless
+            // a crop is active on this photo).
+            self.crop_overlay(ui, ctx, img_rect, natural);
             // No ‹ › arrows over the photo (the person: they get in
             // the way of viewing a large image). Previous/next are
             // the arrow keys, the mouse wheel, and the right-click
@@ -9435,6 +10150,9 @@ impl ImageApp {
                     egui::pos2(rect.left() + 10.0, rect.bottom() - strip_h - 10.0),
                     egui::pos2(rect.right() - 10.0, rect.bottom() - 10.0),
                 );
+                // Fresh painter (the crop overlay above took
+                // `ui` mutably between the first painter's uses).
+                let painter = ui.painter();
                 painter.rect_filled(strip, 4.0, Color32::from_rgba_unmultiplied(18, 18, 20, 205));
                 let mut y = strip.top() + 8.0;
                 if !badges.is_empty() {
@@ -12848,7 +13566,7 @@ impl ImageApp {
             let steps = [
                 ("1. Gallery (Manage)", "This is the folder view. Double-click a photo (or press Enter) to open it big — Enter or double-click again there returns here. A yellow folder needs two clicks to open: click it once to select it (Delete, Move… and Rename then act on that folder), and double-click to go inside. In the big view, the mouse wheel moves to the next/previous photo; Num + / Num - step zoom through 1%, 2%, 3%, 5%, 7%, 10%, 15%, 20%, 30%, 50%, 70%, 100%, 150%, 200%, 300%, 500%, 700%, 1000%, 2000%, / is full size, Num * fits the image, Alt+Right/Alt+Down fit width/height, Z opens Zoom To, Ctrl+Num / (Zoom Lock) keeps the same % on the next photo and L (Pan Lock) keeps the same pan offset (see the Zoom submenu on the right-click menu). The folder tree on the left ends with This PC listing your drives. In the path bar above the pictures, the › after any folder pops up that folder's subfolders (the drives for This PC), and clicking the empty space right of the last folder turns the bar into a text box where you can type, copy or paste a whole path — Enter opens it, Esc cancels."),
                 ("2. Basket", "Select photos, then press Ctrl+B to put them in the basket at the bottom. Alt+X takes the selection back out. For bulk move, copy, rename and convert of the basket pictures, right-click a basket picture (or use the small menu at the right of the Basket header)."),
-                ("3. Photo tools", "Right-click any photo for Rotate, Flip / Mirror, Resize, Convert format, Duplicate, Delete and Rename. Sorting is in the Sort menu above the grid. In the big view, Delete (Del) asks first: press Enter to delete the photo (the next one takes its place), or Esc to cancel and stay on it."),
+                ("3. Photo tools", "Right-click any photo for Rotate, Flip / Mirror, Crop, Resize, Convert format, Duplicate, Delete and Rename. Crop opens a dimmed rectangle in the big view with Accept / Clear, guide and ratio dropdowns under it. Sorting is in the Sort menu above the grid. In the big view, Delete (Del) asks first: press Enter to delete the photo (the next one takes its place), or Esc to cancel and stay on it."),
                 ("4. Map", "Selected photos (blue pins), basket photos (orange pins) and the rest of the folder (grey) are plotted on real OpenStreetMap tiles at each photo's exact GPS (the first view needs an internet connection; tiles are then cached). Drag to pan, scroll to zoom, click a pin and press Enter to view it."),
                 ("5. Timeline", "The same photos laid out in time order. Drag the slider or press Play to move through them."),
             ];
@@ -13160,7 +13878,10 @@ impl ImageApp {
                 Mode::Map | Mode::Timeline | Mode::People => {
                     if let Some(i) = self.current_photo() { self.open_in_view(i); }
                 }
-                Mode::View => { self.mode = Mode::Manage; }
+                Mode::View => {
+                    if self.crop.is_some() { self.crop_accept(); }
+                    else { self.mode = Mode::Manage; }
+                }
             }
         }
         if escape {
@@ -13168,7 +13889,8 @@ impl ImageApp {
             self.show_resize_options = false; self.show_jpeg_options = false; self.show_resize_png_options = false; self.show_resize_format_generic = false; self.show_choose_props = false; self.show_cache_maintenance = false;
             self.show_convert_jpeg = false; self.show_convert_png = false; self.show_convert_generic = false; self.convert_pending = None;
             self.show_rename = false; self.show_props = false; self.show_delete = false; self.show_zoom_to = false;
-            if self.slideshow { self.slideshow = false; }
+            if self.crop.is_some() { self.crop_clear(); }
+            else if self.slideshow { self.slideshow = false; }
             else if self.mode != Mode::Manage { self.mode = Mode::Manage; }
             if self.fullscreen { self.fullscreen = false; ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false)); }
         }
@@ -14510,6 +15232,11 @@ fn main() -> Result<(), eframe::Error> {
     // --zoom-menu-demo additionally draws the Zoom submenu open
     // beside it, so the rows' shared left column can be checked.
     let mut start_zoom_menu_demo = false;
+    // --crop-demo opens the big View with the crop tool active
+    // (dimmed outside, Rule of Thirds, floating toolbar), so it
+    // can be photographed for checking.
+    let mut start_crop_demo = false;
+    let mut start_crop_helper: Option<CropHelper> = None;
     let mut start_describe_demo = false;
     // --drag-copy-demo / --drag-move-demo stage a folder drag in
     // progress (Ctrl copy / plain move) over the first subfolder, so
@@ -14629,6 +15356,22 @@ fn main() -> Result<(), eframe::Error> {
         } else if args[i] == "--zoom-menu-demo" {
             start_zoom_menu_demo = true;
             initial_mode = Some(Mode::View);
+        } else if args[i] == "--crop-demo" {
+            start_crop_demo = true;
+            initial_mode = Some(Mode::View);
+        } else if args[i].starts_with("--crop-demo-") {
+            // --crop-demo-spiral / -golden / -diagonal / -triangle
+            // / -grid: the crop demo with that Display Helper.
+            start_crop_demo = true;
+            initial_mode = Some(Mode::View);
+            start_crop_helper = Some(match &args[i]["--crop-demo-".len()..] {
+                "spiral" => CropHelper::GoldenSpiral,
+                "golden" => CropHelper::GoldenRatio,
+                "diagonal" => CropHelper::Diagonal,
+                "triangle" => CropHelper::Triangle,
+                "grid" => CropHelper::Grid10,
+                _ => CropHelper::RuleOfThirds,
+            });
         } else if args[i] == "--describe-demo" {
             start_describe_demo = true;
         } else if args[i] == "--drag-copy-demo" {
@@ -14889,6 +15632,7 @@ fn main() -> Result<(), eframe::Error> {
         }
         if start_view_menu_demo { app.view_menu_demo = true; }
         if start_zoom_menu_demo { app.zoom_menu_demo = true; }
+        if start_crop_demo { app.crop_demo = true; app.crop_demo_helper = start_crop_helper; }
         if start_describe_demo {
             // Stage the Auto Describe modal mid-run for a screenshot:
             // no worker, just the progress state it would paint.
@@ -15145,6 +15889,334 @@ mod folder_selection_tests {
 
     fn photo_by_name(app: &ImageApp, name: &str) -> Photo {
         app.photos.iter().find(|p| p.name == name).expect("photo listed").clone()
+    }
+
+    #[test]
+    fn crop_rotate_rect_turns_8x10_into_10x8_about_the_centre() {
+        // 800x1000 photo, a centred 400x500 px (4x5 / "8x10") rect.
+        let r = crop_rotate_rect([0.25, 0.25, 0.75, 0.75], 800, 1000);
+        let expect = [0.1875, 0.30, 0.8125, 0.70];
+        for i in 0..4 { assert!((r[i] - expect[i]).abs() < 1e-6, "rotate90 coord {i}: {} != {}", r[i], expect[i]); }
+        // Rotating again brings the 10x8 rectangle back to 8x10.
+        let back = crop_rotate_rect(r, 800, 1000);
+        for i in 0..4 { assert!((back[i] - [0.25, 0.25, 0.75, 0.75][i]).abs() < 1e-6, "rotate180-back coord {i}"); }
+    }
+
+    #[test]
+    fn crop_ratio_values_cover_the_dropdown_including_swapped_and_last() {
+        let v = |r: CropRatio, swapped: bool, last: Option<CropRatio>| crop_ratio_value(r, swapped, 800, 1000, last).unwrap();
+        assert!((v(CropRatio::Portrait3x4, false, None) - 0.75).abs() < 1e-6);
+        assert!((v(CropRatio::Portrait3x4, true, None) - 4.0 / 3.0).abs() < 1e-6, "rotated 3x4 becomes 4x3");
+        assert!((v(CropRatio::Landscape16x9, false, None) - 16.0 / 9.0).abs() < 1e-6);
+        assert!((v(CropRatio::Portrait2x3, false, None) - 2.0 / 3.0).abs() < 1e-6);
+        assert!((v(CropRatio::Portrait4x5, false, None) - 0.8).abs() < 1e-6);
+        assert!((v(CropRatio::Portrait5x7, false, None) - 5.0 / 7.0).abs() < 1e-6);
+        assert!((v(CropRatio::Square, false, None) - 1.0).abs() < 1e-6);
+        assert!((v(CropRatio::OriginalProportions, false, None) - 0.8).abs() < 1e-6);
+        assert!((v(CropRatio::OriginalProportions, true, None) - 1.25).abs() < 1e-6);
+        assert!(crop_ratio_value(CropRatio::FreeForm, false, 800, 1000, None).is_none());
+        assert!(crop_ratio_value(CropRatio::LastApplied, false, 800, 1000, None).is_none(), "nothing applied yet = free");
+        assert!((v(CropRatio::LastApplied, false, Some(CropRatio::Portrait4x5)) - 0.8).abs() < 1e-6);
+        assert!((v(CropRatio::LastApplied, true, Some(CropRatio::Portrait4x5)) - 1.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crop_fit_and_constrain_keep_the_locked_ratio_inside_the_photo() {
+        let ratio_px = |r: CropRectF, iw: u32, ih: u32| ((r[2] - r[0]) * iw as f32) / ((r[3] - r[1]) * ih as f32);
+        let fitted = crop_fit_ratio([0.1, 0.1, 0.9, 0.9], 1600, 900, 16.0 / 9.0);
+        assert!((ratio_px(fitted, 1600, 900) - 16.0 / 9.0).abs() < 1e-3, "16x9 fit: {:?}", fitted);
+        assert!(fitted.iter().all(|v| *v >= 0.0 && *v <= 1.0));
+        let dragged = crop_constrain_ratio([0.2, 0.2, 0.8, 0.4], 800, 1000, 3.0 / 4.0, true);
+        assert!((ratio_px(dragged, 800, 1000) - 0.75).abs() < 1e-3, "3x4 drag (width drives): {:?}", dragged);
+        let dragged_h = crop_constrain_ratio([0.2, 0.2, 0.8, 0.4], 800, 1000, 3.0 / 4.0, false);
+        assert!((ratio_px(dragged_h, 800, 1000) - 0.75).abs() < 1e-3, "3x4 drag (height drives): {:?}", dragged_h);
+    }
+
+    #[test]
+    fn crop_helpers_draw_the_pictured_guides() {
+        let r = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(300.0, 200.0));
+        assert_eq!(crop_helper_segments(CropHelper::RuleOfThirds, r).len(), 4);
+        let gr = crop_helper_segments(CropHelper::GoldenRatio, r);
+        assert_eq!(gr.len(), 4);
+        // Golden-ratio lines sit at 1/phi^2 and 1/phi along each axis.
+        let xs: Vec<f32> = gr.iter().filter(|(a, b)| a.x == b.x).map(|(a, _)| (a.x - r.left()) / r.width()).collect();
+        assert!(xs.iter().any(|f| (*f - 0.381966).abs() < 1e-4), "golden verticals: {:?}", xs);
+        assert!(xs.iter().any(|f| (*f - 0.618034).abs() < 1e-4));
+        // Diagonal (the person's red capture): four true-45-degree
+        // lines from the corners. In this 300x200 box each line runs
+        // 200px, so the top-left line ends on the bottom edge 2/3
+        // across, and the four cross around a central diamond.
+        let diag = crop_helper_segments(CropHelper::Diagonal, r);
+        assert_eq!(diag.len(), 4);
+        let has_seg = |a: egui::Pos2, b: egui::Pos2| diag.iter().any(|(x, y)| {
+            (*x - a).length() < 0.01 && (*y - b).length() < 0.01
+        });
+        assert!(has_seg(r.left_top(), egui::pos2(r.left() + 200.0, r.bottom())), "TL 45deg: {:?}", diag);
+        assert!(has_seg(r.right_top(), egui::pos2(r.right() - 200.0, r.bottom())), "TR 45deg: {:?}", diag);
+        assert!(has_seg(egui::pos2(r.left(), r.bottom()), egui::pos2(r.left() + 200.0, r.top())), "BL 45deg: {:?}", diag);
+        assert!(has_seg(r.right_bottom(), egui::pos2(r.right() - 200.0, r.top())), "BR 45deg: {:?}", diag);
+        assert_eq!(crop_helper_segments(CropHelper::Grid10, r).len(), 18, "10x10 grid = 9 + 9 lines");
+        // Triangle (the green capture): BL->TR diagonal plus, from
+        // TL and BR, lines perpendicular to it in screen pixels.
+        // Feet at H^2/(W^2+H^2) = 200^2/130000 along the diagonal.
+        let tri = crop_helper_segments(CropHelper::Triangle, r);
+        assert_eq!(tri.len(), 3, "triangle: {:?}", tri);
+        let bl = egui::pos2(r.left(), r.bottom());
+        let tr = egui::pos2(r.right(), r.top());
+        let d = tr - bl;
+        let t1 = 200.0f32 * 200.0 / 130_000.0;
+        let foot1 = bl + d * t1;
+        let foot2 = bl + d * (1.0 - t1);
+        let has_tri = |a: egui::Pos2, b: egui::Pos2| tri.iter().any(|(x, y)| {
+            ((*x - a).length() < 0.01 && (*y - b).length() < 0.01)
+                || ((*x - b).length() < 0.01 && (*y - a).length() < 0.01)
+        });
+        assert!(has_tri(bl, tr), "main diagonal BL-TR: {:?}", tri);
+        assert!(has_tri(r.left_top(), foot1), "TL perpendicular to foot1 {:?}: {:?}", foot1, tri);
+        assert!(has_tri(r.right_bottom(), foot2), "BR perpendicular to foot2 {:?}: {:?}", foot2, tri);
+        // Perpendicular in pixels: (foot - corner) . diagonal == 0.
+        assert!((foot1 - r.left_top()).dot(d).abs() < 0.01);
+        assert!((foot2 - r.right_bottom()).dot(d).abs() < 0.01);
+        // Golden Spiral (the blue captures): starts at the
+        // bottom-left corner, touches the top edge 1/phi across,
+        // the right edge 1/phi down and the bottom edge ~0.764
+        // across, and ends in the small lower-right curl.
+        let spiral = crop_golden_spiral_points(r);
+        assert!(spiral.len() > 100, "spiral is a curve of many points");
+        assert!(spiral.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+        assert!(spiral.iter().all(|p| p.x >= r.left() - 0.01 && p.x <= r.right() + 0.01
+            && p.y >= r.top() - 0.01 && p.y <= r.bottom() + 0.01), "spiral stays in the box");
+        let near = |fx: f32, fy: f32| spiral.iter().any(|p| {
+            ((p.x - r.left()) / r.width() - fx).abs() < 0.01
+                && ((p.y - r.top()) / r.height() - fy).abs() < 0.01
+        });
+        assert!((spiral[0] - r.left_bottom()).length() < 0.01, "spiral starts at bottom-left corner, got {:?}", spiral[0]);
+        assert!(near(0.618034, 0.0), "top touch at 1/phi across");
+        assert!(near(1.0, 0.618034), "right touch at 1/phi down");
+        assert!(near(0.763932, 1.0), "bottom touch ~0.764 across");
+        let last = spiral[spiral.len() - 1];
+        let (lx, ly) = ((last.x - r.left()) / r.width(), (last.y - r.top()) / r.height());
+        assert!((lx - 0.729).abs() < 0.01 && (ly - 0.764).abs() < 0.01,
+            "inner tip in the lower-right curl, got ({lx:.3}, {ly:.3})");
+        // The captures at three box ratios share the same points in
+        // box fractions: stretched, not redrawn per shape.
+        let tall = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 300.0));
+        let spiral_t = crop_golden_spiral_points(tall);
+        assert_eq!(spiral_t.len(), spiral.len());
+        for (a, b) in spiral.iter().zip(spiral_t.iter()) {
+            let (ax, ay) = ((a.x - r.left()) / r.width(), (a.y - r.top()) / r.height());
+            let (bx, by) = ((b.x - tall.left()) / tall.width(), (b.y - tall.top()) / tall.height());
+            assert!((ax - bx).abs() < 1e-4 && (ay - by).abs() < 1e-4,
+                "spiral fractions match at any ratio: ({ax:.4},{ay:.4}) vs ({bx:.4},{by:.4})");
+        }
+    }
+
+    #[test]
+    fn crop_output_path_adds_crop_once() {
+        let in_dir = PathBuf::from("photos").join("image.jpg");
+        assert_eq!(crop_output_path(&in_dir), PathBuf::from("photos").join("image-crop.jpg"));
+        // Already a crop result: the name is kept so re-cropping
+        // overwrites it instead of making image-crop-crop.jpg.
+        let already = PathBuf::from("photos").join("image-crop.jpg");
+        assert_eq!(crop_output_path(&already), already);
+        assert_eq!(crop_output_path(Path::new("image-CROP.JPG")), Path::new("image-CROP.JPG"));
+        assert_eq!(crop_output_path(Path::new("archive.tar.png")), Path::new("archive.tar-crop.png"));
+        assert_eq!(crop_output_path(Path::new("image")), Path::new("image-crop"));
+    }
+
+    #[test]
+    fn crop_accept_writes_the_cropped_photo_and_clear_leaves_it_alone() {
+        let root = temp_root("crop_accept");
+        let path = root.join("a.png");
+        let cropped_path = root.join("a-crop.png");
+        let mut img = image::RgbImage::new(100, 80);
+        for y in 0..80 { for x in 0..100 {
+            img.put_pixel(x, y, if x < 50 { image::Rgb([200, 40, 40]) } else { image::Rgb([40, 40, 200]) });
+        } }
+        image::DynamicImage::ImageRgb8(img).save(&path).unwrap();
+        let db = env::temp_dir().join(format!(
+            "thundercraft-crop-{}-{}.db", std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()));
+        let mut app = ImageApp::new_with_cache_path(Some(root.clone()), None, None, None, db.clone());
+        let idx = app.photos.iter().position(|p| p.name == "a.png").expect("a.png listed");
+        app.selected = vec![idx];
+        app.focused = Some(idx);
+
+        // Clear first: it exits crop and must not touch any file.
+        app.start_crop(path.clone());
+        app.crop.as_mut().unwrap().rect = [0.5, 0.0, 1.0, 1.0];
+        app.crop_clear();
+        assert!(app.crop.is_none(), "Clear exits crop");
+        assert_eq!(app.mode, Mode::View, "Clear stays in the View on the same photo");
+        let kept = image::open(&path).unwrap();
+        assert_eq!((kept.width(), kept.height()), (100, 80), "Clear leaves the photo unchanged");
+        assert!(!cropped_path.exists(), "Clear writes no *-crop file");
+
+        // Accept: the right (blue) half is saved to a NEW
+        // a-crop.png; the original a.png is left untouched and
+        // the View switches to the new photo.
+        app.start_crop(path.clone());
+        {
+            let c = app.crop.as_mut().unwrap();
+            c.rect = [0.5, 0.25, 1.0, 0.75];
+            c.ratio = CropRatio::Portrait3x4;
+        }
+        app.crop_accept();
+        assert!(app.crop.is_none(), "Accept ends the crop");
+        assert_eq!(app.crop_last_ratio, Some(CropRatio::Portrait3x4), "the applied ratio becomes Last Applied");
+        let original = image::open(&path).unwrap();
+        assert_eq!((original.width(), original.height()), (100, 80), "Accept leaves the original photo unchanged");
+        let cropped = image::open(&cropped_path).expect("Accept saves a new a-crop.png");
+        assert_eq!((cropped.width(), cropped.height()), (50, 40), "Accept crops to the rectangle");
+        let px = cropped.to_rgb8().get_pixel(2, 2).0;
+        assert!(px[2] > 150 && px[0] < 100, "the kept region is the blue right half: {:?}", px);
+        assert_eq!(app.mode, Mode::View, "after Accept the View is still showing a photo");
+        let shown = app.current_photo().and_then(|i| app.photos.get(i)).expect("a photo is shown after Accept");
+        assert_eq!(shown.path, cropped_path, "after Accept the View shows the new *-crop photo");
+
+        // Cropping the *-crop photo again overwrites that same
+        // file: no a-crop-crop.png, original still untouched.
+        app.start_crop(cropped_path.clone());
+        {
+            let c = app.crop.as_mut().unwrap();
+            c.rect = [0.0, 0.0, 0.5, 1.0];
+            c.ratio = CropRatio::LastApplied;
+        }
+        app.crop_accept();
+        assert!(app.crop.is_none(), "second Accept ends the crop");
+        assert!(!root.join("a-crop-crop.png").exists(), "re-cropping a *-crop file must not stack suffixes");
+        let recropped = image::open(&cropped_path).unwrap();
+        assert_eq!((recropped.width(), recropped.height()), (25, 40), "re-cropping overwrites the *-crop file");
+        let original = image::open(&path).unwrap();
+        assert_eq!((original.width(), original.height()), (100, 80), "original is still unchanged after the second crop");
+        assert_eq!(app.crop_last_ratio, Some(CropRatio::Portrait3x4), "choosing Last Applied keeps the last chosen ratio");
+        let shown = app.current_photo().and_then(|i| app.photos.get(i)).expect("a photo is shown after the second Accept");
+        assert_eq!(shown.path, cropped_path, "the View still shows the *-crop photo");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn crop_handles_drag_the_rectangle_in_the_real_view() {
+        // End-to-end drag through view_mode: an 800x600 photo
+        // fitted into 500x400 (img rect 500x375 at y=12.5), crop
+        // rect starting at fractions [.17,.13,.83,.87]. Dragging
+        // the bottom-right handle 50px left and ~39px up must
+        // shrink the rectangle (x1: .83 -> .73, y1: .87 -> ~.77)
+        // and the photo itself must not pan.
+        let root = temp_root("crop_drag");
+        image::RgbImage::from_pixel(800, 600, image::Rgb([70, 110, 160]))
+            .save(root.join("a.png")).expect("drag test image");
+        let mut app = ImageApp::new(Some(root.clone()), None, None, None);
+        poll_until_loaded(&mut app);
+        app.face_store = None;
+        let i = app.photos.iter().position(|p| p.name == "a.png").expect("a.png listed");
+        app.open_in_view(i);
+        let path = app.photos[i].path.clone();
+        app.start_crop(path);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let mut frame = |app: &mut ImageApp, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.events = events;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| app.view_mode(ui, ctx));
+            });
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let before = app.crop.as_ref().expect("crop active").rect;
+        assert_eq!(before, [0.17, 0.13, 0.83, 0.87]);
+        // Bottom-right handle on screen: (0.83*500, 12.5+0.87*375).
+        let handle = egui::pos2(415.0, 338.75);
+        let button = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default(),
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(handle)]);
+        frame(&mut app, vec![button(true, handle)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(365.0, 300.0))]);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![button(false, egui::pos2(365.0, 300.0))]);
+        let after = app.crop.as_ref().expect("crop still active").rect;
+        assert!((after[2] - 0.73).abs() < 0.02, "right edge followed the handle: {:?} (was {:?})", after, before);
+        assert!((after[3] - 0.766).abs() < 0.02, "bottom edge followed the handle: {:?}", after);
+        assert!((after[0] - before[0]).abs() < 1e-6 && (after[1] - before[1]).abs() < 1e-6, "top-left stayed put: {:?}", after);
+        assert_eq!(app.view_pan, Vec2::ZERO, "dragging a crop handle panned the photo");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crop_double_click_inside_the_box_applies_the_crop() {
+        // Double-clicking inside the crop rectangle accepts and
+        // applies the crop (the person's rule), exactly like the
+        // toolbar's Accept: a new *-crop file is saved and shown,
+        // the original is left alone, and the view does not fall
+        // back to the folder. A double-click outside the rectangle
+        // does nothing.
+        let root = temp_root("crop_double_click");
+        image::RgbImage::from_pixel(800, 600, image::Rgb([70, 110, 160]))
+            .save(root.join("a.png")).expect("double-click test image");
+        let mut app = ImageApp::new(Some(root.clone()), None, None, None);
+        poll_until_loaded(&mut app);
+        app.face_store = None;
+        let i = app.photos.iter().position(|p| p.name == "a.png").expect("a.png listed");
+        app.open_in_view(i);
+        let path = app.photos[i].path.clone();
+        app.start_crop(path.clone());
+        app.crop.as_mut().unwrap().rect = [0.25, 0.25, 0.75, 0.75];
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let frame = |app: &mut ImageApp, time: f64, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.time = Some(time);
+            input.events = events;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| app.view_mode(ui, ctx));
+            });
+        };
+        let button = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default(),
+        };
+        // 800x600 fitted into 500x400: image rect 500x375 at y=12.5,
+        // so the crop rect [.25,.25,.75,.75] is on screen at
+        // x 125..375, y 106.25..293.75.
+        frame(&mut app, 0.0, vec![]);
+        frame(&mut app, 0.1, vec![]);
+        frame(&mut app, 0.2, vec![]);
+        assert!(app.crop.is_some(), "crop active after settling");
+
+        // Double-click outside the box (in the dimmed top-left):
+        // the crop must stay open and nothing is written.
+        let outside = egui::pos2(30.0, 30.0);
+        frame(&mut app, 0.3, vec![egui::Event::PointerMoved(outside)]);
+        frame(&mut app, 0.4, vec![button(true, outside)]);
+        frame(&mut app, 0.5, vec![button(false, outside)]);
+        frame(&mut app, 0.6, vec![button(true, outside)]);
+        frame(&mut app, 0.7, vec![button(false, outside)]);
+        frame(&mut app, 0.8, vec![]);
+        assert!(app.crop.is_some(), "double-click outside the box must not apply the crop");
+        assert!(!root.join("a-crop.png").exists(), "double-click outside wrote a crop file");
+        assert_eq!(app.mode, Mode::View, "double-click outside left the View while cropping");
+
+        // Double-click inside the box: the crop applies.
+        let inside = egui::pos2(250.0, 200.0);
+        frame(&mut app, 1.6, vec![egui::Event::PointerMoved(inside)]);
+        frame(&mut app, 1.7, vec![button(true, inside)]);
+        frame(&mut app, 1.8, vec![button(false, inside)]);
+        frame(&mut app, 1.9, vec![button(true, inside)]);
+        frame(&mut app, 2.0, vec![button(false, inside)]);
+        assert!(app.crop.is_none(), "double-click inside the box applied and ended the crop");
+        assert_eq!(app.mode, Mode::View, "applying the crop by double-click stays in the View, not the folder");
+        let cropped = image::open(root.join("a-crop.png")).expect("double-click inside saves a *-crop file");
+        assert_eq!((cropped.width(), cropped.height()), (400, 300), "the saved crop is the rectangle");
+        let original = image::open(&path).unwrap();
+        assert_eq!((original.width(), original.height()), (800, 600), "the original photo is unchanged");
+        let shown = app.current_photo().and_then(|i| app.photos.get(i)).expect("a photo is shown after applying");
+        assert_eq!(shown.path, root.join("a-crop.png"), "the View shows the new *-crop photo");
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Poll a background folder load to completion (the way update
