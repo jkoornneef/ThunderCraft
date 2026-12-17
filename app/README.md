@@ -14,6 +14,10 @@ not placeholders:
   that photo.
 - **Timeline** lays the same photos out in chronological order;
   drag the slider or press Play to move through them.
+- Right-clicking a photo, a folder, or a basket picture in
+  **Manage** offers **Copy As Path** (as in the big view): the
+  full quoted path(s) go to the clipboard as plain text, ready
+  to paste anywhere.
 - In **Manage**, opening a different folder always starts at the
   top of that folder's list; reloading the same folder (after a
   rename, delete or edit) keeps your scroll place.
@@ -23,7 +27,11 @@ not placeholders:
 **Tools → Crop…**, or right-click a photo → **Crop…**, opens the
 crop tool on the photo in the big view: the part that will be
 removed is dimmed, and the rectangle can be dragged by its body
-or resized by its edges and corners. The rectangle is always
+or resized by its edges and corners. Pressing and dragging in
+the dimmed area outside the rectangle starts a brand-new box
+anchored at the press point (a plain click outside leaves the
+box alone); the new box then moves and resizes like any other.
+The rectangle is always
 square to the photo — there is no rotate handle. The floating
 toolbar under the rectangle has **Accept** (saves the cropped
 photo as a new `*-crop.*` file beside the original — the
@@ -43,6 +51,37 @@ each of the other two corners, Grid 10x10) and a **Ratio** dropdown
 Original Proportions, 16x9, 2x3, 3x4, 4x5, 5x7, Square).
 Pressing Enter accepts, like Accept — and so does double-clicking
 inside the crop rectangle.
+
+## Straighten (in the big view)
+
+**Tools → Straighten…**, or right-click a photo → **Straighten…**,
+opens the straighten tool on the photo in the big view: a line
+with a square handle at each end. Drag the line onto the horizon
+(or drag either handle), or drag the line by its middle to move
+it whole. The floating bar under the photo has **Apply** (saves
+the straightened photo as a new `*-straighten.*` file beside the
+original — the original is unchanged, and straightening an
+already-straightened `*-straighten.*` photo simply overwrites
+it — then shows the new photo in the big view), **Cancel**
+(exits without touching the photo; Esc does the same), a **Mode**
+dropdown (**Horizontal** levels the line, **Vertical** makes it
+upright for a wall or vertical surface, **Auto** levels anything
+within 45° of horizontal and uprights anything steeper), a
+**Crop image** tick-box, and an **Angle** number. Pressing Enter
+applies, like Apply — and so does double-clicking the line
+itself (within a few pixels of it).
+
+**Crop image** ticked trims the empty corners the turn leaves
+behind: the result is the largest rectangle with the turned
+photo's proportions that has no blank edges (a 300×200 photo
+turned 35° becomes 178×118, and turned 45° becomes the tall
+112×168 — at 45° and beyond the proportions transpose, and at
+90° the photo is simply on its side). Unticked fills the new corners with
+white and keeps the whole turned photo (300×200 at 45° becomes
+354×354). **Angle** shows the rotation that will be applied,
+clockwise positive: when the photo was taken at a known tilt,
+type the angle there (sign flipped) instead of dragging the
+line — the line re-aims to match.
 
 ## The three switches at the top
 

@@ -681,6 +681,12 @@ struct CropState {
     /// True after Rotate Crop Rectangle flipped a locked ratio
     /// (a 3x4 rectangle becomes 4x3, 8x10 becomes 10x8, ...).
     swapped: bool,
+    /// Anchor point (fractions of the photo) of a drag that
+    /// started OUTSIDE the rectangle and is drawing a brand-new
+    /// box from there, while that drag is in progress. Latched
+    /// at the press point so the box keeps growing from the
+    /// corner where the person pressed, however far they move.
+    drag_anchor: Option<[f32; 2]>,
 }
 
 /// Effective width/height ratio for a ratio choice on a photo of
@@ -798,6 +804,41 @@ fn crop_pixels(rect: CropRectF, img_w: u32, img_h: u32) -> (u32, u32, u32, u32) 
     (x0.min(img_w.max(1) - 1), y0.min(img_h.max(1) - 1), (x1 - x0).max(1), (y1 - y0).max(1))
 }
 
+/// The rectangle spanned by a drag from a press point outside
+/// the old box (`anchor`, fractions of the photo) to the current
+/// pointer (`point`, fractions, clamped inside the photo): the
+/// press point stays a corner of the new box, whichever way the
+/// person drags (down-right, up-left, ...). With a ratio locked
+/// the dominant side drives and the other side follows, still
+/// anchored at the press corner and clamped to the photo edge
+/// in the drag direction. A plain click (no real drag) never
+/// reaches here — the old box stays exactly as it was.
+fn crop_rect_from_anchor(anchor: [f32; 2], point: [f32; 2], img_w: u32, img_h: u32, ratio_wh: Option<f32>) -> CropRectF {
+    let (iw, ih) = (img_w.max(1) as f32, img_h.max(1) as f32);
+    let ax = anchor[0].clamp(0.0, 1.0);
+    let ay = anchor[1].clamp(0.0, 1.0);
+    let px = point[0].clamp(0.0, 1.0);
+    let py = point[1].clamp(0.0, 1.0);
+    let right = px >= ax;
+    let down = py >= ay;
+    let mut w_px = (px - ax).abs() * iw;
+    let mut h_px = (py - ay).abs() * ih;
+    if let Some(r) = ratio_wh.filter(|r| *r > 0.0) {
+        // The side the person dragged further (for the locked
+        // shape) drives; the other follows the ratio.
+        if w_px / r > h_px { h_px = w_px / r; } else { w_px = h_px * r; }
+        let max_w = if right { (1.0 - ax) * iw } else { ax * iw };
+        let max_h = if down { (1.0 - ay) * ih } else { ay * ih };
+        if w_px > max_w { w_px = max_w; h_px = w_px / r; }
+        if h_px > max_h { h_px = max_h; w_px = h_px * r; }
+        if w_px > max_w { w_px = max_w; h_px = w_px / r; }
+        if h_px > max_h { h_px = max_h; w_px = h_px * r; }
+    }
+    let x0 = if right { ax } else { ax - w_px / iw };
+    let y0 = if down { ay } else { ay - h_px / ih };
+    crop_clamp_rect([x0, y0, x0 + w_px / iw, y0 + h_px / ih], img_w, img_h)
+}
+
 /// Crop a decoded photo to a fraction rectangle.
 fn apply_crop_frac(img: &image::DynamicImage, rect: CropRectF) -> image::DynamicImage {
     let (x, y, w, h) = crop_pixels(rect, img.width(), img.height());
@@ -825,6 +866,333 @@ fn crop_output_path(path: &Path) -> PathBuf {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
         _ => PathBuf::from(name),
     }
+}
+
+// ---------- Straighten tool (single-image View) ----------
+// A draggable two-handle line over the photo: the person drags
+// it onto the horizon (Horizontal mode, as in their sample
+// pictures) or onto a vertical surface edge (Vertical mode), and
+// the tilt of the line becomes the rotation that levels it.
+// Auto picks whichever of horizontal/vertical the line is
+// closer to: 0-45 degrees from horizontal straightens to
+// horizontal, 45-90 (and on through 90-135) to vertical. The
+// floating bar under the photo mirrors the crop bar: Apply,
+// Cancel, a Mode dropdown, a Crop image tick-box and an Angle
+// number. Double-clicking the line (within a small tolerance)
+// applies, like Apply and Enter. "Crop image" ticked removes
+// the empty corners (a smaller photo, no white edges); unticked
+// fills the new corners with white (a larger photo).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StraightenMode { Horizontal, Vertical, Auto }
+impl StraightenMode {
+    fn label(self) -> &'static str {
+        match self {
+            StraightenMode::Horizontal => "Horizontal",
+            StraightenMode::Vertical => "Vertical",
+            StraightenMode::Auto => "Auto",
+        }
+    }
+    fn all() -> [StraightenMode; 3] {
+        [StraightenMode::Horizontal, StraightenMode::Vertical, StraightenMode::Auto]
+    }
+}
+
+/// The straighten line: its two ends as fractions of the photo
+/// ([x, y] each 0..=1), the mode it is read in, and whether
+/// "Crop image" is ticked. `line_grabbed` latches a whole-line
+/// drag that started on the line (see `straighten_line_drag_step`)
+/// so a fast drag keeps following the pointer instead of losing
+/// the line as soon as the pointer outruns it by a few pixels.
+#[derive(Clone)]
+struct StraightenState {
+    path: PathBuf,
+    p1: [f32; 2],
+    p2: [f32; 2],
+    mode: StraightenMode,
+    crop_image: bool,
+    line_grabbed: bool,
+}
+
+/// Where the straighten line starts for a mode: across the
+/// lower part of the photo for a horizon (the person's samples
+/// sit on the horizon, about five-eighths down), down the
+/// middle for a vertical surface.
+fn straighten_default_points(mode: StraightenMode) -> ([f32; 2], [f32; 2]) {
+    match mode {
+        StraightenMode::Vertical => ([0.5, 0.05], [0.5, 0.95]),
+        _ => ([0.05, 0.62], [0.95, 0.62]),
+    }
+}
+
+/// The line's own angle in degrees, measured clockwise from
+/// horizontal in photo pixels (screen y grows downwards), as an
+/// undirected line in 0..180: a horizon sloping down to the
+/// right is a small positive angle, a wall edge is near 90.
+fn straighten_line_deg(p1: [f32; 2], p2: [f32; 2], iw: u32, ih: u32) -> f32 {
+    let dx = (p2[0] - p1[0]) * iw.max(1) as f32;
+    let dy = (p2[1] - p1[1]) * ih.max(1) as f32;
+    if dx == 0.0 && dy == 0.0 { return 0.0; }
+    let deg = dy.atan2(dx).to_degrees();
+    let m = deg % 180.0;
+    if m < 0.0 { m + 180.0 } else { m }
+}
+
+/// Which target a mode glasses the line through: with Auto the
+/// line's deviation decides — within 45 degrees of horizontal
+/// (0-45, and 135-180 which is -45-0 the other way) it levels
+/// to horizontal, anything steeper (45-90 and 90-135) to
+/// vertical.
+fn straighten_effective_mode(psi: f32, mode: StraightenMode) -> StraightenMode {
+    match mode {
+        StraightenMode::Auto => {
+            let horiz_dev = ((psi + 90.0) % 180.0) - 90.0;
+            if horiz_dev.abs() <= 45.0 { StraightenMode::Horizontal } else { StraightenMode::Vertical }
+        }
+        other => other,
+    }
+}
+
+/// The rotation (degrees, clockwise positive as seen on screen)
+/// that makes a line at `psi` degrees horizontal (target 0) or
+/// vertical (target 90) under `mode`. A horizon sloping down
+/// to the right by 4 degrees (psi = 4) needs a -4 degree
+/// (counter-clockwise) turn in Horizontal mode.
+fn straighten_correction_deg(psi: f32, mode: StraightenMode) -> f32 {
+    let horiz_dev = ((psi + 90.0) % 180.0) - 90.0;
+    let vert_dev = psi - 90.0;
+    match straighten_effective_mode(psi, mode) {
+        StraightenMode::Horizontal => -horiz_dev,
+        StraightenMode::Vertical => -vert_dev,
+        StraightenMode::Auto => unreachable!("Auto resolves to Horizontal or Vertical"),
+    }
+}
+
+/// The correction the state's current line calls for on a
+/// photo of `iw`x`ih` pixels.
+fn straighten_state_correction(s: &StraightenState, iw: u32, ih: u32) -> f32 {
+    straighten_correction_deg(straighten_line_deg(s.p1, s.p2, iw, ih), s.mode)
+}
+
+/// Fold a rotation angle to 0..=90 degrees: the size of a
+/// rotated photo repeats every 90 degrees, so 135 degrees
+/// rotates into the same box as 45.
+fn straighten_fold_deg(corr: f32) -> f32 {
+    let mut a = corr.abs() % 180.0;
+    if a > 90.0 { a = 180.0 - a; }
+    a
+}
+
+/// Output size of a straightened `w`x`h` photo rotated by
+/// `corr` degrees clockwise. Filling (`crop_image` off) gives
+/// the bounding box of the turned photo: a 300x200 photo at 45
+/// degrees becomes 354x354 (300*cos45 + 200*sin45, rounded up).
+///
+/// Cropping gives the largest rectangle with a fixed aspect
+/// ratio that fits inside the turned photo with no empty
+/// corners, matching the PaintShop Pro sizes in the person's
+/// three test pictures (300x200 straight, then turned with
+/// crop): at 35 degrees the result is 178x118 with the photo's
+/// own (landscape) proportions, and at 45 degrees it is
+/// 112x168 — tall, with the proportions transposed. The
+/// continuous sizes are 178.6x119.1 at 35 degrees and
+/// 113.1x169.7 at 45 degrees, rounded down to even pixels in
+/// both PaintShop files (178x118 and 112x168). So the aspect
+/// follows the turned photo: below 45 degrees the photo's own
+/// proportions, at or above 45 degrees the transposed ones
+/// (the two areas are exactly equal at 45 degrees, and above
+/// 45 the transposed rectangle is the larger fit — at 90
+/// degrees it is simply the photo turned on its side). A
+/// quarter turn either way is lossless, so 0 and 90 degrees
+/// keep the exact (or exactly swapped) size.
+fn straighten_output_size(w: u32, h: u32, corr: f32, crop_image: bool) -> (u32, u32) {
+    let (w, h) = (w.max(1), h.max(1));
+    let folded = straighten_fold_deg(corr);
+    let a = folded.to_radians();
+    let (c, s) = (a.cos(), a.sin());
+    if !crop_image {
+        let ow = ((w as f32 * c + h as f32 * s).ceil() as u32).max(1);
+        let oh = ((w as f32 * s + h as f32 * c).ceil() as u32).max(1);
+        return (ow, oh);
+    }
+    if folded == 0.0 { return (w, h); }
+    if folded == 90.0 { return (h, w); }
+    // Inscribed rectangle keeping aspect ratio r: its corners
+    // must satisfy W*c + H*s <= w and W*s + H*c <= h with
+    // W = r*H, so H is capped by both. r is the photo's own
+    // aspect below 45 degrees and the transposed aspect at or
+    // above it (44.99 so a typed/dragged exact 45, recomputed
+    // through the line's endpoints, still counts as 45).
+    let r = if folded >= 44.99 {
+        h as f32 / w as f32
+    } else {
+        w as f32 / h as f32
+    };
+    let h_max = (w as f32 / (r * c + s)).min(h as f32 / (r * s + c));
+    // PaintShop's two cropped files are even on both sides;
+    // rounding down to even pixels reproduces 178x118 at
+    // 35 degrees and 112x168 at 45 degrees exactly.
+    let even_floor = |x: f32| -> u32 { ((x.floor() as u32) & !1).max(1) };
+    (even_floor(r * h_max), even_floor(h_max))
+}
+
+/// Bilinear sample of an RGBA image at fractional pixel
+/// coordinates already clamped inside it.
+fn straighten_sample(img: &image::RgbaImage, x: f32, y: f32) -> image::Rgba<u8> {
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let x = x.clamp(0.0, (w - 1.0).max(0.0));
+    let y = y.clamp(0.0, (h - 1.0).max(0.0));
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(img.width() - 1);
+    let y1 = (y0 + 1).min(img.height() - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let at = |xx: u32, yy: u32| img.get_pixel(xx, yy).0;
+    let (p00, p10, p01, p11) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+    let mut out = [0u8; 4];
+    for i in 0..4 {
+        let v = (p00[i] as f32 * (1.0 - fx) + p10[i] as f32 * fx) * (1.0 - fy)
+            + (p01[i] as f32 * (1.0 - fx) + p11[i] as f32 * fx) * fy;
+        out[i] = v.round().clamp(0.0, 255.0) as u8;
+    }
+    image::Rgba(out)
+}
+
+/// Rotate a photo by `corr` degrees clockwise (as seen on
+/// screen), about its centre. Filling produces the bounding
+/// box with white corners; cropping produces the largest
+/// same-aspect rectangle with no empty corners (edge pixels
+/// are stretched the fraction of a pixel to the exact edge,
+/// so no white fringe creeps in). A zero turn is a copy.
+fn apply_straighten(img: &image::DynamicImage, corr: f32, crop_image: bool) -> image::DynamicImage {
+    let corr = ((corr % 360.0) + 360.0) % 360.0;
+    if corr == 0.0 { return img.clone(); }
+    let src = img.to_rgba8();
+    let (sw, sh) = (src.width(), src.height());
+    let (ow, oh) = straighten_output_size(sw, sh, corr, crop_image);
+    let a = corr.to_radians();
+    let (c, s) = (a.cos(), a.sin());
+    // Forward turn (clockwise on screen, y down):
+    //   (x', y') = (c*x - s*y, s*x + c*y)
+    // so the source point for an output pixel is its inverse:
+    //   (x, y) = (c*x' + s*y', -s*x' + c*y')
+    let (scx, scy) = ((sw as f32 - 1.0) / 2.0, (sh as f32 - 1.0) / 2.0);
+    let (ocx, ocy) = ((ow as f32 - 1.0) / 2.0, (oh as f32 - 1.0) / 2.0);
+    let white = image::Rgba([255, 255, 255, 255]);
+    let mut out = image::RgbaImage::new(ow, oh);
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let dx = ox as f32 - ocx;
+            let dy = oy as f32 - ocy;
+            let sx = c * dx + s * dy + scx;
+            let sy = -s * dx + c * dy + scy;
+            let inside = sx >= 0.0 && sy >= 0.0 && sx <= sw as f32 - 1.0 && sy <= sh as f32 - 1.0;
+            if inside || crop_image {
+                out.put_pixel(ox, oy, straighten_sample(&src, sx, sy));
+            } else {
+                out.put_pixel(ox, oy, white);
+            }
+        }
+    }
+    image::DynamicImage::ImageRgba8(out)
+}
+
+/// File an accepted straighten is saved to, beside its source:
+/// `photo.jpg` becomes `photo-straighten.jpg`. A source that
+/// already ends in `-straighten` keeps its name, so
+/// re-straightening a `*-straighten.*` photo overwrites that
+/// same file instead of stacking suffixes.
+fn straighten_output_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let stem = if stem.to_ascii_lowercase().ends_with("-straighten") {
+        stem
+    } else {
+        format!("{stem}-straighten")
+    };
+    let mut name = stem;
+    if let Some(ext) = path.extension() {
+        name.push('.');
+        name.push_str(&ext.to_string_lossy());
+    }
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+/// Distance from a screen point to a line segment, in screen
+/// pixels (the tolerance double-clicking the straighten line
+/// and grabbing it to move it are measured with).
+fn straighten_point_segment_dist(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.x * ab.x + ab.y * ab.y;
+    if len2 <= 0.0 { return (p - a).length(); }
+    let t = (((p - a).x * ab.x + (p - a).y * ab.y) / len2).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
+/// One frame of the whole-line drag decision. Returns
+/// `(move_the_line_this_frame, grabbed_for_the_next_frame)`.
+///
+/// A drag is *grabbed* when the button goes down on the line
+/// body within tolerance of the line (`grabbed_near_line` is
+/// measured at where the button went down, not where the
+/// pointer is now), and once grabbed it stays grabbed until
+/// the button is released — however far or fast the pointer
+/// moves. The old code re-tested the pointer against the
+/// line every frame, so a fast move jumped more than the
+/// tolerance in one frame, the move was skipped, and every
+/// later frame was further still: the line lost its grip and
+/// no longer followed. A drag that starts inside the line's
+/// band and reaches the line while dragged also grabs (the
+/// previous behaviour for a slow start).
+fn straighten_line_drag_step(
+    was_grabbed: bool,
+    down_on_line_body: bool,
+    grabbed_near_line: bool,
+    dragged: bool,
+    near_now: bool,
+    primary_down: bool,
+) -> (bool, bool) {
+    if !primary_down { return (false, false); }
+    let grabbed = was_grabbed
+        || (down_on_line_body && grabbed_near_line)
+        || (dragged && near_now);
+    (dragged && grabbed, grabbed)
+}
+
+/// Re-aim the straighten line at the angle a typed correction
+/// calls for, keeping its centre and length: the line ends up
+/// at (target - correction), so straightening by that
+/// correction levels it exactly.
+fn straighten_reaim(s: &mut StraightenState, corr: f32, iw: u32, ih: u32) {
+    let psi_now = straighten_line_deg(s.p1, s.p2, iw, ih);
+    let target = match straighten_effective_mode(psi_now, s.mode) {
+        StraightenMode::Vertical => 90.0,
+        _ => 0.0,
+    };
+    let want = (target - corr).to_radians();
+    let (iwf, ihf) = (iw.max(1) as f32, ih.max(1) as f32);
+    let dx_px = (s.p2[0] - s.p1[0]) * iwf;
+    let dy_px = (s.p2[1] - s.p1[1]) * ihf;
+    let len = (dx_px * dx_px + dy_px * dy_px).sqrt().max(1.0);
+    let cx = (s.p1[0] + s.p2[0]) / 2.0;
+    let cy = (s.p1[1] + s.p2[1]) / 2.0;
+    let mut hx = want.cos() * len / 2.0 / iwf;
+    let mut hy = want.sin() * len / 2.0 / ihf;
+    // Shorten the line (same centre, same angle) rather than
+    // clamping an end at the photo edge: clamping one axis
+    // bends a steep typed angle (a 45-degree line on a
+    // landscape photo reads back about 42 degrees) and Apply
+    // then turns by the bent angle, not the typed one.
+    let mut scale = 1.0f32;
+    if hx.abs() > 0.0 { scale = scale.min(cx / hx.abs()).min((1.0 - cx) / hx.abs()); }
+    if hy.abs() > 0.0 { scale = scale.min(cy / hy.abs()).min((1.0 - cy) / hy.abs()); }
+    let scale = scale.clamp(0.0, 1.0);
+    hx *= scale;
+    hy *= scale;
+    s.p1 = [(cx - hx).clamp(0.0, 1.0), (cy - hy).clamp(0.0, 1.0)];
+    s.p2 = [(cx + hx).clamp(0.0, 1.0), (cy + hy).clamp(0.0, 1.0)];
 }
 
 /// Guide lines for a display helper inside screen rect `r`
@@ -4279,6 +4647,13 @@ struct ImageApp {
     crop_last_ratio: Option<CropRatio>,
     crop_demo: bool,
     crop_demo_helper: Option<CropHelper>,
+    // Straighten tool (single-image View): the active two-handle
+    // line for one photo (None = not straightening), and
+    // screenshot staging (--straighten-demo opens View with the
+    // line on a synthetic tilted horizon).
+    straighten: Option<StraightenState>,
+    straighten_demo: bool,
+    straighten_demo_mode: StraightenMode,
     // map / timeline — real OpenStreetMap slippy tiles: integer tile
     // zoom, the lat/lon shown at the map centre (None = fit the folder's
     // GPS points the first time the map is shown), tile textures keyed
@@ -4445,6 +4820,10 @@ struct ImageApp {
     /// Screenshot staging only (--view-menu-demo): draw the big
     /// View's right-click menu open so it can be photographed.
     view_menu_demo: bool,
+    /// Screenshot staging only (--manage-menu-demo): draw the
+    /// folder view's photo-tile right-click menu open so it can
+    /// be photographed.
+    manage_menu_demo: bool,
     /// Screenshot staging only (--zoom-menu-demo): also draw the
     /// Zoom submenu open beside it, so its rows can be checked for
     /// a single shared left-hand column.
@@ -4783,6 +5162,7 @@ impl ImageApp {
             view_press_since: None, view_hold_saved: None, view_hold_pan: Vec2::ZERO,
             slideshow: false, slideshow_last: Instant::now(), view_cache: HashMap::new(),
             crop: None, crop_last_ratio: None, crop_demo: false, crop_demo_helper: None,
+            straighten: None, straighten_demo: false, straighten_demo_mode: StraightenMode::Horizontal,
             map_tile_zoom: 15, map_center_ll: None, map_pan: Vec2::ZERO,
             map_tiles: HashMap::new(), tile_in_flight: HashSet::new(), tile_failed: HashSet::new(),
             tile_tx, tile_rx, map_needed_tiles: HashSet::new(), map_wheel_acc: 0.0,
@@ -4816,7 +5196,7 @@ impl ImageApp {
             basket_open: true, walkthrough_open: false,
             walkthrough_step: 0, fullscreen: false, clip_paths: Vec::new(), clip_cut: false, clip_key_prev: [false; 3],
             dragging_paths: None, drop_targets: Vec::new(), right_drag: None,
-            drop_menu: None, drop_menu_rect: None, blank_menu_demo: false, view_menu_demo: false, zoom_menu_demo: false, drag_demo_copy: None,
+            drop_menu: None, drop_menu_rect: None, blank_menu_demo: false, view_menu_demo: false, manage_menu_demo: false, zoom_menu_demo: false, drag_demo_copy: None,
             back_stack: Vec::new(), fwd_stack: Vec::new(),
             screenshot_path, frames: 0, screenshot_requested: false,
             folder_load_tx, folder_load_rx, folder_load_gen: 0,
@@ -6661,15 +7041,17 @@ impl ImageApp {
     /// with the Rule of Thirds helper — as in the person's
     /// pictured tool.
     fn start_crop(&mut self, path: PathBuf) {
+        self.straighten = None;
         self.crop = Some(CropState {
             path,
             rect: [0.17, 0.13, 0.83, 0.87],
             helper: CropHelper::RuleOfThirds,
             ratio: CropRatio::FreeForm,
             swapped: false,
+            drag_anchor: None,
         });
         self.mode = Mode::View;
-        self.set_status("Crop: drag the rectangle or its handles, then press Accept under the rectangle or double-click inside the rectangle — Clear or Esc exits crop without changing the photo".to_string());
+        self.set_status("Crop: drag the rectangle or its handles — or press and drag in the dimmed area outside it to start a new box anchored there — then press Accept under the rectangle or double-click inside the rectangle — Clear or Esc exits crop without changing the photo".to_string());
     }
     /// Crop... from menus usable outside View: jump to the big
     /// View on the current photo first, then start cropping it.
@@ -6730,6 +7112,82 @@ impl ImageApp {
     fn crop_clear(&mut self) {
         if self.crop.take().is_some() {
             self.set_status("Crop cleared — picture unchanged".to_string());
+        }
+    }
+    /// Start straightening `path` in the big View (Tools >
+    /// Straighten…, the View right-click menu, or a gallery
+    /// right-click): a horizontal line across the lower photo,
+    /// ready to drag onto the horizon, "Crop image" ticked.
+    fn start_straighten(&mut self, path: PathBuf) {
+        self.crop = None;
+        let (p1, p2) = straighten_default_points(StraightenMode::Horizontal);
+        self.straighten = Some(StraightenState {
+            path,
+            p1,
+            p2,
+            mode: StraightenMode::Horizontal,
+            crop_image: true,
+            line_grabbed: false,
+        });
+        self.mode = Mode::View;
+        self.set_status("Straighten: drag the line onto the horizon (or a vertical edge), then Apply, press Enter, or double-click the line — Cancel or Esc leaves the photo unchanged".to_string());
+    }
+    /// Straighten... from menus usable outside View: jump to
+    /// the big View on the current photo first.
+    fn open_straighten_current(&mut self) {
+        match self.current_photo().and_then(|i| self.photos.get(i)).map(|p| p.path.clone()) {
+            Some(p) => {
+                if let Some(i) = self.photos.iter().position(|x| x.path == p) { self.open_in_view(i); }
+                self.start_straighten(p);
+            }
+            None => self.set_status("Open a photo first, then Straighten".to_string()),
+        }
+    }
+    /// Apply (the bar's Apply, Enter, and double-clicking the
+    /// line): rotate the displayed photo by the line's
+    /// correction and save it to a NEW file beside it,
+    /// `<stem>-straighten.<ext>`, leaving the original photo
+    /// untouched. With "Crop image" ticked the empty corners
+    /// are trimmed away; unticked they are filled white. The
+    /// folder then reloads with the new file selected, so the
+    /// View switches straight to the straightened photo.
+    fn straighten_apply(&mut self) {
+        let Some(s) = self.straighten.take() else { return };
+        match thumbnails::open_image_displayed(&s.path) {
+            Ok(img) => {
+                let corr = straighten_state_correction(&s, img.width(), img.height());
+                if corr.abs() < 0.01 {
+                    self.set_status("Straighten: the line is already level — picture unchanged".to_string());
+                    self.mode = Mode::View;
+                    return;
+                }
+                let out = apply_straighten(&img, corr, s.crop_image);
+                let (w, h) = (out.width(), out.height());
+                let out_path = straighten_output_path(&s.path);
+                if save_image_over(&out, &out_path) {
+                    self.cache_remove_path(&out_path);
+                    self.view_cache.remove(&out_path);
+                    let saved_name = out_path.file_name().map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| out_path.display().to_string());
+                    let how = if s.crop_image { "cropped" } else { "white corners filled" };
+                    self.set_status(format!(
+                        "Straightened (rotated {:.1}° clockwise, {}) — saved as {} ({}x{} px)",
+                        corr, how, saved_name, w, h));
+                    self.mode = Mode::View;
+                    self.reload_keep_selection(vec![out_path]);
+                } else {
+                    self.set_status("Could not write the straightened photo".to_string());
+                }
+            }
+            Err(_) => self.set_status("Could not load this photo to straighten it".to_string()),
+        }
+    }
+    /// Cancel (the bar's Cancel button, and Esc): exit the
+    /// straighten tool, abandoning the line without touching
+    /// the photo (the View stays on the same photo).
+    fn straighten_cancel(&mut self) {
+        if self.straighten.take().is_some() {
+            self.set_status("Straighten cancelled — picture unchanged".to_string());
         }
     }
     /// Open Resize on the pictured targets: the viewed/selected
@@ -7169,7 +7627,8 @@ impl ImageApp {
         self.clip_paths = paths;
         self.clip_cut = cut;
     }
-    /// "Copy As Path" (the big View's right-click menu): the full
+    /// "Copy As Path" (the big View's and the folder view's
+    /// right-click menus): the full
     /// path(s) as plain text on the clipboard, the Windows 11 File
     /// Explorer way — each path in double quotes, ready to paste
     /// into a document, a chat or a command line. This is text,
@@ -7180,6 +7639,15 @@ impl ImageApp {
         if targets.is_empty() {
             targets = self.current_photo().and_then(|i| self.photos.get(i)).map(|p| vec![p.path.clone()]).unwrap_or_default();
         }
+        self.copy_paths_as_path(ctx, targets);
+    }
+
+    /// "Copy As Path" for an explicit set of items (the folder
+    /// view's photo/folder/basket menus, where the item the menu
+    /// belongs to may not be the current selection): the full
+    /// paths as quoted plain text on the clipboard, announced in
+    /// the status bar.
+    fn copy_paths_as_path(&mut self, ctx: &Context, targets: Vec<PathBuf>) {
         if targets.is_empty() {
             self.set_status("No photo to copy the path of yet".to_string());
             return;
@@ -7603,6 +8071,7 @@ impl ImageApp {
                     if ui.button("Flip Horizontally").clicked() { self.flip_selected(true); ui.close_menu(); }
                     if ui.button("Flip Vertically").clicked() { self.flip_selected(false); ui.close_menu(); }
                     if ui.button("Crop...").clicked() { self.open_crop_current(); ui.close_menu(); }
+                    if ui.button("Straighten...").clicked() { self.open_straighten_current(); ui.close_menu(); }
                     if ui.button("Resize...").clicked() { self.open_resize(); ui.close_menu(); }
                     if ui.button("Convert File Format...").clicked() { self.open_convert(false); ui.close_menu(); }
                     ui.menu_button("Auto Describe", |ui| {
@@ -8337,6 +8806,7 @@ impl ImageApp {
                                         ui.close_menu();
                                     }
                                     if ui.button("Remove from Basket    Alt+X").clicked() { self.basket.retain(|p| p != &path_c); ui.close_menu(); }
+                                    if ui.button("Copy As Path").clicked() { let p = path_c.clone(); self.copy_paths_as_path(ui.ctx(), vec![p]); ui.close_menu(); }
                                     ui.separator();
                                     if ui.button("Move Basket Pictures...").clicked() { let t = self.basket_target_paths(); self.move_to_folder(t); ui.close_menu(); }
                                     if ui.button("Copy Basket Pictures...").clicked() { let t = self.basket_target_paths(); self.copy_to_folder(t); ui.close_menu(); }
@@ -9454,6 +9924,7 @@ impl ImageApp {
             ui.separator();
             if ui.button("Cut    Ctrl+X").clicked() { self.set_file_clipboard(vec![path.clone()], true); ui.close_menu(); }
             if ui.button("Copy    Ctrl+C").clicked() { self.set_file_clipboard(vec![path.clone()], false); ui.close_menu(); }
+            if ui.button("Copy As Path").clicked() { let p = path.clone(); self.copy_paths_as_path(ui.ctx(), vec![p]); ui.close_menu(); }
             if ui.button("Paste    Ctrl+V").clicked() { self.paste_into(Some(path.clone())); ui.close_menu(); }
             if ui.button("Duplicate").clicked() { self.duplicate_paths(vec![path.clone()]); ui.close_menu(); }
             ui.separator();
@@ -9529,7 +10000,24 @@ impl ImageApp {
             self.focused = Some(idx);
             self.last_clicked = Some(idx);
         }
-        resp.context_menu(|ui| {
+        resp.context_menu(|ui| self.photo_tile_context_menu(ui, idx));
+        if self.manage_menu_demo && idx == 0 {
+            // Screenshot staging (--manage-menu-demo): the same
+            // menu, drawn open over the first tile so the folder
+            // view's menu can be photographed for checking.
+            let pos = resp.rect.min + Vec2::new(30.0, 40.0);
+            egui::Area::new(egui::Id::new("manage_menu_demo")).fixed_pos(pos).show(ui.ctx(), |ui| {
+                ui.set_width(260.0);
+                egui::Frame::popup(ui.style()).show(ui, |ui| self.photo_tile_context_menu(ui, idx));
+            });
+        }
+    }
+
+    /// The folder view's (Manage) right-click menu for a photo
+    /// tile — the same entries as the big View's menu, including
+    /// Copy As Path (the person's report: it showed in View but
+    /// was missing here).
+    fn photo_tile_context_menu(&mut self, ui: &mut egui::Ui, idx: usize) {
             if !self.selected.contains(&idx) { self.selected_folders.clear(); self.selected = vec![idx]; self.focused = Some(idx); }
             let name = self.photos.get(idx).map(|p| p.name.clone()).unwrap_or_default();
             ui.label(RichText::new(name).strong().color(TXT));
@@ -9548,6 +10036,7 @@ impl ImageApp {
             if ui.button("Flip Horizontally").clicked() { self.flip_selected(true); ui.close_menu(); }
             if ui.button("Flip Vertically").clicked() { self.flip_selected(false); ui.close_menu(); }
             if ui.button("Crop...").clicked() { let p = self.photos.get(idx).map(|ph| ph.path.clone()); ui.close_menu(); if let Some(p) = p { self.open_in_view(idx); self.start_crop(p); } }
+            if ui.button("Straighten...").clicked() { let p = self.photos.get(idx).map(|ph| ph.path.clone()); ui.close_menu(); if let Some(p) = p { self.open_in_view(idx); self.start_straighten(p); } }
             if ui.button("Resize...").clicked() { self.open_resize(); ui.close_menu(); }
             ui.menu_button("Convert File Format", |ui| {
                 // Pictured submenu (attachment 43): Convert... opens
@@ -9568,9 +10057,9 @@ impl ImageApp {
             if ui.button("Copy to Folder...    Alt+C").clicked() { let t = self.target_paths(); self.copy_to_folder(t); ui.close_menu(); }
             if ui.button("Move to Folder...    Alt+M").clicked() { let t = self.target_paths(); self.move_to_folder(t); ui.close_menu(); }
             if ui.button("Open Containing Folder").clicked() { self.open_containing(); ui.close_menu(); }
+            if ui.button("Copy As Path").clicked() { self.copy_as_path(ui.ctx()); ui.close_menu(); }
             if ui.button("Properties...    Alt+Enter").clicked() { self.show_props = true; ui.close_menu(); }
             if ui.button("Show on Map").clicked() { self.mode = Mode::Map; ui.close_menu(); }
-        });
     }
 
     fn group_key(&self, p: &Photo) -> String {
@@ -9715,6 +10204,7 @@ impl ImageApp {
         if ui.button("Flip Horizontally").clicked() { self.flip_selected(true); ui.close_menu(); }
         if ui.button("Flip Vertically").clicked() { self.flip_selected(false); ui.close_menu(); }
         if ui.button("Crop...").clicked() { let p = photo.path.clone(); ui.close_menu(); self.start_crop(p); }
+        if ui.button("Straighten...").clicked() { let p = photo.path.clone(); ui.close_menu(); self.start_straighten(p); }
         if ui.button("Resize...").clicked() { self.open_resize(); ui.close_menu(); }
         ui.menu_button("Convert File Format", |ui| {
             if ui.button("Convert...    Ctrl+Alt+F").clicked() { self.open_convert(false); ui.close_menu(); }
@@ -9739,6 +10229,8 @@ impl ImageApp {
     /// guides and handles, then the floating toolbar. No-ops
     /// when no crop is active. The rectangle is always
     /// axis-aligned — no rotation handle, by the person's rule.
+    /// Pressing and dragging in the dimmed area outside the
+    /// rectangle starts a new box anchored at the press point.
     /// Double-clicking inside the rectangle accepts and applies
     /// the crop, like the toolbar's Accept and Enter.
     fn crop_overlay(&mut self, ui: &mut egui::Ui, ctx: &Context, img_rect: egui::Rect, natural: Vec2) {
@@ -9751,6 +10243,14 @@ impl ImageApp {
         );
         let mut rect = crop.rect;
         let screen0 = to_screen(rect);
+        // The dimmed area outside the box, created FIRST (hence
+        // lowest): pressing and dragging here starts a brand-new
+        // crop box anchored at the press point. The handles and
+        // the body, created after it, are on top and keep their
+        // drags when the press lands on them. A plain click here
+        // (press and release, no real drag) leaves the box alone.
+        let outside = ui.interact(img_rect, egui::Id::new("crop_outside"), Sense::click_and_drag());
+        let mut anchor_next = crop.drag_anchor;
         // Handles: 0 TL, 1 T, 2 TR, 3 R, 4 BR, 5 B, 6 BL, 7 L.
         let handle_pts: [(usize, egui::Pos2, egui::CursorIcon); 8] = [
             (0, screen0.left_top(), egui::CursorIcon::ResizeNwSe),
@@ -9771,7 +10271,13 @@ impl ImageApp {
             if resp.hovered() { hover_handle = true; ctx.set_cursor_icon(cursor); }
             if resp.dragged() { drag = Some((kind, resp.drag_delta())); }
         }
+        if !ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary)) {
+            // Released (or never pressed): no outside drag is in
+            // progress, whatever widget the pointer now hovers.
+            anchor_next = None;
+        }
         if let Some((kind, delta)) = drag {
+            anchor_next = None;
             let dx = delta.x / img_rect.width().max(1.0);
             let dy = delta.y / img_rect.height().max(1.0);
             let old_w_px = (rect[2] - rect[0]) * iw as f32;
@@ -9815,9 +10321,45 @@ impl ImageApp {
                 rect[3] += d.y / img_rect.height().max(1.0);
                 rect = crop_clamp_rect(crop_shift_inside(rect), iw, ih);
             }
+            // Pressing and dragging OUTSIDE the box (in the dimmed
+            // area) starts a brand-new box anchored at the press
+            // point: the old rectangle is replaced by the box
+            // spanned from that corner to the pointer. It only
+            // starts once the pointer has really moved (a plain
+            // click outside — and double-clicking outside —
+            // leaves the old box untouched), and the anchor stays
+            // latched for the whole drag. Afterwards the new box
+            // moves and resizes like any other (body/handles).
+            let body_active = body.is_pointer_button_down_on();
+            if body_active { anchor_next = None; }
+            if outside.hovered() && !body.hovered() { ctx.set_cursor_icon(egui::CursorIcon::Crosshair); }
+            let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+            if !primary_down {
+                anchor_next = None;
+            } else if !body_active && outside.is_pointer_button_down_on() {
+                let press = ctx.input(|i| i.pointer.press_origin());
+                let here = ctx.input(|i| i.pointer.interact_pos());
+                let to_frac = |p: egui::Pos2| [
+                    ((p.x - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.0, 1.0),
+                    ((p.y - img_rect.top()) / img_rect.height().max(1.0)).clamp(0.0, 1.0),
+                ];
+                let anchor = match (crop.drag_anchor, press) {
+                    (Some(a), _) => Some(a),
+                    (None, Some(p)) if !screen0.expand(2.0).contains(p) => match here {
+                        Some(h) if (h - p).length() > 4.0 => Some(to_frac(p)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let (Some(a), Some(h)) = (anchor, here) {
+                    anchor_next = Some(a);
+                    rect = crop_rect_from_anchor(a, to_frac(h), iw, ih,
+                        crop_ratio_value(crop.ratio, crop.swapped, iw, ih, last_ratio));
+                }
+            }
         }
-        if rect != crop.rect {
-            if let Some(c) = &mut self.crop { c.rect = rect; }
+        if rect != crop.rect || anchor_next != crop.drag_anchor {
+            if let Some(c) = &mut self.crop { c.rect = rect; c.drag_anchor = anchor_next; }
         }
         let screen = to_screen(rect);
         // Dim the part of the photo that will be removed.
@@ -9962,6 +10504,228 @@ impl ImageApp {
         else if clear { self.crop_clear(); }
     }
 
+    /// The straighten overlay over the displayed photo
+    /// (`img_rect` is the photo's on-screen rect, `natural` its
+    /// pixel size): a black line with a white halo and a square
+    /// handle at each end, as in the person's horizon samples.
+    /// Dragging a handle moves that end; dragging the line
+    /// itself (grabbed within a few pixels of it) moves it
+    /// whole, latched from the press point so a fast drag
+    /// keeps following the pointer until the button is
+    /// released. Double-clicking the line — again, within that
+    /// tolerance — applies, like the bar's Apply and Enter.
+    /// No-ops when no straighten is active.
+    fn straighten_overlay(&mut self, ui: &mut egui::Ui, ctx: &Context, img_rect: egui::Rect, natural: Vec2) {
+        let Some(state) = self.straighten.clone() else { return };
+        let (iw, ih) = (natural.x.max(1.0) as u32, natural.y.max(1.0) as u32);
+        let to_screen = |p: [f32; 2]| egui::pos2(
+            img_rect.left() + p[0] * img_rect.width(),
+            img_rect.top() + p[1] * img_rect.height());
+        let mut p1 = state.p1;
+        let mut p2 = state.p2;
+        let (a0, b0) = (to_screen(p1), to_screen(p2));
+        // The line body first, then the handles on top of it:
+        // a band around the segment (its bounding box grown a
+        // little) so the line can be grabbed anywhere along its
+        // length, but the grab only counts within tolerance of
+        // the line itself. Created before the handles so the
+        // handles (created later, hence on top) still hover and
+        // drag at the line's ends.
+        let band = egui::Rect::from_min_max(
+            egui::pos2(a0.x.min(b0.x), a0.y.min(b0.y)),
+            egui::pos2(a0.x.max(b0.x), a0.y.max(b0.y))).expand(9.0).intersect(img_rect);
+        let body = if band.width() > 0.0 && band.height() > 0.0 {
+            Some(ui.interact(band, egui::Id::new("straighten_line"), Sense::click_and_drag()))
+        } else { None };
+        let mut hover_handle = false;
+        let mut handle_drag: Option<(usize, Vec2)> = None;
+        for (kind, pt) in [(0usize, a0), (1usize, b0)] {
+            let hr = egui::Rect::from_center_size(pt, Vec2::new(15.0, 15.0));
+            let resp = ui.interact(hr, egui::Id::new(format!("straighten_handle_{kind}")), Sense::drag());
+            if resp.hovered() { hover_handle = true; ctx.set_cursor_icon(egui::CursorIcon::Move); }
+            if resp.dragged() { handle_drag = Some((kind, resp.drag_delta())); }
+        }
+        let mut apply_on_double_click = false;
+        let mut line_grabbed = state.line_grabbed;
+        if let Some((kind, delta)) = handle_drag {
+            line_grabbed = false;
+            let d = [delta.x / img_rect.width().max(1.0), delta.y / img_rect.height().max(1.0)];
+            if kind == 0 {
+                p1 = [(p1[0] + d[0]).clamp(0.0, 1.0), (p1[1] + d[1]).clamp(0.0, 1.0)];
+            } else {
+                p2 = [(p2[0] + d[0]).clamp(0.0, 1.0), (p2[1] + d[1]).clamp(0.0, 1.0)];
+            }
+        } else if line_grabbed || !hover_handle {
+            // Whole-line drag. The grab is latched when the
+            // button goes down within tolerance of the line
+            // (measured at the press point, so a first fast
+            // move cannot outrun it) and stays latched until
+            // the button is released: the line then follows
+            // every frame's drag delta however far the pointer
+            // is from where it started, instead of losing its
+            // grip the moment a fast move leaves the pointer
+            // more than the tolerance from the unmoved line.
+            // A grabbed line also keeps priority over a handle
+            // the pointer passes over mid-drag.
+            if let Some(body) = &body {
+                let near_now = ctx.input(|i| i.pointer.interact_pos())
+                    .map(|pos| straighten_point_segment_dist(pos, a0, b0) <= 12.0)
+                    .unwrap_or(false);
+                if near_now || line_grabbed { ctx.set_cursor_icon(egui::CursorIcon::Move); }
+                if body.double_clicked() && near_now { apply_on_double_click = true; }
+                let grabbed_near = ctx.input(|i| i.pointer.press_origin())
+                    .map(|pos| straighten_point_segment_dist(pos, a0, b0) <= 12.0)
+                    .unwrap_or(false);
+                let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+                let (move_line, grabbed) = straighten_line_drag_step(
+                    line_grabbed,
+                    body.is_pointer_button_down_on(),
+                    grabbed_near,
+                    body.dragged(),
+                    near_now,
+                    primary_down,
+                );
+                line_grabbed = grabbed;
+                if move_line {
+                    let d = body.drag_delta();
+                    let dx = d.x / img_rect.width().max(1.0);
+                    let dy = d.y / img_rect.height().max(1.0);
+                    p1 = [(p1[0] + dx).clamp(0.0, 1.0), (p1[1] + dy).clamp(0.0, 1.0)];
+                    p2 = [(p2[0] + dx).clamp(0.0, 1.0), (p2[1] + dy).clamp(0.0, 1.0)];
+                }
+            } else {
+                line_grabbed = false;
+            }
+        }
+        if p1 != state.p1 || p2 != state.p2 || line_grabbed != state.line_grabbed {
+            if let Some(s) = &mut self.straighten {
+                s.p1 = p1;
+                s.p2 = p2;
+                s.line_grabbed = line_grabbed;
+            }
+        }
+        // Paint: white halo under a thin black line (visible on
+        // bright sky and dark sea alike), square handles, and
+        // the small centre grip, as pictured.
+        let painter = ui.painter();
+        let (a, b) = (to_screen(p1), to_screen(p2));
+        painter.line_segment([a, b], Stroke::new(3.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 180)));
+        painter.line_segment([a, b], Stroke::new(1.5_f32, Color32::BLACK));
+        for (kind, pt) in [(0usize, a), (1usize, b)] {
+            let hr = egui::Rect::from_center_size(pt, Vec2::new(11.0, 11.0));
+            let fill = if kind == 1 { Color32::from_rgb(210, 232, 255) } else { Color32::WHITE };
+            painter.rect_filled(hr, 1.0, fill);
+            painter.rect_stroke(hr.shrink(0.5), 1.0, Stroke::new(1.0_f32, Color32::BLACK));
+        }
+        let mid = egui::pos2((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+        painter.circle_stroke(mid, 5.0, Stroke::new(1.5_f32, Color32::WHITE));
+        painter.circle_filled(mid, 1.6, Color32::WHITE);
+        painter.circle_stroke(mid, 5.0, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 160)));
+        // Double-clicking the line applies now (the same path
+        // as Apply), instead of drawing the bar for a tool that
+        // has just ended.
+        if apply_on_double_click {
+            self.straighten_apply();
+            return;
+        }
+        self.straighten_toolbar(ctx, img_rect, iw, ih);
+    }
+
+    /// The floating straighten bar under the photo, like the
+    /// crop bar: Apply, Cancel, the Mode dropdown (Horizontal /
+    /// Vertical / Auto), the Crop image tick-box and the Angle
+    /// number (the rotation that will be applied, clockwise
+    /// positive; typing there re-aims the line). Applied after
+    /// the bar is drawn so actions can freely end the tool.
+    fn straighten_toolbar(&mut self, ctx: &Context, img_rect: egui::Rect, iw: u32, ih: u32) {
+        let Some(state) = self.straighten.clone() else { return };
+        let vp = ctx.input(|i| i.screen_rect);
+        let bar_w = 560.0f32;
+        let bar_h = 38.0f32;
+        let mut pos = egui::pos2(img_rect.center().x - bar_w / 2.0, img_rect.bottom() + 8.0);
+        if pos.y + bar_h > vp.bottom() - 4.0 {
+            pos.y = (img_rect.top() - bar_h - 8.0).max(vp.top() + 4.0);
+        }
+        pos.x = pos.x.clamp(vp.left() + 4.0, (vp.right() - bar_w - 4.0).max(vp.left() + 4.0));
+        let mut apply = false;
+        let mut cancel = false;
+        let mut crop_image = state.crop_image;
+        let mut new_mode: Option<StraightenMode> = None;
+        let mut angle = straighten_state_correction(&state, iw, ih);
+        let mut angle_changed = false;
+        egui::Area::new(egui::Id::new("straighten_toolbar"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(38, 38, 41))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(95, 95, 100)))
+                    .rounding(4.0)
+                    .inner_margin(egui::Margin::symmetric(6.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button(RichText::new("Apply").color(Color32::from_rgb(120, 220, 130)).strong())
+                                .on_hover_text("Apply — straighten the photo by the line's angle and save it as a new *-straighten file (the original is unchanged). Double-clicking the line does the same")
+                                .clicked() { apply = true; }
+                            if ui.button(RichText::new("Cancel").color(TXT))
+                                .on_hover_text("Cancel — exit straighten, the photo is unchanged (Esc does the same)")
+                                .clicked() { cancel = true; }
+                            ui.menu_button(RichText::new(format!("{}...", state.mode.label())).color(TXT), |ui| {
+                                ui.label(RichText::new("Mode").color(MUTED).size(11.0));
+                                for m in StraightenMode::all() {
+                                    let tick = if m == state.mode { "• " } else { "  " };
+                                    if ui.button(format!("{tick}{}", m.label())).clicked() {
+                                        new_mode = Some(m);
+                                        ui.close_menu();
+                                    }
+                                }
+                            }).response.on_hover_text("Mode — Horizontal levels the line; Vertical makes it upright (a wall or vertical surface); Auto levels within 45° of horizontal and uprights anything steeper");
+                            if ui.checkbox(&mut crop_image, RichText::new("Crop image").color(TXT))
+                                .on_hover_text("Crop image — trim the empty corners after straightening (smaller photo, no blank edges). Unticked fills the new corners with white (larger photo)")
+                                .changed() {}
+                            ui.label(RichText::new("Angle").color(TXT));
+                            let resp = ui.add(egui::DragValue::new(&mut angle)
+                                .clamp_range(-90.0..=90.0)
+                                .speed(0.1)
+                                .suffix("°"));
+                            if resp.changed() { angle_changed = true; }
+                            resp.on_hover_text("Angle — the rotation that will be applied, clockwise positive. Type the exact angle the photo was taken at (with its sign flipped) or drag here instead of using the line");
+                        });
+                    });
+            });
+        if let Some(m) = new_mode {
+            if let Some(s) = &mut self.straighten {
+                s.mode = m;
+                // Picking Horizontal or Vertical lays the line
+                // square that way (through its current centre,
+                // keeping its length); Auto leaves the line as
+                // placed and simply re-reads it.
+                if m != StraightenMode::Auto {
+                    let cx = (s.p1[0] + s.p2[0]) / 2.0;
+                    let cy = (s.p1[1] + s.p2[1]) / 2.0;
+                    let len_px = (((s.p2[0] - s.p1[0]) * iw as f32).powi(2)
+                        + ((s.p2[1] - s.p1[1]) * ih as f32).powi(2)).sqrt();
+                    let (dx, dy) = match m {
+                        StraightenMode::Horizontal => (len_px / 2.0 / iw.max(1) as f32, 0.0),
+                        _ => (0.0, len_px / 2.0 / ih.max(1) as f32),
+                    };
+                    s.p1 = [(cx - dx).clamp(0.0, 1.0), (cy - dy).clamp(0.0, 1.0)];
+                    s.p2 = [(cx + dx).clamp(0.0, 1.0), (cy + dy).clamp(0.0, 1.0)];
+                }
+            }
+        }
+        if crop_image != state.crop_image {
+            if let Some(s) = &mut self.straighten { s.crop_image = crop_image; }
+        }
+        if angle_changed {
+            if let Some(s) = &mut self.straighten {
+                straighten_reaim(s, angle, iw, ih);
+            }
+        }
+        if apply { self.straighten_apply(); }
+        else if cancel { self.straighten_cancel(); }
+    }
+
     // ======================= view mode =======================
     fn view_mode(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         // A stale focus/selection index (e.g. the list was replaced
@@ -9984,12 +10748,30 @@ impl ImageApp {
                 if let Some(c) = &mut self.crop { c.helper = h; }
             }
         }
+        // Screenshot staging (--straighten-demo): straighten
+        // the photo being shown so the line and its floating
+        // bar can be photographed.
+        if self.straighten_demo {
+            self.straighten_demo = false;
+            let p = photo.path.clone();
+            let mode = self.straighten_demo_mode;
+            self.start_straighten(p);
+            if let Some(s) = &mut self.straighten {
+                s.mode = mode;
+                let (p1, p2) = straighten_default_points(mode);
+                s.p1 = p1;
+                s.p2 = p2;
+            }
+        }
         // A crop started on another photo (folder switched under
         // it) does not carry over.
         if self.crop.as_ref().map(|c| c.path != photo.path).unwrap_or(false) {
             self.crop = None;
         }
-        let cropping = self.crop.is_some();
+        if self.straighten.as_ref().map(|s| s.path != photo.path).unwrap_or(false) {
+            self.straighten = None;
+        }
+        let cropping = self.crop.is_some() || self.straighten.is_some();
         // Drawing a missed-face box is a mouse drag on this same view:
         // while it is on, the photo must sit completely still — no
         // press-and-hold jump to 100%, no pan, no wheel/double-click/
@@ -10052,6 +10834,10 @@ impl ImageApp {
             // floating toolbar under the rectangle (no-ops unless
             // a crop is active on this photo).
             self.crop_overlay(ui, ctx, img_rect, natural);
+            // Straighten tool overlay: the draggable horizon
+            // line + handles and its floating bar (no-ops unless
+            // a straighten is active on this photo).
+            self.straighten_overlay(ui, ctx, img_rect, natural);
             // No ‹ › arrows over the photo (the person: they get in
             // the way of viewing a large image). Previous/next are
             // the arrow keys, the mouse wheel, and the right-click
@@ -13879,7 +14665,8 @@ impl ImageApp {
                     if let Some(i) = self.current_photo() { self.open_in_view(i); }
                 }
                 Mode::View => {
-                    if self.crop.is_some() { self.crop_accept(); }
+                    if self.straighten.is_some() { self.straighten_apply(); }
+                    else if self.crop.is_some() { self.crop_accept(); }
                     else { self.mode = Mode::Manage; }
                 }
             }
@@ -13889,7 +14676,8 @@ impl ImageApp {
             self.show_resize_options = false; self.show_jpeg_options = false; self.show_resize_png_options = false; self.show_resize_format_generic = false; self.show_choose_props = false; self.show_cache_maintenance = false;
             self.show_convert_jpeg = false; self.show_convert_png = false; self.show_convert_generic = false; self.convert_pending = None;
             self.show_rename = false; self.show_props = false; self.show_delete = false; self.show_zoom_to = false;
-            if self.crop.is_some() { self.crop_clear(); }
+            if self.straighten.is_some() { self.straighten_cancel(); }
+            else if self.crop.is_some() { self.crop_clear(); }
             else if self.slideshow { self.slideshow = false; }
             else if self.mode != Mode::Manage { self.mode = Mode::Manage; }
             if self.fullscreen { self.fullscreen = false; ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false)); }
@@ -15087,6 +15875,45 @@ fn stage_conflict_demo(nonimage: bool) -> Option<(PathBuf, PathBuf)> {
     }
 }
 
+/// Build the --straighten-demo folder: one synthetic sea-and-sky
+/// photo whose horizon slopes down to the right by about 3
+/// degrees (like the person's sample pictures), so the
+/// straighten line, its handles and floating bar can be
+/// photographed sitting on it. Demo file only, in temp.
+fn stage_straighten_demo() -> PathBuf {
+    let base = env::temp_dir().join("thundercraft_straighten_demo");
+    let _ = fs::create_dir_all(&base);
+    let path = base.join("sea_horizon.jpg");
+    let (w, h) = (900u32, 560u32);
+    let mut img = image::RgbImage::new(w, h);
+    let tilt = 3.0f32.to_radians().tan();
+    for y in 0..h {
+        for x in 0..w {
+            let horizon = 0.62 * h as f32 + (x as f32 - w as f32 / 2.0) * tilt;
+            // Deterministic speckle so the sea is not flat.
+            let n = ((x.wrapping_mul(2_654_435_761) ^ y.wrapping_mul(40_503)).wrapping_shr(13) & 15) as i32 - 8;
+            let px = if (y as f32) < horizon {
+                let t = y as f32 / horizon.max(1.0);
+                image::Rgb([
+                    (226.0 - 58.0 * t) as u8,
+                    (190.0 - 34.0 * t + n as f32) as u8,
+                    (168.0 - 22.0 * t + n as f32) as u8,
+                ])
+            } else {
+                let t = (y as f32 - horizon) / (h as f32 - horizon).max(1.0);
+                image::Rgb([
+                    (52.0 - 18.0 * t + n as f32) as u8,
+                    (72.0 - 20.0 * t + n as f32) as u8,
+                    (96.0 - 24.0 * t + n as f32) as u8,
+                ])
+            };
+            img.put_pixel(x, y, px);
+        }
+    }
+    let _ = image::DynamicImage::ImageRgb8(img).save(&path);
+    base
+}
+
 /// Build the --descriptions-demo folder: a handful of sample
 /// photos with Bulk-Photo-Descriptor sidecars (the person's four
 /// sample texts, shortened), one undescribed photo, and folder
@@ -15229,6 +16056,10 @@ fn main() -> Result<(), eframe::Error> {
     // --view-menu-demo stages the big View with its right-click
     // menu drawn open, so the menu can be photographed for checking.
     let mut start_view_menu_demo = false;
+    // --manage-menu-demo stages the folder view with a photo
+    // tile's right-click menu drawn open, so it can be
+    // photographed for checking.
+    let mut start_manage_menu_demo = false;
     // --zoom-menu-demo additionally draws the Zoom submenu open
     // beside it, so the rows' shared left column can be checked.
     let mut start_zoom_menu_demo = false;
@@ -15237,6 +16068,12 @@ fn main() -> Result<(), eframe::Error> {
     // can be photographed for checking.
     let mut start_crop_demo = false;
     let mut start_crop_helper: Option<CropHelper> = None;
+    // --straighten-demo opens the big View on a synthetic
+    // tilted-horizon photo with the straighten line active
+    // (and --straighten-demo-vertical in Vertical mode), so
+    // the line and floating bar can be photographed.
+    let mut start_straighten_demo = false;
+    let mut start_straighten_mode = StraightenMode::Horizontal;
     let mut start_describe_demo = false;
     // --drag-copy-demo / --drag-move-demo stage a folder drag in
     // progress (Ctrl copy / plain move) over the first subfolder, so
@@ -15350,6 +16187,8 @@ fn main() -> Result<(), eframe::Error> {
             start_progress_demo = true;
         } else if args[i] == "--blank-menu" {
             start_blank_menu = true;
+        } else if args[i] == "--manage-menu-demo" {
+            start_manage_menu_demo = true;
         } else if args[i] == "--view-menu-demo" {
             start_view_menu_demo = true;
             initial_mode = Some(Mode::View);
@@ -15372,6 +16211,13 @@ fn main() -> Result<(), eframe::Error> {
                 "grid" => CropHelper::Grid10,
                 _ => CropHelper::RuleOfThirds,
             });
+        } else if args[i] == "--straighten-demo" {
+            start_straighten_demo = true;
+            initial_mode = Some(Mode::View);
+        } else if args[i] == "--straighten-demo-vertical" {
+            start_straighten_demo = true;
+            start_straighten_mode = StraightenMode::Vertical;
+            initial_mode = Some(Mode::View);
         } else if args[i] == "--describe-demo" {
             start_describe_demo = true;
         } else if args[i] == "--drag-copy-demo" {
@@ -15631,8 +16477,26 @@ fn main() -> Result<(), eframe::Error> {
             app.blank_menu_demo = true;
         }
         if start_view_menu_demo { app.view_menu_demo = true; }
+        if start_manage_menu_demo { app.manage_menu_demo = true; }
         if start_zoom_menu_demo { app.zoom_menu_demo = true; }
         if start_crop_demo { app.crop_demo = true; app.crop_demo_helper = start_crop_helper; }
+        if start_straighten_demo {
+            let demo = stage_straighten_demo();
+            let first = demo.join("sea_horizon.jpg");
+            app.navigate_to(demo);
+            app.straighten_demo = true;
+            app.straighten_demo_mode = start_straighten_mode;
+            // Land in the big View on the demo photo (the
+            // listing may still be on its way in an interactive
+            // run, in which case the pending focus covers it —
+            // screenshot runs drain the load synchronously).
+            if let Some(i) = app.photos.iter().position(|p| p.path == first) {
+                app.open_in_view(i);
+            } else {
+                app.pending_focus_path = Some(first);
+                app.mode = Mode::View;
+            }
+        }
         if start_describe_demo {
             // Stage the Auto Describe modal mid-run for a screenshot:
             // no worker, just the progress state it would paint.
@@ -16148,6 +17012,132 @@ mod folder_selection_tests {
     }
 
     #[test]
+    fn crop_new_box_from_outside_drag_is_anchored_at_the_press_point() {
+        // Down-right drag: the press point is the new box's
+        // top-left corner.
+        let r = crop_rect_from_anchor([0.1, 0.1], [0.5, 0.5], 800, 600, None);
+        assert!((r[0] - 0.1).abs() < 1e-6 && (r[1] - 0.1).abs() < 1e-6, "top-left at the press point: {:?}", r);
+        assert!((r[2] - 0.5).abs() < 1e-6 && (r[3] - 0.5).abs() < 1e-6, "bottom-right at the pointer: {:?}", r);
+        // Up-left drag: the press point is the bottom-right corner.
+        let r = crop_rect_from_anchor([0.7, 0.7], [0.4, 0.3], 800, 600, None);
+        assert!((r[0] - 0.4).abs() < 1e-6 && (r[1] - 0.3).abs() < 1e-6, "up-left drag starts at the pointer: {:?}", r);
+        assert!((r[2] - 0.7).abs() < 1e-6 && (r[3] - 0.7).abs() < 1e-6, "press point stays the corner: {:?}", r);
+        // Dragging past the photo edge clamps to the edge.
+        let r = crop_rect_from_anchor([0.9, 0.9], [1.4, 1.4], 800, 600, None);
+        assert!((r[2] - 1.0).abs() < 1e-6 && (r[3] - 1.0).abs() < 1e-6, "clamped inside the photo: {:?}", r);
+        // With a 3x4 ratio locked the new box keeps the ratio,
+        // still anchored at the press corner.
+        let r = crop_rect_from_anchor([0.1, 0.1], [0.5, 0.5], 800, 600, Some(0.75));
+        let wp = (r[2] - r[0]) * 800.0;
+        let hp = (r[3] - r[1]) * 600.0;
+        assert!((wp / hp - 0.75).abs() < 0.01, "locked ratio kept: {}x{} px {:?}", wp, hp, r);
+        assert!(r[0] >= 0.099 && r[1] >= 0.099, "press corner kept under the ratio lock: {:?}", r);
+    }
+
+    #[test]
+    fn crop_drag_outside_the_box_starts_a_new_box_there() {
+        // End-to-end through view_mode (as the handle test):
+        // an 800x600 photo fitted into 500x400 (image rect
+        // 500x375 at y=12.5). A plain click in the dimmed area
+        // leaves the box alone; pressing there and dragging
+        // replaces it with a new box anchored at the press
+        // point, in whichever direction the person drags. The
+        // new box then moves by its body like any other.
+        let root = temp_root("crop_outside_drag");
+        image::RgbImage::from_pixel(800, 600, image::Rgb([70, 110, 160]))
+            .save(root.join("a.png")).expect("outside-drag test image");
+        let mut app = ImageApp::new(Some(root.clone()), None, None, None);
+        poll_until_loaded(&mut app);
+        app.face_store = None;
+        let i = app.photos.iter().position(|p| p.name == "a.png").expect("a.png listed");
+        app.open_in_view(i);
+        let path = app.photos[i].path.clone();
+        app.start_crop(path);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let mut frame = |app: &mut ImageApp, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.events = events;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| app.view_mode(ui, ctx));
+            });
+        };
+        let button = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default(),
+        };
+        let drag = |app: &mut ImageApp, from: egui::Pos2, to: egui::Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(from)]);
+            frame(app, vec![button(true, from)]);
+            frame(app, vec![egui::Event::PointerMoved(to)]);
+            frame(app, vec![]);
+            frame(app, vec![button(false, to)]);
+            frame(app, vec![]);
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let original = app.crop.as_ref().expect("crop active").rect;
+        assert_eq!(original, [0.17, 0.13, 0.83, 0.87]);
+
+        // A plain click (no drag) in the dimmed top-left corner
+        // must not touch the box.
+        let click_pt = egui::pos2(25.0, 25.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(click_pt)]);
+        frame(&mut app, vec![button(true, click_pt)]);
+        frame(&mut app, vec![button(false, click_pt)]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.crop.as_ref().expect("crop active").rect, original, "a plain click outside leaves the box alone");
+
+        // Press at (50,50) = fractions (0.1, 0.1) and drag to
+        // (250,200) = (0.5, 0.5): a new box anchored there.
+        drag(&mut app, egui::pos2(50.0, 50.0), egui::pos2(250.0, 200.0));
+        let r = app.crop.as_ref().expect("crop active after the outside drag").rect;
+        assert!((r[0] - 0.1).abs() < 0.02 && (r[1] - 0.1).abs() < 0.02, "new box anchored at the press point: {:?}", r);
+        assert!((r[2] - 0.5).abs() < 0.02 && (r[3] - 0.5).abs() < 0.02, "new box follows the pointer: {:?}", r);
+        assert!(app.crop.as_ref().unwrap().drag_anchor.is_none(), "anchor latched only for the drag itself");
+        assert_eq!(app.view_pan, Vec2::ZERO, "dragging a new box panned the photo");
+
+        // Dragging up-left from outside: the press point is the
+        // new box's bottom-right corner.
+        drag(&mut app, egui::pos2(350.0, 300.0), egui::pos2(200.0, 150.0));
+        let r = app.crop.as_ref().expect("crop active").rect;
+        assert!((r[2] - 0.7).abs() < 0.02 && (r[3] - 0.7667).abs() < 0.02, "press point is the bottom-right corner: {:?}", r);
+        assert!((r[0] - 0.4).abs() < 0.02 && (r[1] - 0.3667).abs() < 0.02, "box opens up-left from the press point: {:?}", r);
+
+        // The new box then moves whole by dragging its body
+        // (centre of [0.4,0.3667,0.7,0.7667] is on screen at
+        // (275, 225); drag 25px right and 18.75px down).
+        drag(&mut app, egui::pos2(275.0, 225.0), egui::pos2(300.0, 243.75));
+        let moved = app.crop.as_ref().expect("crop active").rect;
+        assert!((moved[0] - 0.45).abs() < 0.02 && (moved[1] - 0.4167).abs() < 0.02, "new box moves by its body afterwards: {:?}", moved);
+        assert!((moved[2] - 0.75).abs() < 0.02 && (moved[3] - 0.8167).abs() < 0.02, "whole box moved, size kept: {:?}", moved);
+        assert_eq!(app.view_pan, Vec2::ZERO, "moving the new box panned the photo");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_as_path_from_the_folder_view_copies_the_selected_photo() {
+        // The folder-view (Manage) "Copy As Path": with a photo
+        // selected in Manage, the clipboard text is its full
+        // quoted path — the same text the big View produced.
+        let root = temp_root("copy_path_manage");
+        image::RgbImage::from_pixel(40, 30, image::Rgb([10, 20, 30]))
+            .save(root.join("a photo.png")).expect("copy-path test image");
+        let mut app = ImageApp::new(Some(root.clone()), None, None, None);
+        poll_until_loaded(&mut app);
+        app.face_store = None;
+        assert_eq!(app.mode, Mode::Manage, "folder view, not the big view");
+        let i = app.photos.iter().position(|p| p.name == "a photo.png").expect("photo listed");
+        app.selected = vec![i];
+        app.focused = Some(i);
+        let ctx = egui::Context::default();
+        app.copy_as_path(&ctx);
+        let expect = format!("\"{}\"", root.join("a photo.png").display());
+        assert_eq!(app.status_msg, format!("Copied path: {}", expect));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn crop_double_click_inside_the_box_applies_the_crop() {
         // Double-clicking inside the crop rectangle accepts and
         // applies the crop (the person's rule), exactly like the
@@ -16216,6 +17206,349 @@ mod folder_selection_tests {
         assert_eq!((original.width(), original.height()), (800, 600), "the original photo is unchanged");
         let shown = app.current_photo().and_then(|i| app.photos.get(i)).expect("a photo is shown after applying");
         assert_eq!(shown.path, root.join("a-crop.png"), "the View shows the new *-crop photo");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn straighten_line_angle_modes_and_auto_ranges() {
+        // Line angle is measured in photo pixels, clockwise from
+        // horizontal (y down), as an undirected line in 0..180.
+        let psi = straighten_line_deg([0.0, 0.0], [1.0, 0.1], 1000, 500);
+        assert!((psi - 2.862).abs() < 0.01, "5px-in-50px-equivalent slope: {psi}");
+        assert_eq!(straighten_line_deg([0.2, 0.3], [0.8, 0.3], 800, 600), 0.0);
+        assert!((straighten_line_deg([0.5, 0.0], [0.5, 1.0], 800, 600) - 90.0).abs() < 1e-6);
+        // The same line read backwards is the same line.
+        let fwd = straighten_line_deg([0.1, 0.4], [0.9, 0.56], 800, 600);
+        let rev = straighten_line_deg([0.9, 0.56], [0.1, 0.4], 800, 600);
+        assert!((fwd - rev).abs() < 1e-4, "undirected line: {fwd} vs {rev}");
+        // Horizontal: a horizon down-to-the-right by 4 degrees
+        // needs a -4 degree (counter-clockwise) turn.
+        assert_eq!(straighten_correction_deg(4.0, StraightenMode::Horizontal), -4.0);
+        assert_eq!(straighten_correction_deg(176.0, StraightenMode::Horizontal), 4.0);
+        assert_eq!(straighten_correction_deg(0.0, StraightenMode::Horizontal), 0.0);
+        // Vertical: a wall edge at 86 degrees needs +4 clockwise
+        // to stand upright at 90.
+        assert_eq!(straighten_correction_deg(86.0, StraightenMode::Vertical), 4.0);
+        assert_eq!(straighten_correction_deg(94.0, StraightenMode::Vertical), -4.0);
+        assert_eq!(straighten_correction_deg(90.0, StraightenMode::Vertical), 0.0);
+        // Auto: 0-45 (and 135-180, i.e. -45-0) from horizontal
+        // levels to horizontal; 45-90 and 90-135 uprights.
+        assert_eq!(straighten_effective_mode(30.0, StraightenMode::Auto), StraightenMode::Horizontal);
+        assert_eq!(straighten_effective_mode(170.0, StraightenMode::Auto), StraightenMode::Horizontal);
+        assert_eq!(straighten_effective_mode(80.0, StraightenMode::Auto), StraightenMode::Vertical);
+        assert_eq!(straighten_effective_mode(100.0, StraightenMode::Auto), StraightenMode::Vertical);
+        assert_eq!(straighten_correction_deg(30.0, StraightenMode::Auto), -30.0);
+        assert_eq!(straighten_correction_deg(80.0, StraightenMode::Auto), 10.0);
+        assert_eq!(straighten_correction_deg(100.0, StraightenMode::Auto), -10.0);
+        assert_eq!(straighten_correction_deg(170.0, StraightenMode::Auto), 10.0);
+        // Typing an angle re-aims the line so that applying it
+        // gives exactly that correction back.
+        let mut s = StraightenState {
+            path: PathBuf::from("a.jpg"), p1: [0.05, 0.5], p2: [0.95, 0.5],
+            mode: StraightenMode::Horizontal, crop_image: true, line_grabbed: false,
+        };
+        straighten_reaim(&mut s, -4.0, 1000, 500);
+        let back = straighten_state_correction(&s, 1000, 500);
+        assert!((back + 4.0).abs() < 0.05, "re-aimed line reads back -4: {back}");
+        straighten_reaim(&mut s, 7.5, 1000, 500);
+        let back = straighten_state_correction(&s, 1000, 500);
+        assert!((back - 7.5).abs() < 0.05, "re-aimed line reads back 7.5: {back}");
+        // A steep typed angle on a landscape photo runs off
+        // the top/bottom edges at full length: re-aiming
+        // shortens the line instead of clamping an end, so
+        // the typed angle still reads back (45, not ~42).
+        straighten_reaim(&mut s, 45.0, 300, 200);
+        let back = straighten_state_correction(&s, 300, 200);
+        assert!((back - 45.0).abs() < 0.05, "re-aimed steep line reads back 45: {back}");
+        straighten_reaim(&mut s, -45.0, 300, 200);
+        let back = straighten_state_correction(&s, 300, 200);
+        assert!((back + 45.0).abs() < 0.05, "re-aimed steep line reads back -45: {back}");
+    }
+
+    #[test]
+    fn straighten_line_drag_stays_grabbed_on_a_fast_move() {
+        // The person's report: dragging the line by its
+        // middle fast loses the grip. The grab is latched at
+        // the press point and held until release, so frames
+        // where the pointer is far from the (still unmoved)
+        // line still move the line.
+        // Press frame: button down on the line body, press
+        // point on the line, not yet decidedly dragging.
+        let (move_line, grabbed) = straighten_line_drag_step(false, true, true, false, true, true);
+        assert!(!move_line && grabbed, "press on the line grabs it");
+        // First dragged frame, moved fast: pointer now 50px
+        // from the line (near_now false, press point far from
+        // the current line too) — the latched grab still moves.
+        let (move_line, grabbed) = straighten_line_drag_step(grabbed, true, false, true, false, true);
+        assert!(move_line && grabbed, "fast first move keeps the grip");
+        // Later frames stay grabbed while the button is down.
+        let (move_line, grabbed) = straighten_line_drag_step(grabbed, true, false, true, false, true);
+        assert!(move_line && grabbed, "grip held for the whole drag");
+        // Release clears the grab.
+        let (move_line, grabbed) = straighten_line_drag_step(grabbed, false, false, false, false, false);
+        assert!(!move_line && !grabbed, "release lets go");
+        // Pressing far from the line never grabs, even while
+        // the band widget is being dragged.
+        let (move_line, grabbed) = straighten_line_drag_step(false, true, false, true, false, true);
+        assert!(!move_line && !grabbed, "press far from the line does not grab it");
+        // The grab test itself uses the press point: a press
+        // on the segment counts even when the current pointer
+        // has already raced 50px past it.
+        let (a, b) = (egui::pos2(100.0, 100.0), egui::pos2(300.0, 100.0));
+        assert!(straighten_point_segment_dist(egui::pos2(200.0, 104.0), a, b) <= 12.0);
+        assert!(straighten_point_segment_dist(egui::pos2(200.0, 150.0), a, b) > 12.0);
+    }
+
+    #[test]
+    fn straighten_output_sizes_fill_white_and_crop_at_45_degrees() {
+        // The person's PaintShop Pro test pictures: a
+        // straight 300x200 photo, turned with crop at 35
+        // degrees -> 178x118, reset and turned with crop at
+        // 45 degrees -> 112x168 (tall). Filling instead gives
+        // the 354x354 bounding box at 45 degrees.
+        assert_eq!(straighten_output_size(300, 200, 45.0, false), (354, 354));
+        assert_eq!(straighten_output_size(300, 200, 35.0, true), (178, 118));
+        assert_eq!(straighten_output_size(300, 200, -35.0, true), (178, 118));
+        assert_eq!(straighten_output_size(300, 200, 45.0, true), (112, 168));
+        assert_eq!(straighten_output_size(300, 200, -45.0, true), (112, 168));
+        // Transposed photo at 45 degrees: the transposed
+        // (landscape) crop, by the same at-or-above-45 rule.
+        assert_eq!(straighten_output_size(200, 300, 45.0, true), (168, 112));
+        // Steeper than 45 the tall crop keeps growing back
+        // toward the swapped size; at 90 it is exact.
+        assert_eq!(straighten_output_size(300, 200, 80.0, true), (160, 240));
+        assert_eq!(straighten_output_size(300, 200, 90.0, true), (200, 300));
+        // No turn: both modes keep the photo's own size.
+        assert_eq!(straighten_output_size(300, 200, 0.0, false), (300, 200));
+        assert_eq!(straighten_output_size(300, 200, 0.0, true), (300, 200));
+        // 135 degrees folds to the same box as 45.
+        assert_eq!(straighten_output_size(300, 200, 135.0, false), (354, 354));
+        assert_eq!(straighten_output_size(300, 200, 135.0, true), (112, 168));
+        // A small turn: bounding box grows a little.
+        assert_eq!(straighten_output_size(300, 200, 10.0, false), (331, 250));
+        let (cw, ch) = straighten_output_size(300, 200, 10.0, true);
+        assert!(cw < 300 && ch < 200 && cw > 200, "small-turn crop trims a little: {cw}x{ch}");
+    }
+
+    #[test]
+    fn straighten_rotate_fills_white_corners_and_crops_without_them() {
+        let red = image::DynamicImage::ImageRgb8(
+            image::RgbImage::from_pixel(300, 200, image::Rgb([200, 30, 30])));
+        let filled = apply_straighten(&red, 45.0, false);
+        assert_eq!((filled.width(), filled.height()), (354, 354));
+        let f = filled.to_rgb8();
+        assert_eq!(f.get_pixel(0, 0).0, [255, 255, 255], "top-left corner is white fill");
+        assert_eq!(f.get_pixel(353, 0).0, [255, 255, 255], "top-right corner is white fill");
+        assert_eq!(f.get_pixel(177, 177).0, [200, 30, 30], "centre stays photo");
+        let cropped = apply_straighten(&red, 45.0, true);
+        assert_eq!((cropped.width(), cropped.height()), (112, 168));
+        let c = cropped.to_rgb8();
+        for y in 0..c.height() {
+            for x in 0..c.width() {
+                assert_eq!(c.get_pixel(x, y).0, [200, 30, 30],
+                    "cropped output has no white corner at ({x},{y})");
+            }
+        }
+        // Zero turn is the photo itself.
+        let same = apply_straighten(&red, 0.0, false);
+        assert_eq!((same.width(), same.height()), (300, 200));
+    }
+
+    #[test]
+    fn straighten_levels_a_tilted_horizon() {
+        // A photo whose horizon slopes down to the right by 4
+        // degrees: black sky above, pale sea below.
+        let (w, h) = (400u32, 200u32);
+        let slope = 4.0f32.to_radians().tan();
+        let mut img = image::RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let horizon = 100.0 + (x as f32 - 200.0) * slope;
+                let v = if (y as f32) < horizon { 10u8 } else { 240u8 };
+                img.put_pixel(x, y, image::Rgb([v, v, v]));
+            }
+        }
+        let photo = image::DynamicImage::ImageRgb8(img);
+        // Horizontal mode on a 4-degree line corrects by -4.
+        let out = apply_straighten(&photo, -4.0, false).to_rgb8();
+        let lum = |x: u32, y: u32| out.get_pixel(x, y).0[0] as i32;
+        // Centre, left and right: dark above the (now level)
+        // horizon, pale below it, everywhere.
+        for x in [40u32, 206, 370] {
+            assert!(lum(x, 60) < 60, "sky stays dark at x={x}: {}", lum(x, 60));
+            assert!(lum(x, 170) > 200, "sea stays pale at x={x}: {}", lum(x, 170));
+        }
+    }
+
+    #[test]
+    fn straighten_output_path_adds_straighten_once() {
+        let in_dir = PathBuf::from("photos").join("image.jpg");
+        assert_eq!(straighten_output_path(&in_dir), PathBuf::from("photos").join("image-straighten.jpg"));
+        let already = PathBuf::from("photos").join("image-straighten.jpg");
+        assert_eq!(straighten_output_path(&already), already);
+        assert_eq!(straighten_output_path(Path::new("image-STRAIGHTEN.JPG")), Path::new("image-STRAIGHTEN.JPG"));
+        assert_eq!(straighten_output_path(Path::new("archive.tar.png")), Path::new("archive.tar-straighten.png"));
+    }
+
+    #[test]
+    fn straighten_apply_writes_a_new_photo_and_cancel_leaves_it_alone() {
+        let root = temp_root("straighten_apply");
+        let path = root.join("sea.png");
+        // Horizon sloping down to the right by 4 degrees.
+        let (w, h) = (400u32, 200u32);
+        let slope = 4.0f32.to_radians().tan();
+        let mut img = image::RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let horizon = 100.0 + (x as f32 - 200.0) * slope;
+                let v = if (y as f32) < horizon { 30u8 } else { 220u8 };
+                img.put_pixel(x, y, image::Rgb([v, v, v]));
+            }
+        }
+        image::DynamicImage::ImageRgb8(img).save(&path).unwrap();
+        let out_path = root.join("sea-straighten.png");
+        let db = env::temp_dir().join(format!(
+            "thundercraft-straighten-{}-{}.db", std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()));
+        let mut app = ImageApp::new_with_cache_path(Some(root.clone()), None, None, None, db.clone());
+        let idx = app.photos.iter().position(|p| p.name == "sea.png").expect("sea.png listed");
+        app.selected = vec![idx];
+        app.focused = Some(idx);
+        // The line sitting exactly on the tilted horizon:
+        // endpoints at x=20 and x=380 px on the horizon line.
+        let line_y = |x: f32| (100.0 + (x - 200.0) * slope) / h as f32;
+        let place_line = |app: &mut ImageApp, crop_image: bool| {
+            app.start_straighten(path.clone());
+            let s = app.straighten.as_mut().unwrap();
+            s.p1 = [20.0 / w as f32, line_y(20.0)];
+            s.p2 = [380.0 / w as f32, line_y(380.0)];
+            s.crop_image = crop_image;
+        };
+        // Cancel first: no file, photo untouched.
+        place_line(&mut app, false);
+        app.straighten_cancel();
+        assert!(app.straighten.is_none(), "Cancel exits straighten");
+        assert!(!out_path.exists(), "Cancel writes no *-straighten file");
+        assert_eq!((image::open(&path).unwrap().width(), image::open(&path).unwrap().height()), (w, h));
+        // Apply with white fill: a NEW *-straighten file at the
+        // filled size, the original left alone, and the View
+        // switching to the new photo.
+        place_line(&mut app, false);
+        let corr = straighten_state_correction(app.straighten.as_ref().unwrap(), w, h);
+        assert!((corr + 4.0).abs() < 0.05, "horizon line reads a -4 correction: {corr}");
+        app.straighten_apply();
+        assert!(app.straighten.is_none(), "Apply ends straighten");
+        let saved = image::open(&out_path).expect("Apply saves a new sea-straighten.png");
+        assert_eq!((saved.width(), saved.height()), (413, 228), "filled size at 4 degrees");
+        let original = image::open(&path).unwrap();
+        assert_eq!((original.width(), original.height()), (w, h), "original photo unchanged");
+        assert_eq!(app.mode, Mode::View, "after Apply the View is still showing a photo");
+        let shown = app.current_photo().and_then(|i| app.photos.get(i)).expect("a photo is shown after Apply");
+        assert_eq!(shown.path, out_path, "the View shows the new *-straighten photo");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&db);
+    }
+
+    #[test]
+    fn straighten_double_click_on_the_line_applies_it() {
+        // End-to-end through the real View: dragging a handle
+        // re-aims the line, a fast drag of the line's middle
+        // keeps its grip, a double-click far from the line
+        // does nothing, and a double-click on the line applies
+        // (white-filled *-straighten file saved and shown, the
+        // original untouched, no fall-back to the folder view).
+        let root = temp_root("straighten_double_click");
+        image::RgbImage::from_pixel(800, 600, image::Rgb([70, 110, 160]))
+            .save(root.join("a.png")).expect("double-click test image");
+        let mut app = ImageApp::new(Some(root.clone()), None, None, None);
+        poll_until_loaded(&mut app);
+        app.face_store = None;
+        let i = app.photos.iter().position(|p| p.name == "a.png").expect("a.png listed");
+        app.open_in_view(i);
+        let path = app.photos[i].path.clone();
+        app.start_straighten(path.clone());
+        app.straighten.as_mut().unwrap().crop_image = false;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let frame = |app: &mut ImageApp, time: f64, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.time = Some(time);
+            input.events = events;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| app.view_mode(ui, ctx));
+            });
+        };
+        let button = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default(),
+        };
+        // 800x600 fitted into 500x400: image rect 500x375 at
+        // y=12.5. The default line [0.05,0.62]-[0.95,0.62] sits
+        // at y = 12.5 + 0.62*375 = 245 on screen, x 25..475.
+        frame(&mut app, 0.0, vec![]);
+        frame(&mut app, 0.1, vec![]);
+        frame(&mut app, 0.2, vec![]);
+        assert!(app.straighten.is_some(), "straighten active after settling");
+        // Drag the right handle up by 30px: that end follows.
+        let handle = egui::pos2(475.0, 245.0);
+        let lifted = egui::pos2(475.0, 215.0);
+        frame(&mut app, 0.3, vec![egui::Event::PointerMoved(handle)]);
+        frame(&mut app, 0.4, vec![button(true, handle)]);
+        frame(&mut app, 0.5, vec![egui::Event::PointerMoved(lifted)]);
+        frame(&mut app, 0.6, vec![]);
+        frame(&mut app, 0.7, vec![button(false, lifted)]);
+        let s = app.straighten.as_ref().expect("straighten still active after handle drag").clone();
+        assert!((s.p2[1] - (0.62 - 30.0 / 375.0)).abs() < 0.02, "right handle followed the drag: {:?}", s.p2);
+        assert!((s.p1[1] - 0.62).abs() < 1e-6, "left handle stayed put: {:?}", s.p1);
+        assert_eq!(app.view_pan, Vec2::ZERO, "dragging a straighten handle panned the photo");
+        // Drag the line by its middle, fast: one 60px jump in
+        // a single frame. The grab latches at the press point,
+        // so the whole line follows the jump instead of
+        // losing its grip once the pointer outruns it.
+        let s = app.straighten.as_ref().unwrap().clone();
+        let mid0 = egui::pos2(
+            (s.p1[0] + s.p2[0]) / 2.0 * 500.0,
+            12.5 + (s.p1[1] + s.p2[1]) / 2.0 * 375.0);
+        let mid1 = egui::pos2(mid0.x, mid0.y + 60.0);
+        frame(&mut app, 0.8, vec![egui::Event::PointerMoved(mid0)]);
+        frame(&mut app, 0.9, vec![button(true, mid0)]);
+        frame(&mut app, 1.0, vec![egui::Event::PointerMoved(mid1)]);
+        frame(&mut app, 1.1, vec![]);
+        frame(&mut app, 1.2, vec![button(false, mid1)]);
+        frame(&mut app, 1.3, vec![]);
+        let s = app.straighten.as_ref().expect("straighten still active after middle drag").clone();
+        assert!((s.p1[1] - (0.62 + 60.0 / 375.0)).abs() < 0.02, "fast middle drag moved the left end with the pointer: {:?}", s.p1);
+        assert!((s.p2[1] - (0.62 - 30.0 / 375.0 + 60.0 / 375.0)).abs() < 0.02, "fast middle drag moved the right end with the pointer: {:?}", s.p2);
+        assert!(!s.line_grabbed, "releasing the button let go of the line");
+        assert_eq!(app.view_pan, Vec2::ZERO, "dragging the line by its middle panned the photo");
+        // Double-click far from the line: nothing happens.
+        let away = egui::pos2(250.0, 50.0);
+        frame(&mut app, 1.6, vec![egui::Event::PointerMoved(away)]);
+        frame(&mut app, 1.7, vec![button(true, away)]);
+        frame(&mut app, 1.8, vec![button(false, away)]);
+        frame(&mut app, 1.9, vec![button(true, away)]);
+        frame(&mut app, 2.0, vec![button(false, away)]);
+        frame(&mut app, 2.1, vec![]);
+        assert!(app.straighten.is_some(), "double-click off the line must not apply");
+        assert!(!root.join("a-straighten.png").exists(), "double-click off the line wrote a file");
+        // Double-click on the line itself (its midpoint): applies.
+        let s = app.straighten.as_ref().unwrap().clone();
+        let mid = egui::pos2(
+            (s.p1[0] + s.p2[0]) / 2.0 * 500.0,
+            12.5 + (s.p1[1] + s.p2[1]) / 2.0 * 375.0);
+        frame(&mut app, 3.0, vec![egui::Event::PointerMoved(mid)]);
+        frame(&mut app, 3.1, vec![button(true, mid)]);
+        frame(&mut app, 3.2, vec![button(false, mid)]);
+        frame(&mut app, 3.3, vec![button(true, mid)]);
+        frame(&mut app, 3.4, vec![button(false, mid)]);
+        assert!(app.straighten.is_none(), "double-click on the line applied and ended straighten");
+        assert_eq!(app.mode, Mode::View, "applying by double-click stays in the View, not the folder");
+        let saved = image::open(root.join("a-straighten.png")).expect("double-click on the line saves a *-straighten file");
+        assert!(saved.width() > 800, "white-filled straighten is wider than the original: {}x{}", saved.width(), saved.height());
+        let original = image::open(&path).unwrap();
+        assert_eq!((original.width(), original.height()), (800, 600), "the original photo is unchanged");
+        let shown = app.current_photo().and_then(|i| app.photos.get(i)).expect("a photo is shown after applying");
+        assert_eq!(shown.path, root.join("a-straighten.png"), "the View shows the new *-straighten photo");
         let _ = fs::remove_dir_all(&root);
     }
 
