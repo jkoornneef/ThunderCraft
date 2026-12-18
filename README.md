@@ -30,6 +30,10 @@ OpenStreetMap view, and a time-progression timeline.
   in taken-date order; drag along the timeline, click a thumbnail to
   select, double-click to view, or press Play.
   ![Timeline view: photos arranged along a time-progression axis](docs/images/timeline.jpg)
+- **Crop and straighten** — crop photos in the big view with adjustable
+  rectangles, aspect ratios, and composition guides, or straighten
+  horizons and vertical surfaces by dragging a line or entering an angle.
+  Both tools save a new file beside the original.
 - **AI photo descriptions, built in** — ThunderCraft describes
   photos itself with **Auto Describe**: it combines recognised
   faces, the photo path, and any `context.md` / `context.txt`
@@ -63,9 +67,13 @@ OpenStreetMap view, and a time-progression timeline.
 | --- | --- |
 | ![Manage view](docs/images/manage.jpg) | ![Map view](docs/images/map.jpg) |
 
-| Timeline — time progression | |
+| Timeline — time progression | Crop — adjustable rectangle and ratio tools |
 | --- | --- |
-| ![Timeline view](docs/images/timeline.jpg) | |
+| ![Timeline view](docs/images/timeline.jpg) | ![Crop tool](docs/images/crop.jpg) |
+
+| Straighten — horizon and vertical alignment | |
+| --- | --- |
+| ![Straighten tool](docs/images/straighten.jpg) | |
 
 ## Building
 
