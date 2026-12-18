@@ -5,7 +5,7 @@ All notable changes to ThunderCraft will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-17
 
 ### Added
 
@@ -26,7 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   detections merge; `--faces-check` reports each finder's count.
 - Face skin-tone search (`deep-skin`, `skin-tone:deep/brown/
   medium/fair`) over measured, brightness-normalised face tones.
-- README screenshots for the Manage, Map, and Timeline views.
+- Image cropping in the big view, with adjustable bounds, aspect
+  ratios, composition guides, and a copy-based `*-crop.*` result.
+- Image straightening in the big view, with horizontal, vertical,
+  and automatic modes, optional corner cropping, and a copy-based
+  `*-straighten.*` result.
+- README screenshots for the Manage, Map, Timeline, Crop, and
+  Straighten views.
 
 ## [0.1.0] - 2026-12-07
 
