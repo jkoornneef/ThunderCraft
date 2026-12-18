@@ -669,8 +669,45 @@ impl CropRatio {
 }
 
 /// The crop rectangle as fractions of the displayed photo:
-/// [x0, y0, x1, y1], each 0..=1.
+/// [x0, y0, x1, y1], each 0..=1. The corners are SIGNED: x0 may
+/// be to the right of x1 (and y0 below y1) when a handle has been
+/// dragged past the opposite edge, so the width/height has
+/// "passed through zero" into negative. The box drawn on screen
+/// is the normalized rectangle (see `crop_normalized_rect`); the
+/// signs only say how the Golden Spiral / Triangle guides are
+/// oriented (mirrored and/or flipped). On Accept the corners
+/// are normalized, so (10,20)-(100,50) and (100,50)-(10,20) crop
+/// exactly the same pixels.
 type CropRectF = [f32; 4];
+
+/// True when the rectangle's corners are reversed on the x axis
+/// (x1 left of x0): the guides are mirrored left-right.
+fn crop_flip_x(rect: CropRectF) -> bool { rect[2] < rect[0] }
+
+/// True when the rectangle's corners are reversed on the y axis
+/// (y1 above y0): the guides are flipped up-down.
+fn crop_flip_y(rect: CropRectF) -> bool { rect[3] < rect[1] }
+
+/// The same rectangle with its corners in reading order
+/// ([left, top, right, bottom]): what is drawn, dimmed around,
+/// and finally cropped. A rectangle and its flipped twin
+/// normalize to the identical box.
+fn crop_normalized_rect(rect: CropRectF) -> CropRectF {
+    [rect[0].min(rect[2]), rect[1].min(rect[3]),
+     rect[0].max(rect[2]), rect[1].max(rect[3])]
+}
+
+/// Clamp every coordinate into the photo (0..=1) keeping the
+/// corner order (and therefore any flip) as it is, with NO
+/// minimum-size rule. Used while a handle is being dragged, so
+/// a corner can pass through zero width/height and out the
+/// other side instead of hitting a minimum-size wall; the
+/// minimum is dealt with on release (`crop_enforce_min_size`,
+/// or cancelling the crop when a flipped side is too small —
+/// see `crop_flipped_too_small`).
+fn crop_clamp_coords(rect: CropRectF) -> CropRectF {
+    rect.map(|v| v.clamp(0.0, 1.0))
+}
 
 #[derive(Clone)]
 struct CropState {
@@ -686,7 +723,19 @@ struct CropState {
     /// box from there, while that drag is in progress. Latched
     /// at the press point so the box keeps growing from the
     /// corner where the person pressed, however far they move.
+    /// The anchor is the signed first corner [x0, y0] of the new
+    /// box, so dragging up-left from it yields a mirror+flip box.
     drag_anchor: Option<[f32; 2]>,
+    /// Signed indices (0 or 2 for x, 1 or 3 for y) of the
+    /// corner/edge coordinates being dragged while the pointer
+    /// is down — set by handle drags and by outside drags (the
+    /// pointer corner, indices 2 and 3). On release the minimum
+    /// size is restored by moving these coordinates outward, so
+    /// the corner under the pointer stays where it was left —
+    /// unless a flipped side is below the minimum, in which
+    /// case the whole crop is cancelled instead (the person's
+    /// rule: start again with a fresh crop).
+    min_pending: Option<(Option<usize>, Option<usize>)>,
 }
 
 /// Effective width/height ratio for a ratio choice on a photo of
@@ -709,33 +758,104 @@ fn crop_ratio_value(ratio: CropRatio, swapped: bool, img_w: u32, img_h: u32, las
     }
 }
 
+/// The minimum crop side as fractions of the photo's width and
+/// height: about 16 px on each side (never more than half the
+/// photo, so a very small photo still gets a usable box).
+fn crop_min_frac_sides(img_w: u32, img_h: u32) -> (f32, f32) {
+    ((16.0 / (img_w.max(1) as f32)).min(0.5),
+     (16.0 / (img_h.max(1) as f32)).min(0.5))
+}
+
+/// True when a rectangle has been flipped on an axis (by a
+/// handle dragged past the opposite edge, or by a new box
+/// dragged up-left outside the old one — [x0, y0] stays the
+/// press corner) and that flipped side is still below the
+/// minimum size. The person's rule for this case: on release
+/// the crop is cancelled outright (the photo is untouched and
+/// they can start a fresh crop) rather than the corner being
+/// pushed out to the minimum. A regular (un-flipped) tiny side
+/// is not affected and keeps the push-out-to-minimum behaviour,
+/// and a flipped side at or over the minimum keeps its flip.
+fn crop_flipped_too_small(rect: CropRectF, img_w: u32, img_h: u32) -> bool {
+    let (min_w, min_h) = crop_min_frac_sides(img_w, img_h);
+    (crop_flip_x(rect) && (rect[2] - rect[0]).abs() < min_w)
+        || (crop_flip_y(rect) && (rect[3] - rect[1]).abs() < min_h)
+}
+
 /// Keep a fraction rectangle inside the photo with a sane minimum
 /// size (about 16 px on each side), shifting rather than
-/// stretching whenever possible.
+/// stretching whenever possible. Signed (possibly flipped)
+/// rectangles keep their corner order: the minimum is a minimum
+/// *magnitude*, applied in whichever direction the corners face.
 fn crop_clamp_rect(rect: CropRectF, img_w: u32, img_h: u32) -> CropRectF {
-    let min_w = (16.0 / (img_w.max(1) as f32)).min(0.5);
-    let min_h = (16.0 / (img_h.max(1) as f32)).min(0.5);
-    let mut x0 = rect[0].clamp(0.0, 1.0);
-    let mut y0 = rect[1].clamp(0.0, 1.0);
-    let mut x1 = rect[2].clamp(0.0, 1.0);
-    let mut y1 = rect[3].clamp(0.0, 1.0);
-    if x1 - x0 < min_w { x1 = (x0 + min_w).min(1.0); x0 = (x1 - min_w).max(0.0); }
-    if y1 - y0 < min_h { y1 = (y0 + min_h).min(1.0); y0 = (y1 - min_h).max(0.0); }
-    [x0, y0, x1, y1]
+    crop_enforce_min_size(rect, img_w, img_h, None, None)
+}
+
+/// `crop_clamp_rect` with a choice of which signed coordinate to
+/// move when a side is narrower than the ~16 px minimum: the
+/// given x index (0 or 2) / y index (1 or 3) is pushed away from
+/// the opposite corner until the side is big enough (or to the
+/// photo edge, in which case the opposite corner gives way).
+/// Without a choice the second corner moves, as before. This is
+/// what runs when the pointer is released after a drag: the
+/// dragged corner stays under the pointer and the far edge
+/// makes the room. The one exception is a flipped side below
+/// the minimum, which the overlay intercepts on release and
+/// cancels the crop for (`crop_flipped_too_small`) before this
+/// is ever called on it; this function still handles such a
+/// rectangle safely for the programmatic paths (ratio pick,
+/// Rotate Crop Rectangle) that call `crop_clamp_rect`.
+fn crop_enforce_min_size(rect: CropRectF, img_w: u32, img_h: u32, move_x: Option<usize>, move_y: Option<usize>) -> CropRectF {
+    let (min_w, min_h) = crop_min_frac_sides(img_w, img_h);
+    let mut r = crop_clamp_coords(rect);
+    // X side. `dir` is the direction from corner 0 to corner 2
+    // (-1 when flipped); `away` is the direction from the
+    // opposite corner to the corner being moved — outwards, so
+    // a flipped corner that just crossed zero is pushed further
+    // past the other corner, never back through it.
+    if (r[2] - r[0]).abs() < min_w {
+        let dir = if r[2] < r[0] { -1.0 } else { 1.0 };
+        let (mv, opp) = match move_x {
+            Some(0) => (0usize, 2usize),
+            _ => (2usize, 0usize),
+        };
+        let away = if mv == 2 { dir } else { -dir };
+        r[mv] = r[opp] + away * min_w;
+        if !(0.0..=1.0).contains(&r[mv]) {
+            r[mv] = r[mv].clamp(0.0, 1.0);
+            r[opp] = r[mv] - away * min_w;
+        }
+    }
+    // Y side, the same way round (corner 1 -> corner 3).
+    if (r[3] - r[1]).abs() < min_h {
+        let dir = if r[3] < r[1] { -1.0 } else { 1.0 };
+        let (mv, opp) = match move_y {
+            Some(1) => (1usize, 3usize),
+            _ => (3usize, 1usize),
+        };
+        let away = if mv == 3 { dir } else { -dir };
+        r[mv] = r[opp] + away * min_h;
+        if !(0.0..=1.0).contains(&r[mv]) {
+            r[mv] = r[mv].clamp(0.0, 1.0);
+            r[opp] = r[mv] - away * min_h;
+        }
+    }
+    crop_clamp_coords(r)
 }
 
 /// Shift a fraction rectangle (keeping its size) so it lies fully
 /// inside the photo; scale it down only if it is bigger than the
 /// photo itself.
 fn crop_shift_inside(rect: CropRectF) -> CropRectF {
-    let mut w = (rect[2] - rect[0]).clamp(0.0, 1.0);
-    let mut h = (rect[3] - rect[1]).clamp(0.0, 1.0);
-    let mut x0 = rect[0].clamp(0.0, 1.0 - w);
-    let mut y0 = rect[1].clamp(0.0, 1.0 - h);
-    if rect[0] + w > 1.0 { x0 = 1.0 - w; }
-    if rect[1] + h > 1.0 { y0 = 1.0 - h; }
-    let _ = (&mut w, &mut h);
-    [x0, y0, x0 + w, y0 + h]
+    // Sizes are magnitudes; the corner order (any flip) is kept
+    // by reassembling the shifted box in the signed direction.
+    let w = (rect[2] - rect[0]).abs().clamp(0.0, 1.0);
+    let h = (rect[3] - rect[1]).abs().clamp(0.0, 1.0);
+    let lo_x = rect[0].min(rect[2]).clamp(0.0, 1.0 - w);
+    let lo_y = rect[1].min(rect[3]).clamp(0.0, 1.0 - h);
+    let (x0, x1) = if crop_flip_x(rect) { (lo_x + w, lo_x) } else { (lo_x, lo_x + w) };
+    let (y0, y1) = if crop_flip_y(rect) { (lo_y + h, lo_y) } else { (lo_y, lo_y + h) };
+    [x0, y0, x1, y1]
 }
 
 /// Size a rectangle to `ratio_wh` (width/height in pixels) about
@@ -747,31 +867,53 @@ fn crop_fit_ratio(rect: CropRectF, img_w: u32, img_h: u32, ratio_wh: f32) -> Cro
     let (iw, ih) = (img_w as f32, img_h as f32);
     let cx = (rect[0] + rect[2]) / 2.0 * iw;
     let cy = (rect[1] + rect[3]) / 2.0 * ih;
-    let mut w_px = (rect[2] - rect[0]) * iw;
+    // Magnitudes for the ratio maths; each axis keeps the sign
+    // (flip) it already had, so picking a ratio does not quietly
+    // un-flip a mirrored/flipped box.
+    let sign_x = if crop_flip_x(rect) { -1.0 } else { 1.0 };
+    let sign_y = if crop_flip_y(rect) { -1.0 } else { 1.0 };
+    let mut w_px = ((rect[2] - rect[0]) * iw).abs();
     let mut h_px = w_px / ratio_wh;
     if h_px > ih { h_px = ih; w_px = h_px * ratio_wh; }
     if w_px > iw { w_px = iw; h_px = w_px / ratio_wh; }
-    let out = [(cx - w_px / 2.0) / iw, (cy - h_px / 2.0) / ih,
-               (cx + w_px / 2.0) / iw, (cy + h_px / 2.0) / ih];
+    let (sw, sh) = (sign_x * w_px, sign_y * h_px);
+    let out = [(cx - sw / 2.0) / iw, (cy - sh / 2.0) / ih,
+               (cx + sw / 2.0) / iw, (cy + sh / 2.0) / ih];
     crop_clamp_rect(crop_shift_inside(out), img_w, img_h)
 }
 
 /// Force `rect` to `ratio_wh` after a drag. `drive_width` keeps
 /// the width and recomputes the height (side/corner drags);
 /// otherwise the height drives the width (top/bottom drags).
+/// Signs are per-axis: crossing zero on x flips only the width's
+/// sign, the height's sign stays as it was. With `enforce_min`
+/// off the result is only clamped into the photo, so a ratio-
+/// locked drag can also pass through zero mid-drag (the minimum
+/// size is restored on release, as for free-form drags).
 fn crop_constrain_ratio(rect: CropRectF, img_w: u32, img_h: u32, ratio_wh: f32, drive_width: bool) -> CropRectF {
-    if ratio_wh <= 0.0 || img_w == 0 || img_h == 0 { return crop_clamp_rect(rect, img_w, img_h); }
+    crop_constrain_ratio_inner(rect, img_w, img_h, ratio_wh, drive_width, true)
+}
+
+fn crop_constrain_ratio_inner(rect: CropRectF, img_w: u32, img_h: u32, ratio_wh: f32, drive_width: bool, enforce_min: bool) -> CropRectF {
+    if ratio_wh <= 0.0 || img_w == 0 || img_h == 0 {
+        return if enforce_min { crop_clamp_rect(rect, img_w, img_h) } else { crop_clamp_coords(rect) };
+    }
     let (iw, ih) = (img_w as f32, img_h as f32);
     let cx = (rect[0] + rect[2]) / 2.0 * iw;
     let cy = (rect[1] + rect[3]) / 2.0 * ih;
-    let mut w_px = (rect[2] - rect[0]) * iw;
-    let mut h_px = (rect[3] - rect[1]) * ih;
+    let sign_x = if crop_flip_x(rect) { -1.0 } else { 1.0 };
+    let sign_y = if crop_flip_y(rect) { -1.0 } else { 1.0 };
+    let mut w_px = ((rect[2] - rect[0]) * iw).abs();
+    let mut h_px = ((rect[3] - rect[1]) * ih).abs();
     if drive_width { h_px = w_px / ratio_wh; } else { w_px = h_px * ratio_wh; }
     if w_px > iw { w_px = iw; h_px = w_px / ratio_wh; }
     if h_px > ih { h_px = ih; w_px = h_px * ratio_wh; }
-    let out = [(cx - w_px / 2.0) / iw, (cy - h_px / 2.0) / ih,
-               (cx + w_px / 2.0) / iw, (cy + h_px / 2.0) / ih];
-    crop_clamp_rect(crop_shift_inside(out), img_w, img_h)
+    if w_px > iw { w_px = iw; h_px = w_px / ratio_wh; }
+    let (sw, sh) = (sign_x * w_px, sign_y * h_px);
+    let out = [(cx - sw / 2.0) / iw, (cy - sh / 2.0) / ih,
+               (cx + sw / 2.0) / iw, (cy + sh / 2.0) / ih];
+    let shifted = crop_shift_inside(out);
+    if enforce_min { crop_clamp_rect(shifted, img_w, img_h) } else { crop_clamp_coords(shifted) }
 }
 
 /// Rotate Crop Rectangle: turn the rectangle 90 degrees about its
@@ -783,10 +925,14 @@ fn crop_rotate_rect(rect: CropRectF, img_w: u32, img_h: u32) -> CropRectF {
     let (iw, ih) = (img_w as f32, img_h as f32);
     let cx = (rect[0] + rect[2]) / 2.0 * iw;
     let cy = (rect[1] + rect[3]) / 2.0 * ih;
+    // Signed swap: the new width takes the old height's sign and
+    // vice versa, so a flipped box stays flipped (on the other
+    // axis) after the 90-degree turn. Overflow scaling uses
+    // magnitudes and scales both signed sides together.
     let mut w_px = (rect[3] - rect[1]) * ih;
     let mut h_px = (rect[2] - rect[0]) * iw;
-    if w_px > iw { let s = iw / w_px; w_px *= s; h_px *= s; }
-    if h_px > ih { let s = ih / h_px; w_px *= s; h_px *= s; }
+    if w_px.abs() > iw { let s = iw / w_px.abs(); w_px *= s; h_px *= s; }
+    if h_px.abs() > ih { let s = ih / h_px.abs(); w_px *= s; h_px *= s; }
     let out = [(cx - w_px / 2.0) / iw, (cy - h_px / 2.0) / ih,
                (cx + w_px / 2.0) / iw, (cy + h_px / 2.0) / ih];
     crop_clamp_rect(crop_shift_inside(out), img_w, img_h)
@@ -795,12 +941,15 @@ fn crop_rotate_rect(rect: CropRectF, img_w: u32, img_h: u32) -> CropRectF {
 /// Pixel box (x, y, width, height) of a fraction rectangle,
 /// clamped inside an `img_w`x`img_h` photo with at least 1 px.
 fn crop_pixels(rect: CropRectF, img_w: u32, img_h: u32) -> (u32, u32, u32, u32) {
+    // Normalize first: a flipped box crops the identical pixels
+    // to its regular twin — only the guides differ.
+    let n = crop_normalized_rect(rect);
     let w = img_w.max(1) as f32;
     let h = img_h.max(1) as f32;
-    let x0 = (rect[0].clamp(0.0, 1.0) * w).floor() as u32;
-    let y0 = (rect[1].clamp(0.0, 1.0) * h).floor() as u32;
-    let x1 = ((rect[2].clamp(0.0, 1.0) * w).ceil() as u32).max(x0 + 1).min(img_w.max(1));
-    let y1 = ((rect[3].clamp(0.0, 1.0) * h).ceil() as u32).max(y0 + 1).min(img_h.max(1));
+    let x0 = (n[0].clamp(0.0, 1.0) * w).floor() as u32;
+    let y0 = (n[1].clamp(0.0, 1.0) * h).floor() as u32;
+    let x1 = ((n[2].clamp(0.0, 1.0) * w).ceil() as u32).max(x0 + 1).min(img_w.max(1));
+    let y1 = ((n[3].clamp(0.0, 1.0) * h).ceil() as u32).max(y0 + 1).min(img_h.max(1));
     (x0.min(img_w.max(1) - 1), y0.min(img_h.max(1) - 1), (x1 - x0).max(1), (y1 - y0).max(1))
 }
 
@@ -808,11 +957,20 @@ fn crop_pixels(rect: CropRectF, img_w: u32, img_h: u32) -> (u32, u32, u32, u32) 
 /// the old box (`anchor`, fractions of the photo) to the current
 /// pointer (`point`, fractions, clamped inside the photo): the
 /// press point stays a corner of the new box, whichever way the
-/// person drags (down-right, up-left, ...). With a ratio locked
-/// the dominant side drives and the other side follows, still
+/// person drags (down-right, up-left, ...). The result is
+/// SIGNED — [anchor, pointerCorner] — so dragging up-left (or
+/// up-right / down-left) yields a flipped/mirrored box whose
+/// normalized twin is the same rectangle: the guides follow the
+/// drag direction, the crop does not. With a ratio locked the
+/// dominant side drives and the other side follows, still
 /// anchored at the press corner and clamped to the photo edge
-/// in the drag direction. A plain click (no real drag) never
-/// reaches here — the old box stays exactly as it was.
+/// in the drag direction. No minimum size is imposed here (the
+/// anchor must stay exactly under the press point); the caller
+/// deals with it on release — a new box dragged up-left counts
+/// as flipped, so one released below the minimum side cancels
+/// the crop instead of being pushed out to size. A plain click
+/// (no real drag) never reaches here — the old box stays
+/// exactly as it was.
 fn crop_rect_from_anchor(anchor: [f32; 2], point: [f32; 2], img_w: u32, img_h: u32, ratio_wh: Option<f32>) -> CropRectF {
     let (iw, ih) = (img_w.max(1) as f32, img_h.max(1) as f32);
     let ax = anchor[0].clamp(0.0, 1.0);
@@ -834,9 +992,10 @@ fn crop_rect_from_anchor(anchor: [f32; 2], point: [f32; 2], img_w: u32, img_h: u
         if w_px > max_w { w_px = max_w; h_px = w_px / r; }
         if h_px > max_h { h_px = max_h; w_px = h_px * r; }
     }
-    let x0 = if right { ax } else { ax - w_px / iw };
-    let y0 = if down { ay } else { ay - h_px / ih };
-    crop_clamp_rect([x0, y0, x0 + w_px / iw, y0 + h_px / ih], img_w, img_h)
+    let _ = (img_w, img_h);
+    let dir_x = if right { 1.0 } else { -1.0 };
+    let dir_y = if down { 1.0 } else { -1.0 };
+    crop_clamp_coords([ax, ay, ax + dir_x * w_px / iw, ay + dir_y * h_px / ih])
 }
 
 /// Crop a decoded photo to a fraction rectangle.
@@ -1197,8 +1356,23 @@ fn straighten_reaim(s: &mut StraightenState, corr: f32, iw: u32, ih: u32) {
 
 /// Guide lines for a display helper inside screen rect `r`
 /// (the Golden Spiral is a curve, drawn from
-/// `crop_golden_spiral_points` instead).
+/// `crop_golden_spiral_points` instead), in the regular
+/// (unflipped) orientation.
 fn crop_helper_segments(helper: CropHelper, r: egui::Rect) -> Vec<(egui::Pos2, egui::Pos2)> {
+    crop_helper_segments_oriented(helper, r, false, false)
+}
+
+/// The helper's guide lines mirrored left-right (`flip_x`) and/or
+/// flipped up-down (`flip_y`) inside `r` — the four orientations
+/// a signed crop box can ask for (regular, mirror, flip,
+/// mirror+flip). The guides are built in the regular orientation
+/// and then transformed endpoint by endpoint, so the Triangle's
+/// diagonal/perpendiculars and the Golden Spiral wind the other
+/// ways exactly as a dragged-past-zero box calls for; the
+/// symmetric helpers (thirds, grid, ...) look the same either
+/// way, as they should.
+fn crop_helper_segments_oriented(helper: CropHelper, r: egui::Rect, flip_x: bool, flip_y: bool) -> Vec<(egui::Pos2, egui::Pos2)> {
+    let segs: Vec<(egui::Pos2, egui::Pos2)> = {
     let v = |f: f32| egui::pos2(r.left() + f * r.width(), r.top());
     let vb = |f: f32| egui::pos2(r.left() + f * r.width(), r.bottom());
     let hl = |f: f32| egui::pos2(r.left(), r.top() + f * r.height());
@@ -1269,6 +1443,14 @@ fn crop_helper_segments(helper: CropHelper, r: egui::Rect) -> Vec<(egui::Pos2, e
         }
         CropHelper::GoldenSpiral => Vec::new(),
     }
+    };
+    let xf = |p: egui::Pos2| {
+        egui::pos2(
+            if flip_x { r.left() + r.right() - p.x } else { p.x },
+            if flip_y { r.top() + r.bottom() - p.y } else { p.y },
+        )
+    };
+    segs.into_iter().map(|(a, b)| (xf(a), xf(b))).collect()
 }
 
 /// Points of the Golden Spiral guide inside screen rect `r`,
@@ -1291,6 +1473,18 @@ fn crop_helper_segments(helper: CropHelper, r: egui::Rect) -> Vec<(egui::Pos2, e
 /// is the one detail the captures cannot settle closer than
 /// that, as the editor handles sit on the box edges there.
 fn crop_golden_spiral_points(r: egui::Rect) -> Vec<egui::Pos2> {
+    crop_golden_spiral_points_oriented(r, false, false)
+}
+
+/// The Golden Spiral mirrored left-right (`flip_x`) and/or
+/// flipped up-down (`flip_y`): the regular spiral's points with
+/// each coordinate reflected in the box, giving the four
+/// orientations (regular: starts bottom-left, curl lower-right;
+/// mirror: starts bottom-right, curl lower-left; flip: starts
+/// top-left, curl upper-right; both: starts top-right, curl
+/// upper-left). Point order is preserved, so the curve is drawn
+/// start-to-tip exactly as the regular one is.
+fn crop_golden_spiral_points_oriented(r: egui::Rect, flip_x: bool, flip_y: bool) -> Vec<egui::Pos2> {
     if r.width() <= 0.0 || r.height() <= 0.0 {
         return Vec::new();
     }
@@ -1338,7 +1532,11 @@ fn crop_golden_spiral_points(r: egui::Rect) -> Vec<egui::Pos2> {
             _ => { rh -= side; }
         }
     }
-    pts
+    if !flip_x && !flip_y { return pts; }
+    pts.into_iter().map(|p| egui::pos2(
+        if flip_x { r.left() + r.right() - p.x } else { p.x },
+        if flip_y { r.top() + r.bottom() - p.y } else { p.y },
+    )).collect()
 }
 
 // ---------- Windows default image viewer ----------
@@ -4647,6 +4845,11 @@ struct ImageApp {
     crop_last_ratio: Option<CropRatio>,
     crop_demo: bool,
     crop_demo_helper: Option<CropHelper>,
+    /// Screenshot staging only: (--crop-demo-spiral-mirror etc.)
+    /// swap the staged crop box's corners on the named axes, so
+    /// a mirrored/flipped box (as dragging past zero produces)
+    /// can be photographed.
+    crop_demo_flip: Option<(bool, bool)>,
     // Straighten tool (single-image View): the active two-handle
     // line for one photo (None = not straightening), and
     // screenshot staging (--straighten-demo opens View with the
@@ -5161,7 +5364,7 @@ impl ImageApp {
             view_scale_pct: 0, view_load_times: HashMap::new(),
             view_press_since: None, view_hold_saved: None, view_hold_pan: Vec2::ZERO,
             slideshow: false, slideshow_last: Instant::now(), view_cache: HashMap::new(),
-            crop: None, crop_last_ratio: None, crop_demo: false, crop_demo_helper: None,
+            crop: None, crop_last_ratio: None, crop_demo: false, crop_demo_helper: None, crop_demo_flip: None,
             straighten: None, straighten_demo: false, straighten_demo_mode: StraightenMode::Horizontal,
             map_tile_zoom: 15, map_center_ll: None, map_pan: Vec2::ZERO,
             map_tiles: HashMap::new(), tile_in_flight: HashSet::new(), tile_failed: HashSet::new(),
@@ -7049,9 +7252,10 @@ impl ImageApp {
             ratio: CropRatio::FreeForm,
             swapped: false,
             drag_anchor: None,
+            min_pending: None,
         });
         self.mode = Mode::View;
-        self.set_status("Crop: drag the rectangle or its handles — or press and drag in the dimmed area outside it to start a new box anchored there — then press Accept under the rectangle or double-click inside the rectangle — Clear or Esc exits crop without changing the photo".to_string());
+        self.set_status("Crop: drag the rectangle or its handles — or press and drag in the dimmed area outside it to start a new box anchored there (dragging up-left counts as flipped) — drag a corner past the opposite edge to mirror/flip the Golden Spiral and Triangle guides (Accept crops the same rectangle either way), but a flipped rectangle released smaller than the minimum cancels the crop, so start again — then press Accept under the rectangle or double-click inside the rectangle — Clear or Esc exits crop without changing the photo".to_string());
     }
     /// Crop... from menus usable outside View: jump to the big
     /// View on the current photo first, then start cropping it.
@@ -7078,7 +7282,8 @@ impl ImageApp {
         if !matches!(c.ratio, CropRatio::FreeForm | CropRatio::LastApplied) {
             self.crop_last_ratio = Some(c.ratio);
         }
-        let full = c.rect[0] <= 0.001 && c.rect[1] <= 0.001 && c.rect[2] >= 0.999 && c.rect[3] >= 0.999;
+        let n = crop_normalized_rect(c.rect);
+        let full = n[0] <= 0.001 && n[1] <= 0.001 && n[2] >= 0.999 && n[3] >= 0.999;
         if full {
             self.set_status("Crop cleared — picture unchanged".to_string());
             return;
@@ -10229,6 +10434,22 @@ impl ImageApp {
     /// guides and handles, then the floating toolbar. No-ops
     /// when no crop is active. The rectangle is always
     /// axis-aligned — no rotation handle, by the person's rule.
+    /// Its corners are signed: dragging a handle past the
+    /// opposite edge flips that axis (the width/height passes
+    /// through zero), and the Golden Spiral / Triangle guides
+    /// are drawn mirrored/flipped to match, while the box
+    /// itself is drawn normalized. Handles are identified by
+    /// their SIGNED corner (kind 0 is always corner [x0,y0],
+    /// wherever on screen that currently sits), so the grabbed
+    /// handle follows the pointer continuously across the flip
+    /// instead of teleporting to the opposite edge. The minimum
+    /// size is only dealt with when the pointer is released, by
+    /// moving the dragged corner outward (`min_pending`) —
+    /// except a flipped side below the minimum, which cancels
+    /// the whole crop on release instead (photo untouched; the
+    /// person starts a fresh crop). That applies the same to a
+    /// handle flipped past the opposite edge and to a new box
+    /// dragged up-left in the dimmed area.
     /// Pressing and dragging in the dimmed area outside the
     /// rectangle starts a new box anchored at the press point.
     /// Double-clicking inside the rectangle accepts and applies
@@ -10242,7 +10463,10 @@ impl ImageApp {
             egui::pos2(img_rect.left() + r[2] * img_rect.width(), img_rect.top() + r[3] * img_rect.height()),
         );
         let mut rect = crop.rect;
-        let screen0 = to_screen(rect);
+        // The box as drawn (border, dim, body) is the normalized
+        // rectangle; the signed corners only steer the guides
+        // and the handle identities below.
+        let screen0 = to_screen(crop_normalized_rect(rect));
         // The dimmed area outside the box, created FIRST (hence
         // lowest): pressing and dragging here starts a brand-new
         // crop box anchored at the press point. The handles and
@@ -10251,16 +10475,35 @@ impl ImageApp {
         // (press and release, no real drag) leaves the box alone.
         let outside = ui.interact(img_rect, egui::Id::new("crop_outside"), Sense::click_and_drag());
         let mut anchor_next = crop.drag_anchor;
-        // Handles: 0 TL, 1 T, 2 TR, 3 R, 4 BR, 5 B, 6 BL, 7 L.
+        let mut min_next = crop.min_pending;
+        // Handles by SIGNED corner: 0 = [x0,y0], 1 = top-mid
+        // (y0), 2 = [x1,y0], 3 = right-mid (x1), 4 = [x1,y1],
+        // 5 = bottom-mid (y1), 6 = [x0,y1], 7 = left-mid (x0).
+        // In a regular box these are TL, T, TR, R, BR, B, BL, L;
+        // in a flipped box the same handle sits at the opposite
+        // visual corner, which is what lets a drag carry it
+        // straight through zero. Corner cursors follow the
+        // visual corner the signed corner currently occupies.
+        let sp = |fx: f32, fy: f32| egui::pos2(
+            img_rect.left() + fx * img_rect.width(),
+            img_rect.top() + fy * img_rect.height());
+        let (sx0, sy0, sx1, sy1) = (rect[0], rect[1], rect[2], rect[3]);
+        let mx = (sx0 + sx1) / 2.0;
+        let my = (sy0 + sy1) / 2.0;
+        let x0_left = sx0 <= sx1;
+        let y0_top = sy0 <= sy1;
+        let corner_cursor = |at_left: bool, at_top: bool| {
+            if at_left == at_top { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw }
+        };
         let handle_pts: [(usize, egui::Pos2, egui::CursorIcon); 8] = [
-            (0, screen0.left_top(), egui::CursorIcon::ResizeNwSe),
-            (1, egui::pos2(screen0.center().x, screen0.top()), egui::CursorIcon::ResizeVertical),
-            (2, screen0.right_top(), egui::CursorIcon::ResizeNeSw),
-            (3, egui::pos2(screen0.right(), screen0.center().y), egui::CursorIcon::ResizeHorizontal),
-            (4, screen0.right_bottom(), egui::CursorIcon::ResizeNwSe),
-            (5, egui::pos2(screen0.center().x, screen0.bottom()), egui::CursorIcon::ResizeVertical),
-            (6, egui::pos2(screen0.left(), screen0.bottom()), egui::CursorIcon::ResizeNeSw),
-            (7, egui::pos2(screen0.left(), screen0.center().y), egui::CursorIcon::ResizeHorizontal),
+            (0, sp(sx0, sy0), corner_cursor(x0_left, y0_top)),
+            (1, sp(mx, sy0), egui::CursorIcon::ResizeVertical),
+            (2, sp(sx1, sy0), corner_cursor(!x0_left, y0_top)),
+            (3, sp(sx1, my), egui::CursorIcon::ResizeHorizontal),
+            (4, sp(sx1, sy1), corner_cursor(!x0_left, !y0_top)),
+            (5, sp(mx, sy1), egui::CursorIcon::ResizeVertical),
+            (6, sp(sx0, sy1), corner_cursor(x0_left, !y0_top)),
+            (7, sp(sx0, my), egui::CursorIcon::ResizeHorizontal),
         ];
         let mut hover_handle = false;
         let mut accept_on_double_click = false;
@@ -10274,14 +10517,58 @@ impl ImageApp {
         if !ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary)) {
             // Released (or never pressed): no outside drag is in
             // progress, whatever widget the pointer now hovers.
+            // A drag may have left a side narrower than the
+            // minimum: restore it now, moving the dragged corner
+            // outward so it stays where the pointer left it.
+            // Exception, by the person's rule: if the drag flipped
+            // a side (a handle past the opposite edge, or a new
+            // box dragged up-left) and that flipped side is still
+            // below the minimum, cancel the crop outright — the
+            // photo is untouched and they can start again — rather
+            // than pushing the corner out to the minimum.
+            if let Some((mx_idx, my_idx)) = crop.min_pending {
+                if crop_flipped_too_small(rect, iw, ih) {
+                    self.crop = None;
+                    self.set_status("Crop cancelled — the flipped rectangle was smaller than the minimum size; the picture is unchanged. Start Crop again to try a new rectangle".to_string());
+                    return;
+                }
+                rect = crop_enforce_min_size(rect, iw, ih, mx_idx, my_idx);
+                min_next = None;
+            }
             anchor_next = None;
         }
         if let Some((kind, delta)) = drag {
             anchor_next = None;
             let dx = delta.x / img_rect.width().max(1.0);
             let dy = delta.y / img_rect.height().max(1.0);
-            let old_w_px = (rect[2] - rect[0]) * iw as f32;
-            let old_h_px = (rect[3] - rect[1]) * ih as f32;
+            // Magnitudes, for the ratio-lock drive decision: a
+            // flipped side's signed size is negative, but how
+            // much it *changed* is what matters here.
+            let old_w_px = ((rect[2] - rect[0]) * iw as f32).abs();
+            let old_h_px = ((rect[3] - rect[1]) * ih as f32).abs();
+            // Handle kinds are signed-corner identities, so the
+            // indices moved are the same in every orientation —
+            // dragging kind 0 always moves [x0, y0], even when
+            // that corner is currently at the visual top-right.
+            // No minimum size is imposed mid-drag (only the
+            // photo edges clamp): a corner may pass the opposite
+            // one, flipping that axis, and keep following the
+            // pointer out the other side. `min_pending` records
+            // the signed indices moved so release can restore
+            // the minimum by pushing this same corner outward —
+            // or cancel the crop if a flipped side is still too
+            // small (see the release branch above).
+            let (mx_idx, my_idx): (Option<usize>, Option<usize>) = match kind {
+                0 => (Some(0), Some(1)),
+                1 => (None, Some(1)),
+                2 => (Some(2), Some(1)),
+                3 => (Some(2), None),
+                4 => (Some(2), Some(3)),
+                5 => (None, Some(3)),
+                6 => (Some(0), Some(3)),
+                _ => (Some(0), None),
+            };
+            min_next = Some((mx_idx, my_idx));
             match kind {
                 0 => { rect[0] += dx; rect[1] += dy; }
                 1 => { rect[1] += dy; }
@@ -10292,16 +10579,16 @@ impl ImageApp {
                 6 => { rect[0] += dx; rect[3] += dy; }
                 _ => { rect[0] += dx; }
             }
-            rect = crop_clamp_rect(rect, iw, ih);
+            rect = crop_clamp_coords(rect);
             if let Some(ratio) = crop_ratio_value(crop.ratio, crop.swapped, iw, ih, last_ratio) {
-                let dw = ((rect[2] - rect[0]) * iw as f32 - old_w_px).abs();
-                let dh = ((rect[3] - rect[1]) * ih as f32 - old_h_px).abs();
+                let dw = (((rect[2] - rect[0]) * iw as f32).abs() - old_w_px).abs();
+                let dh = (((rect[3] - rect[1]) * ih as f32).abs() - old_h_px).abs();
                 let drive_width = match kind {
                     3 | 7 => true,
                     1 | 5 => false,
                     _ => dw >= dh,
                 };
-                rect = crop_constrain_ratio(rect, iw, ih, ratio, drive_width);
+                rect = crop_constrain_ratio_inner(rect, iw, ih, ratio, drive_width, false);
             }
         } else if !hover_handle {
             // Dragging the rectangle body moves it whole.
@@ -10331,7 +10618,7 @@ impl ImageApp {
             // latched for the whole drag. Afterwards the new box
             // moves and resizes like any other (body/handles).
             let body_active = body.is_pointer_button_down_on();
-            if body_active { anchor_next = None; }
+            if body_active { anchor_next = None; min_next = None; }
             if outside.hovered() && !body.hovered() { ctx.set_cursor_icon(egui::CursorIcon::Crosshair); }
             let primary_down = ctx.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
             if !primary_down {
@@ -10353,15 +10640,22 @@ impl ImageApp {
                 };
                 if let (Some(a), Some(h)) = (anchor, here) {
                     anchor_next = Some(a);
+                    // The pointer corner is the signed second
+                    // corner [x1, y1] of the new box: on release
+                    // the minimum size is restored by moving it
+                    // outward, keeping the press anchor exact —
+                    // except an up-left (flipped) new box released
+                    // below the minimum, which cancels the crop.
+                    min_next = Some((Some(2), Some(3)));
                     rect = crop_rect_from_anchor(a, to_frac(h), iw, ih,
                         crop_ratio_value(crop.ratio, crop.swapped, iw, ih, last_ratio));
                 }
             }
         }
-        if rect != crop.rect || anchor_next != crop.drag_anchor {
-            if let Some(c) = &mut self.crop { c.rect = rect; c.drag_anchor = anchor_next; }
+        if rect != crop.rect || anchor_next != crop.drag_anchor || min_next != crop.min_pending {
+            if let Some(c) = &mut self.crop { c.rect = rect; c.drag_anchor = anchor_next; c.min_pending = min_next; }
         }
-        let screen = to_screen(rect);
+        let screen = to_screen(crop_normalized_rect(rect));
         // Dim the part of the photo that will be removed.
         let dim = Color32::from_rgba_unmultiplied(0, 0, 0, 165);
         let clipped = ui.painter().with_clip_rect(img_rect);
@@ -10375,16 +10669,21 @@ impl ImageApp {
             let s = s.intersect(img_rect);
             if s.width() > 0.0 && s.height() > 0.0 { clipped.rect_filled(s, 0.0, dim); }
         }
-        // Display helper guides inside the rectangle.
+        // Display helper guides inside the rectangle, oriented
+        // by the signed corners: a box dragged past zero on an
+        // axis mirrors/flips the Golden Spiral and Triangle
+        // guides (the other helpers are symmetric, so they draw
+        // the same either way).
         let guide = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 185));
+        let (flip_x, flip_y) = (crop_flip_x(rect), crop_flip_y(rect));
         if crop.helper == CropHelper::GoldenSpiral {
-            let pts = crop_golden_spiral_points(screen);
+            let pts = crop_golden_spiral_points_oriented(screen, flip_x, flip_y);
             let gp = clipped.with_clip_rect(screen);
             for w in pts.windows(2) {
                 gp.line_segment([w[0], w[1]], guide);
             }
         } else {
-            for (a, b) in crop_helper_segments(crop.helper, screen) {
+            for (a, b) in crop_helper_segments_oriented(crop.helper, screen, flip_x, flip_y) {
                 clipped.line_segment([a, b], guide);
             }
         }
@@ -10746,6 +11045,12 @@ impl ImageApp {
             self.start_crop(p);
             if let Some(h) = self.crop_demo_helper.take() {
                 if let Some(c) = &mut self.crop { c.helper = h; }
+            }
+            if let Some((fx, fy)) = self.crop_demo_flip.take() {
+                if let Some(c) = &mut self.crop {
+                    if fx { c.rect.swap(0, 2); }
+                    if fy { c.rect.swap(1, 3); }
+                }
             }
         }
         // Screenshot staging (--straighten-demo): straighten
@@ -16068,6 +16373,7 @@ fn main() -> Result<(), eframe::Error> {
     // can be photographed for checking.
     let mut start_crop_demo = false;
     let mut start_crop_helper: Option<CropHelper> = None;
+    let mut start_crop_flip: Option<(bool, bool)> = None;
     // --straighten-demo opens the big View on a synthetic
     // tilted-horizon photo with the straighten line active
     // (and --straighten-demo-vertical in Vertical mode), so
@@ -16201,9 +16507,24 @@ fn main() -> Result<(), eframe::Error> {
         } else if args[i].starts_with("--crop-demo-") {
             // --crop-demo-spiral / -golden / -diagonal / -triangle
             // / -grid: the crop demo with that Display Helper.
+            // A -mirror / -flip / -mirrorflip suffix stages the
+            // box flipped on that axis (corners swapped), as
+            // dragging a handle past the opposite edge leaves
+            // it: --crop-demo-spiral-mirror, -triangle-flip, ...
             start_crop_demo = true;
             initial_mode = Some(Mode::View);
-            start_crop_helper = Some(match &args[i]["--crop-demo-".len()..] {
+            let suffix = &args[i]["--crop-demo-".len()..];
+            let (name, flip) = if let Some(n) = suffix.strip_suffix("-mirrorflip") {
+                (n, Some((true, true)))
+            } else if let Some(n) = suffix.strip_suffix("-mirror") {
+                (n, Some((true, false)))
+            } else if let Some(n) = suffix.strip_suffix("-flip") {
+                (n, Some((false, true)))
+            } else {
+                (suffix, None)
+            };
+            start_crop_flip = flip;
+            start_crop_helper = Some(match name {
                 "spiral" => CropHelper::GoldenSpiral,
                 "golden" => CropHelper::GoldenRatio,
                 "diagonal" => CropHelper::Diagonal,
@@ -16479,7 +16800,7 @@ fn main() -> Result<(), eframe::Error> {
         if start_view_menu_demo { app.view_menu_demo = true; }
         if start_manage_menu_demo { app.manage_menu_demo = true; }
         if start_zoom_menu_demo { app.zoom_menu_demo = true; }
-        if start_crop_demo { app.crop_demo = true; app.crop_demo_helper = start_crop_helper; }
+        if start_crop_demo { app.crop_demo = true; app.crop_demo_helper = start_crop_helper; app.crop_demo_flip = start_crop_flip; }
         if start_straighten_demo {
             let demo = stage_straighten_demo();
             let first = demo.join("sea_horizon.jpg");
@@ -16876,6 +17197,195 @@ mod folder_selection_tests {
     }
 
     #[test]
+    fn crop_flipped_box_normalizes_to_the_same_pixels() {
+        // (10,20)-(100,50) and (100,50)-(10,20) are the same crop:
+        // every corner order of one box gives identical pixels.
+        let base: CropRectF = [0.125, 0.25, 1.0, 0.62];
+        let variants: [CropRectF; 4] = [
+            base,
+            [base[2], base[1], base[0], base[3]],
+            [base[0], base[3], base[2], base[1]],
+            [base[2], base[3], base[0], base[1]],
+        ];
+        assert!(!crop_flip_x(base) && !crop_flip_y(base));
+        assert!(crop_flip_x(variants[1]) && !crop_flip_y(variants[1]), "mirror only");
+        assert!(!crop_flip_x(variants[2]) && crop_flip_y(variants[2]), "flip only");
+        assert!(crop_flip_x(variants[3]) && crop_flip_y(variants[3]), "mirror+flip");
+        let expect = crop_pixels(base, 800, 600);
+        for v in variants {
+            assert_eq!(crop_normalized_rect(v), base, "normalized twin of {:?}", v);
+            assert_eq!(crop_pixels(v, 800, 600), expect, "same pixel box for {:?}", v);
+        }
+        // And the actual cropped image bytes match, quadrant test:
+        // a flipped selection crops the same red/blue halves.
+        let mut img = image::RgbImage::new(100, 80);
+        for y in 0..80 { for x in 0..100 {
+            img.put_pixel(x, y, if x < 50 { image::Rgb([200, 40, 40]) } else { image::Rgb([40, 40, 200]) });
+        } }
+        let img = image::DynamicImage::ImageRgb8(img);
+        let regular = apply_crop_frac(&img, [0.5, 0.25, 1.0, 0.75]).to_rgba8();
+        let flipped = apply_crop_frac(&img, [1.0, 0.75, 0.5, 0.25]).to_rgba8();
+        assert_eq!(regular.as_raw(), flipped.as_raw(), "flipped corners crop identical pixels");
+        assert_eq!((flipped.width(), flipped.height()), (50, 40));
+    }
+
+    #[test]
+    fn crop_helpers_render_mirrored_and_flipped_four_ways() {
+        let r = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(300.0, 200.0));
+        let frac = |p: egui::Pos2| ((p.x - r.left()) / r.width(), (p.y - r.top()) / r.height());
+        // Golden Spiral: four distinct orientations. Regular
+        // starts at the bottom-left and curls in the
+        // lower-right; mirroring moves the start to
+        // bottom-right / curl lower-left, flipping to
+        // top-left / upper-right, both to top-right /
+        // upper-left. Every point is the regular point reflected.
+        let regular = crop_golden_spiral_points(r);
+        let corners = [
+            ((false, false), r.left_bottom()),
+            ((true, false), r.right_bottom()),
+            ((false, true), r.left_top()),
+            ((true, true), r.right_top()),
+        ];
+        for ((fx, fy), start) in corners {
+            let pts = crop_golden_spiral_points_oriented(r, fx, fy);
+            assert_eq!(pts.len(), regular.len(), "same curve, mirrored/flipped ({fx},{fy})");
+            assert!((pts[0] - start).length() < 0.01, "spiral start for ({fx},{fy}): {:?} != {:?}", pts[0], start);
+            for (p, q) in pts.iter().zip(regular.iter()) {
+                let expect = egui::pos2(
+                    if fx { r.left() + r.right() - q.x } else { q.x },
+                    if fy { r.top() + r.bottom() - q.y } else { q.y });
+                assert!((*p - expect).length() < 0.01, "point reflection ({fx},{fy}): {:?} != {:?}", p, expect);
+            }
+            let (tx, ty) = frac(pts[pts.len() - 1]);
+            let (rx, ry) = frac(regular[regular.len() - 1]);
+            let (ex, ey) = (if fx { 1.0 - rx } else { rx }, if fy { 1.0 - ry } else { ry });
+            assert!((tx - ex).abs() < 0.01 && (ty - ey).abs() < 0.01,
+                "inner tip reflects to ({ex:.3},{ey:.3}) for ({fx},{fy}), got ({tx:.3},{ty:.3})");
+        }
+        // Triangle: the main diagonal swaps to the other diagonal
+        // under mirror or flip, and mirror+flip (a half turn)
+        // brings the same drawing back — the triangle helper is
+        // symmetric under a half turn, so it has two distinct
+        // drawings where the spiral has four.
+        let has_seg = |segs: &[(egui::Pos2, egui::Pos2)], a: egui::Pos2, b: egui::Pos2| {
+            segs.iter().any(|(x, y)| (*x - a).length() < 0.01 && (*y - b).length() < 0.01)
+        };
+        let bl = egui::pos2(r.left(), r.bottom());
+        let tr = egui::pos2(r.right(), r.top());
+        let tl = r.left_top();
+        let br = r.right_bottom();
+        let tri_reg = crop_helper_segments_oriented(CropHelper::Triangle, r, false, false);
+        assert!(has_seg(&tri_reg, bl, tr), "regular diagonal BL-TR: {:?}", tri_reg);
+        let tri_mx = crop_helper_segments_oriented(CropHelper::Triangle, r, true, false);
+        assert!(has_seg(&tri_mx, br, tl), "mirrored diagonal BR-TL: {:?}", tri_mx);
+        assert!(tri_mx.iter().any(|(a, b)| (*a - tr).length() < 0.01 || (*b - tr).length() < 0.01),
+            "mirrored perpendiculars start at TR: {:?}", tri_mx);
+        let tri_fy = crop_helper_segments_oriented(CropHelper::Triangle, r, false, true);
+        assert!(has_seg(&tri_fy, tl, br), "flipped diagonal TL-BR: {:?}", tri_fy);
+        let tri_both = crop_helper_segments_oriented(CropHelper::Triangle, r, true, true);
+        assert_eq!(tri_both.len(), tri_reg.len());
+        for (a, b) in &tri_reg {
+            // Unordered endpoints: a half turn reverses each
+            // segment's direction but draws the same lines.
+            let found = tri_both.iter().any(|(x, y)| {
+                (*x - *a).length() < 0.01 && (*y - *b).length() < 0.01
+                    || (*x - *b).length() < 0.01 && (*y - *a).length() < 0.01
+            });
+            assert!(found, "mirror+flip triangle is the regular drawing turned half way round: {:?}", tri_both);
+        }
+        // Symmetric helpers draw the same lines in every
+        // orientation (thirds lines swap places): the flip is a
+        // no-op for them, exactly as the person said.
+        for helper in [CropHelper::RuleOfThirds, CropHelper::GoldenRatio, CropHelper::Diagonal, CropHelper::Grid10] {
+            let reg = crop_helper_segments_oriented(helper, r, false, false);
+            let both = crop_helper_segments_oriented(helper, r, true, true);
+            assert_eq!(reg.len(), both.len(), "{:?} segment count", helper);
+            for (a, b) in &reg {
+                let found = both.iter().any(|(x, y)| {
+                    ((*x - *a).length() < 0.01 && (*y - *b).length() < 0.01)
+                        || ((*x - *b).length() < 0.01 && (*y - *a).length() < 0.01)
+                });
+                assert!(found, "{:?} line {:?} still drawn when flipped", helper, (a, b));
+            }
+        }
+    }
+
+    #[test]
+    fn crop_enforce_min_size_moves_the_dragged_corner_outward() {
+        // 800x600 photo: minimum side is 16px = 0.02 x 0.02667.
+        // Flipped x, dragging corner x0 (just past x1): x0 is
+        // pushed further out, away from x1, to a 16px side —
+        // x1 stays and the box stays flipped.
+        let r = crop_enforce_min_size([0.515, 0.2, 0.5, 0.8], 800, 600, Some(0), None);
+        assert!((r[0] - 0.52).abs() < 1e-6 && (r[2] - 0.5).abs() < 1e-6, "dragged x0 pushed out to 16px: {:?}", r);
+        assert!(crop_flip_x(r), "still flipped: {:?}", r);
+        // Flipped y, dragging corner y0: y0 gives way, y1 stays.
+        let r = crop_enforce_min_size([0.2, 0.51, 0.8, 0.5], 800, 600, None, Some(1));
+        assert!((r[1] - (0.5 + 16.0 / 600.0)).abs() < 1e-5 && (r[3] - 0.5).abs() < 1e-6, "dragged y0 pushed out: {:?}", r);
+        assert!(crop_flip_y(r), "still flipped: {:?}", r);
+        // No dragged corner named: the second corner moves (the
+        // pre-flip behaviour for a regular box).
+        let r = crop_enforce_min_size([0.5, 0.2, 0.505, 0.8], 800, 600, None, None);
+        assert!((r[2] - 0.52).abs() < 1e-6 && (r[0] - 0.5).abs() < 1e-6, "default min expansion: {:?}", r);
+        // A box already big enough is untouched, flip included.
+        let ok: CropRectF = [0.8, 0.9, 0.2, 0.1];
+        assert_eq!(crop_enforce_min_size(ok, 800, 600, Some(0), Some(1)), ok);
+    }
+
+    #[test]
+    fn crop_flipped_side_below_the_minimum_is_too_small_and_cancels_on_release() {
+        // 800x600 photo: minimum side is 16px = 0.02 x 0.02667.
+        // Flipped on x and only 12px wide (0.515 -> 0.5): too
+        // small — the overlay cancels the crop on release
+        // instead of pushing the corner out to 16px.
+        assert!(crop_flipped_too_small([0.515, 0.2, 0.5, 0.8], 800, 600),
+            "flipped x, 12px wide");
+        // Flipped on y and only ~6px tall (0.51 -> 0.5): too small.
+        assert!(crop_flipped_too_small([0.2, 0.51, 0.8, 0.5], 800, 600),
+            "flipped y, 6px tall");
+        // Mirror+flip (a new box dragged up-left) tiny on both
+        // axes: too small.
+        assert!(crop_flipped_too_small([0.505, 0.505, 0.5, 0.5], 800, 600),
+            "mirror+flip sliver");
+        // Flipped but comfortably over the minimum on the flipped
+        // axis: keeps its flip, no cancel.
+        assert!(!crop_flipped_too_small([0.98, 0.13, 0.83, 0.87], 800, 600),
+            "flipped x, 120px wide");
+        assert!(!crop_flipped_too_small([0.17, 0.9, 0.83, 0.13], 800, 600),
+            "flipped y, 462px tall");
+        // Flipped exactly at the minimum (16px of 1024 = 1/64,
+        // exact in binary floating point): not below it, so no
+        // cancel.
+        assert!(!crop_flipped_too_small([0.515625, 0.2, 0.5, 0.8], 1024, 600),
+            "flipped x, exactly 16px of 1024 is the minimum, not below it");
+        // The same tiny sizes WITHOUT a flip are not this case:
+        // a regular tiny side keeps the old push-out-to-minimum
+        // behaviour (`crop_enforce_min_size` above).
+        assert!(!crop_flipped_too_small([0.5, 0.2, 0.505, 0.8], 800, 600),
+            "regular 4px-wide box is not a flipped-too-small");
+        assert!(!crop_flipped_too_small([0.2, 0.5, 0.8, 0.505], 800, 600),
+            "regular 3px-tall box is not a flipped-too-small");
+        // A big regular box is of course fine.
+        assert!(!crop_flipped_too_small([0.17, 0.13, 0.83, 0.87], 800, 600),
+            "regular starting box");
+    }
+
+    #[test]
+    fn crop_ratio_lock_keeps_each_axis_sign_when_a_drag_crosses_zero() {
+        // After a corner drag crosses the opposite x edge the
+        // width is signed negative while the height stayed
+        // positive. Locking 3x4 must follow the width magnitude
+        // but keep the height's own (positive) sign: only x is
+        // flipped afterwards.
+        let r = crop_constrain_ratio([0.82, 0.2, 0.2, 0.6], 800, 1000, 0.75, true);
+        assert!(crop_flip_x(r) && !crop_flip_y(r), "only x flipped: {:?}", r);
+        let wp = ((r[2] - r[0]) * 800.0).abs();
+        let hp = ((r[3] - r[1]) * 1000.0).abs();
+        assert!((wp / hp - 0.75).abs() < 1e-3, "3x4 magnitude kept: {}x{} {:?}", wp, hp, r);
+        assert!(r.iter().all(|v| *v >= -1e-6 && *v <= 1.0 + 1e-6), "inside the photo: {:?}", r);
+    }
+
+    #[test]
     fn crop_output_path_adds_crop_once() {
         let in_dir = PathBuf::from("photos").join("image.jpg");
         assert_eq!(crop_output_path(&in_dir), PathBuf::from("photos").join("image-crop.jpg"));
@@ -17012,16 +17522,197 @@ mod folder_selection_tests {
     }
 
     #[test]
+    fn crop_handle_dragged_past_the_opposite_edge_flips_the_box() {
+        // End-to-end through view_mode: the signed top-left
+        // handle (kind 0, at fractions (.17,.13) on screen at
+        // (85, 61.25)) is dragged right, past the right edge
+        // (.83), and out the other side to .92 and then .98 —
+        // all in ONE press. The handle follows the pointer the
+        // whole way (it does not teleport to the visual
+        // top-left), the box flips on x only, and releasing
+        // keeps the flip. Dragging the same signed corner back
+        // across restores the regular orientation. The photo
+        // never pans.
+        let root = temp_root("crop_flip_drag");
+        image::RgbImage::from_pixel(800, 600, image::Rgb([70, 110, 160]))
+            .save(root.join("a.png")).expect("flip-drag test image");
+        let mut app = ImageApp::new(Some(root.clone()), None, None, None);
+        poll_until_loaded(&mut app);
+        app.face_store = None;
+        let i = app.photos.iter().position(|p| p.name == "a.png").expect("a.png listed");
+        app.open_in_view(i);
+        let path = app.photos[i].path.clone();
+        app.start_crop(path);
+        app.crop.as_mut().unwrap().helper = CropHelper::GoldenSpiral;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let mut frame = |app: &mut ImageApp, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.events = events;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| app.view_mode(ui, ctx));
+            });
+        };
+        let button = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default(),
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.crop.as_ref().expect("crop active").rect, [0.17, 0.13, 0.83, 0.87]);
+        let tl = egui::pos2(85.0, 61.25);
+        frame(&mut app, vec![egui::Event::PointerMoved(tl)]);
+        frame(&mut app, vec![button(true, tl)]);
+        // Past the right edge (.83 -> screen x 415) to .92 (460).
+        frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(460.0, 61.25))]);
+        frame(&mut app, vec![]);
+        let mid = app.crop.as_ref().expect("crop active mid-drag").rect;
+        assert!((mid[0] - 0.92).abs() < 0.03, "dragged corner followed the pointer past the opposite edge: {:?}", mid);
+        assert!((mid[2] - 0.83).abs() < 0.02, "far edge stayed put: {:?}", mid);
+        assert!(crop_flip_x(mid) && !crop_flip_y(mid), "x flipped, y regular: {:?}", mid);
+        // Same press, further right to .98 (490): the handle is
+        // still the grabbed corner, now at the visual top-right.
+        frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(490.0, 61.25))]);
+        frame(&mut app, vec![]);
+        let further = app.crop.as_ref().expect("crop active").rect;
+        assert!((further[0] - 0.98).abs() < 0.03, "handle kept following in the same drag: {:?}", further);
+        assert!(crop_flip_x(further), "still flipped: {:?}", further);
+        frame(&mut app, vec![button(false, egui::pos2(490.0, 61.25))]);
+        frame(&mut app, vec![]);
+        let released = app.crop.as_ref().expect("crop active after release").rect;
+        assert!(crop_flip_x(released), "flip survives release: {:?}", released);
+        assert!((released[0] - 0.98).abs() < 0.03, "released corner stayed put: {:?}", released);
+        // The normalized box on screen is [.83, .13, .98, .87]:
+        // the same rectangle the flipped corners name.
+        let n = crop_normalized_rect(released);
+        assert!((n[0] - 0.83).abs() < 0.02 && (n[2] - 0.98).abs() < 0.03, "normalized box: {:?}", n);
+        // And dragging that same signed corner (now visual
+        // top-right, on screen at (490, 61.25)) back left past
+        // the opposite edge un-flips the box.
+        frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(490.0, 61.25))]);
+        frame(&mut app, vec![button(true, egui::pos2(490.0, 61.25))]);
+        frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(300.0, 61.25))]);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![button(false, egui::pos2(300.0, 61.25))]);
+        frame(&mut app, vec![]);
+        let back = app.crop.as_ref().expect("crop active after dragging back").rect;
+        assert!(!crop_flip_x(back), "dragging back across un-flips: {:?}", back);
+        assert!((back[0] - 0.60).abs() < 0.04, "corner landed where dragged back to: {:?}", back);
+        assert_eq!(app.view_pan, Vec2::ZERO, "dragging a crop handle past the edge panned the photo");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn crop_flipped_too_small_on_release_cancels_the_crop() {
+        // End-to-end through view_mode (as the flip-drag test):
+        // an 800x600 photo fitted into 500x400 (image rect
+        // 500x375 at y=12.5), crop starting at [.17,.13,.83,.87].
+        // The person's rule: a flipped side released below the
+        // ~16px minimum cancels the crop (photo untouched, start
+        // again) instead of being pushed out to the minimum —
+        // whether the flip came from a handle dragged past the
+        // opposite edge or from a brand-new box dragged up-left
+        // outside the old one. A regular (un-flipped) tiny side
+        // keeps the old push-out-to-minimum behaviour.
+        let root = temp_root("crop_flip_too_small");
+        image::RgbImage::from_pixel(800, 600, image::Rgb([70, 110, 160]))
+            .save(root.join("a.png")).expect("flipped-too-small test image");
+        let mut app = ImageApp::new(Some(root.clone()), None, None, None);
+        poll_until_loaded(&mut app);
+        app.face_store = None;
+        let i = app.photos.iter().position(|p| p.name == "a.png").expect("a.png listed");
+        app.open_in_view(i);
+        let path = app.photos[i].path.clone();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let mut frame = |app: &mut ImageApp, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.events = events;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| app.view_mode(ui, ctx));
+            });
+        };
+        let button = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default(),
+        };
+        let drag = |app: &mut ImageApp, from: egui::Pos2, to: egui::Pos2| {
+            frame(app, vec![egui::Event::PointerMoved(from)]);
+            frame(app, vec![button(true, from)]);
+            frame(app, vec![egui::Event::PointerMoved(to)]);
+            frame(app, vec![]);
+            frame(app, vec![button(false, to)]);
+            frame(app, vec![]);
+        };
+
+        // Regular tiny side: dragging the bottom-right handle
+        // (415, 338.75) left to x=90 leaves an 8px-wide regular
+        // box; releasing pushes it back out to the 16px minimum
+        // and the crop stays alive.
+        app.start_crop(path.clone());
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        drag(&mut app, egui::pos2(415.0, 338.75), egui::pos2(90.0, 338.75));
+        let r = app.crop.as_ref().expect("regular tiny box survives release at the minimum").rect;
+        assert!(!crop_flip_x(r) && !crop_flip_y(r), "still regular: {:?}", r);
+        assert!(((r[2] - r[0]) * 800.0).abs() >= 16.0 - 0.01, "pushed out to the 16px minimum: {:?}", r);
+
+        // Flipped tiny side by handle: drag the signed top-left
+        // handle (85, 61.25) right, just past the right edge
+        // (415) to 420 — an 8px-wide flipped box. Releasing
+        // cancels the crop instead of pushing the corner out.
+        app.start_crop(path.clone());
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        let tl = egui::pos2(85.0, 61.25);
+        frame(&mut app, vec![egui::Event::PointerMoved(tl)]);
+        frame(&mut app, vec![button(true, tl)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(420.0, 61.25))]);
+        frame(&mut app, vec![]);
+        let mid = app.crop.as_ref().expect("crop active mid-drag").rect;
+        assert!(crop_flip_x(mid) && !crop_flip_y(mid), "x flipped mid-drag: {:?}", mid);
+        assert!(((mid[0] - mid[2]) * 800.0) < 16.0, "flipped side below the minimum mid-drag: {:?}", mid);
+        frame(&mut app, vec![button(false, egui::pos2(420.0, 61.25))]);
+        frame(&mut app, vec![]);
+        assert!(app.crop.is_none(), "flipped-too-small release cancels the crop");
+        assert!(app.status_msg.contains("Crop cancelled") && app.status_msg.contains("smaller than the minimum"),
+            "cancel is explained: {:?}", app.status_msg);
+        assert_eq!(app.mode, Mode::View, "still showing the same photo");
+        assert!(!root.join("a-crop.png").exists(), "cancelled crop writes no file");
+
+        // Flipped tiny side by a new up-left outside drag: press
+        // in the dimmed top-right at (475, 30) and drag a few
+        // pixels up-left. That counts as mirror+flip; released
+        // below the minimum it cancels the crop the same way.
+        app.start_crop(path.clone());
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        drag(&mut app, egui::pos2(475.0, 30.0), egui::pos2(470.0, 26.5));
+        assert!(app.crop.is_none(), "tiny up-left new box cancels the crop on release");
+        assert!(app.status_msg.contains("Crop cancelled") && app.status_msg.contains("smaller than the minimum"),
+            "cancel is explained: {:?}", app.status_msg);
+        assert_eq!(app.mode, Mode::View, "still showing the same photo");
+        assert!(!root.join("a-crop.png").exists(), "cancelled crop writes no file");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn crop_new_box_from_outside_drag_is_anchored_at_the_press_point() {
         // Down-right drag: the press point is the new box's
         // top-left corner.
         let r = crop_rect_from_anchor([0.1, 0.1], [0.5, 0.5], 800, 600, None);
         assert!((r[0] - 0.1).abs() < 1e-6 && (r[1] - 0.1).abs() < 1e-6, "top-left at the press point: {:?}", r);
         assert!((r[2] - 0.5).abs() < 1e-6 && (r[3] - 0.5).abs() < 1e-6, "bottom-right at the pointer: {:?}", r);
-        // Up-left drag: the press point is the bottom-right corner.
+        // Up-left drag: the press point is the SIGNED first
+        // corner, so the box is mirror+flip — [anchor, pointer]
+        // = [0.7,0.7, 0.4,0.3] — whose normalized twin is the
+        // same rectangle a down-right drag to the same corners
+        // would give. Only the helper orientation differs.
         let r = crop_rect_from_anchor([0.7, 0.7], [0.4, 0.3], 800, 600, None);
-        assert!((r[0] - 0.4).abs() < 1e-6 && (r[1] - 0.3).abs() < 1e-6, "up-left drag starts at the pointer: {:?}", r);
-        assert!((r[2] - 0.7).abs() < 1e-6 && (r[3] - 0.7).abs() < 1e-6, "press point stays the corner: {:?}", r);
+        assert!((r[0] - 0.7).abs() < 1e-6 && (r[1] - 0.7).abs() < 1e-6, "press point stays the signed first corner: {:?}", r);
+        assert!((r[2] - 0.4).abs() < 1e-6 && (r[3] - 0.3).abs() < 1e-6, "pointer is the signed second corner: {:?}", r);
+        assert!(crop_flip_x(r) && crop_flip_y(r), "up-left drag is mirror+flip: {:?}", r);
+        assert_eq!(crop_normalized_rect(r), [0.4, 0.3, 0.7, 0.7], "normalized twin is the same box");
         // Dragging past the photo edge clamps to the edge.
         let r = crop_rect_from_anchor([0.9, 0.9], [1.4, 1.4], 800, 600, None);
         assert!((r[2] - 1.0).abs() < 1e-6 && (r[3] - 1.0).abs() < 1e-6, "clamped inside the photo: {:?}", r);
@@ -17032,6 +17723,13 @@ mod folder_selection_tests {
         let hp = (r[3] - r[1]) * 600.0;
         assert!((wp / hp - 0.75).abs() < 0.01, "locked ratio kept: {}x{} px {:?}", wp, hp, r);
         assert!(r[0] >= 0.099 && r[1] >= 0.099, "press corner kept under the ratio lock: {:?}", r);
+        // No minimum size is imposed mid-drag (the anchor must
+        // stay exactly at the press point): a 4px-wide newborn
+        // box stays 4px wide here; the overlay deals with the
+        // minimum on release (push-out for a regular box like
+        // this one, cancel for a flipped one).
+        let r = crop_rect_from_anchor([0.5, 0.5], [0.505, 0.5], 800, 600, None);
+        assert!((r[2] - r[0] - 0.005).abs() < 1e-6, "tiny newborn box not min-expanded mid-drag: {:?}", r);
     }
 
     #[test]
@@ -17098,19 +17796,23 @@ mod folder_selection_tests {
         assert_eq!(app.view_pan, Vec2::ZERO, "dragging a new box panned the photo");
 
         // Dragging up-left from outside: the press point is the
-        // new box's bottom-right corner.
+        // new box's signed first corner, so the box is
+        // mirror+flip — normalized, it is exactly the rectangle
+        // the press and pointer span either way round.
         drag(&mut app, egui::pos2(350.0, 300.0), egui::pos2(200.0, 150.0));
         let r = app.crop.as_ref().expect("crop active").rect;
-        assert!((r[2] - 0.7).abs() < 0.02 && (r[3] - 0.7667).abs() < 0.02, "press point is the bottom-right corner: {:?}", r);
-        assert!((r[0] - 0.4).abs() < 0.02 && (r[1] - 0.3667).abs() < 0.02, "box opens up-left from the press point: {:?}", r);
+        assert!((r[0] - 0.7).abs() < 0.02 && (r[1] - 0.7667).abs() < 0.02, "press point is the signed first corner: {:?}", r);
+        assert!((r[2] - 0.4).abs() < 0.02 && (r[3] - 0.3667).abs() < 0.02, "box opens up-left from the press point: {:?}", r);
+        assert!(crop_flip_x(r) && crop_flip_y(r), "up-left outside drag is mirror+flip: {:?}", r);
 
         // The new box then moves whole by dragging its body
-        // (centre of [0.4,0.3667,0.7,0.7667] is on screen at
-        // (275, 225); drag 25px right and 18.75px down).
+        // (centre of the normalized box is on screen at
+        // (275, 225); drag 25px right and 18.75px down). The
+        // signed order — and therefore the flip — is kept.
         drag(&mut app, egui::pos2(275.0, 225.0), egui::pos2(300.0, 243.75));
         let moved = app.crop.as_ref().expect("crop active").rect;
-        assert!((moved[0] - 0.45).abs() < 0.02 && (moved[1] - 0.4167).abs() < 0.02, "new box moves by its body afterwards: {:?}", moved);
-        assert!((moved[2] - 0.75).abs() < 0.02 && (moved[3] - 0.8167).abs() < 0.02, "whole box moved, size kept: {:?}", moved);
+        assert!((moved[0] - 0.75).abs() < 0.02 && (moved[1] - 0.8167).abs() < 0.02, "new box moves by its body afterwards: {:?}", moved);
+        assert!((moved[2] - 0.45).abs() < 0.02 && (moved[3] - 0.4167).abs() < 0.02, "whole box moved, size and flip kept: {:?}", moved);
         assert_eq!(app.view_pan, Vec2::ZERO, "moving the new box panned the photo");
         let _ = fs::remove_dir_all(&root);
     }

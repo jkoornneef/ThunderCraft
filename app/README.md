@@ -24,6 +24,8 @@ not placeholders:
 
 ## Crop (in the big view)
 
+![Crop tool: a crop rectangle over the photo with display and ratio controls](../docs/images/crop.jpg)
+
 **Tools → Crop…**, or right-click a photo → **Crop…**, opens the
 crop tool on the photo in the big view: the part that will be
 removed is dimmed, and the rectangle can be dragged by its body
@@ -53,6 +55,8 @@ Pressing Enter accepts, like Accept — and so does double-clicking
 inside the crop rectangle.
 
 ## Straighten (in the big view)
+
+![Straighten tool: a level line and floating controls over a photo](../docs/images/straighten.jpg)
 
 **Tools → Straighten…**, or right-click a photo → **Straighten…**,
 opens the straighten tool on the photo in the big view: a line
