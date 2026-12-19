@@ -46,6 +46,20 @@ Commands:
   rotate <files...> --degrees 90|180|270 [--out-dir DIR | --out FILE | --in-place]
   flip <files...> --axis horizontal|vertical   (mirror = flip horizontal)
   resize <files...> (--width PX | --height PX | --percent N) [as above]
+  crop <files...> (--x PX --y PX --width PX --height PX
+              | --rect x,y,width,height
+              | --left F --top F --right F --bottom F   (fractions 0..1)
+              | --ratio 16:9 [--width PX | --height PX]) [as above]
+              Pixel boxes are clamped inside the photo; --ratio crops
+              the largest centred box of that shape (16:9, 3:2, square,
+              original, a number for width/height, …).
+  straighten <files...> (--angle DEG | --line-angle DEG [--mode horizontal|vertical|auto]
+              | --p1 x,y --p2 x,y [--mode ...] | --line x1,y1,x2,y2) [--no-crop] [as above]
+              --angle is the turn applied, clockwise positive (the big
+              view's Angle). --line-angle/--p1/--p2/--line describe the
+              horizon (or vertical edge) line, fractions 0..1 for points.
+              Empty corners are cropped away by default; --no-crop keeps
+              the whole turned photo with white corners instead.
   convert <files...> --format png|jpg|bmp|gif|webp|tiff [as above]
               Transforms write NEW files by default (…_rotated.jpg etc.);
               --in-place replaces the originals, --out-dir chooses the
@@ -76,6 +90,8 @@ Every command accepts --json for machine-readable output.
 Examples:
   thundercraft --cli list \"C:\\Photos\\Camera Roll\" --json
   thundercraft --cli rotate a.jpg b.jpg --degrees 90 --out-dir .\\fixed
+  thundercraft --cli crop a.jpg --left 0.1 --top 0.1 --right 0.9 --bottom 0.9 --out-dir .\\cropped
+  thundercraft --cli straighten a.jpg --angle -4 --out-dir .\\level
   thundercraft --cli batch --actions grade.json --in .\\raw --out .\\graded
   thundercraft --cli mcp
 ";
@@ -692,9 +708,19 @@ fn transform_images(tool: &str, params: &Json, kind: &str) -> Result<Json, Strin
         "rotate" => "_rotated",
         "flip" => "_flipped",
         "resize" => "_resized",
+        "crop" => "_cropped",
+        "straighten" => "_straightened",
         "convert" => "",
         _ => "",
     };
+    // Crop and straighten need a usable rectangle/angle description
+    // even for a --dry-run report, so reject a missing one up front
+    // instead of reporting a success that could never write a file.
+    match kind {
+        "crop" => validate_crop_params(params)?,
+        "straighten" => validate_straighten_params(params)?,
+        _ => {}
+    }
     let mut items = Vec::new();
     let single = inputs.len() == 1;
     for src in &inputs {
@@ -770,9 +796,316 @@ fn apply_transform(img: &image::DynamicImage, kind: &str, params: &Json) -> Resu
             };
             img.resize_exact(nw, nh, FilterType::Lanczos3)
         }
+        "crop" => apply_crop_params(img, params)?,
+        "straighten" => {
+            let corr = straighten_angle_deg(params, img.width(), img.height())?;
+            crate::apply_straighten(img, corr, straighten_crop_image(params))
+        }
         "convert" => img.clone(),
         other => return Err(format!("unknown transform '{other}'")),
     })
+}
+
+// ---------------------------------------------------------------------
+// Crop and straighten (the big view's two tools, headlessly)
+//
+// Crop takes one rectangle description, in this priority order:
+//   * "rect": [x, y, width, height] in pixels (an MCP array, or the
+//     CLI string "x,y,width,height"; an object with x/y/width/height
+//     works too),
+//   * fractional "left"/"top"/"right"/"bottom" edges (0..1, the big
+//     view's own fractions; omitted edges default to the photo edge),
+//   * "ratio": the largest centred box of that shape ("16:9", "3:2",
+//     "square", "original", a width/height number, …), optionally
+//     driven by "width" or "height" in pixels,
+//   * "width"+"height" in pixels with optional "x"/"y" (default 0,0).
+// Pixel boxes are clamped inside the photo. The fractional form goes
+// through the same `apply_crop_frac` the window's Accept uses, so the
+// pixels match the GUI crop exactly.
+//
+// Straighten takes the turn to apply, clockwise positive exactly as
+// the big view's Angle field does: "angle" (alias "degrees"), or a
+// line to level — "line_angle" degrees with "mode"
+// (horizontal|vertical|auto, default horizontal), or the line ends
+// "p1"/"p2" (fractions 0..1, or pixels), or "line": [x1,y1,x2,y2].
+// "crop_image" (alias "crop") defaults to true, like the big view's
+// tick-box: empty corners are trimmed away. Both tools reuse the
+// window's own straighten maths (`apply_straighten`), so an angle
+// here gives the same output size as the same angle in the window.
+// ---------------------------------------------------------------------
+
+fn validate_crop_params(params: &Json) -> Result<(), String> {
+    let has = params.get("rect").is_some()
+        || ["left", "top", "right", "bottom"].iter().any(|k| params.get(k).is_some())
+        || params.get("ratio").is_some()
+        || (params.get("width").is_some() && params.get("height").is_some());
+    if !has {
+        return Err("crop needs a rectangle: \"width\"+\"height\" in pixels (optional \"x\"/\"y\"), or \"rect\":[x,y,width,height], or fractional \"left\"/\"top\"/\"right\"/\"bottom\" (0..1), or \"ratio\" (e.g. \"16:9\")".to_string());
+    }
+    Ok(())
+}
+
+fn validate_straighten_params(params: &Json) -> Result<(), String> {
+    let has = params.get("angle").is_some()
+        || params.get("degrees").is_some()
+        || params.get("line_angle").is_some()
+        || params.get("line_degrees").is_some()
+        || params.get("line").is_some()
+        || (params.get("p1").is_some() && params.get("p2").is_some());
+    if !has {
+        return Err("straighten needs \"angle\" (degrees clockwise, as in the big view), or \"line_angle\" with \"mode\", or the line ends \"p1\"/\"p2\", or \"line\":[x1,y1,x2,y2]".to_string());
+    }
+    // A bad mode is worth reporting before any file is touched.
+    straighten_mode_param(params)?;
+    Ok(())
+}
+
+fn clamp_crop_box(x: u32, y: u32, w: u32, h: u32, iw: u32, ih: u32) -> Result<(u32, u32, u32, u32), String> {
+    if iw == 0 || ih == 0 { return Err("cannot crop an empty image".to_string()); }
+    let x = x.min(iw - 1);
+    let y = y.min(ih - 1);
+    let w = w.min(iw - x);
+    let h = h.min(ih - y);
+    if w == 0 || h == 0 {
+        return Err(format!("crop rectangle {x},{y} {w}x{h} is outside the {iw}x{ih} photo"));
+    }
+    Ok((x, y, w, h))
+}
+
+fn parse_ratio(value: &Json, iw: u32, ih: u32) -> Result<f32, String> {
+    let bad = || format!("bad ratio {value:?} (use e.g. \"16:9\", \"3:2\", \"square\", \"original\", or a width/height number)");
+    match value {
+        Json::Num(n) if *n > 0.0 && n.is_finite() => Ok(*n as f32),
+        Json::Str(s) => {
+            let t = s.trim().to_lowercase();
+            match t.as_str() {
+                "square" | "1:1" | "1/1" => return Ok(1.0),
+                "original" | "source" | "photo" => {
+                    if iw == 0 || ih == 0 { return Err(bad()); }
+                    return Ok(iw as f32 / ih as f32);
+                }
+                _ => {}
+            }
+            if let Ok(n) = t.parse::<f64>() {
+                if n > 0.0 && n.is_finite() { return Ok(n as f32); }
+                return Err(bad());
+            }
+            for sep in [':', '/'] {
+                if let Some((a, b)) = t.split_once(sep) {
+                    let (a, b): (f64, f64) = match (a.trim().parse(), b.trim().parse()) {
+                        (Ok(a), Ok(b)) => (a, b),
+                        _ => return Err(bad()),
+                    };
+                    if a > 0.0 && b > 0.0 { return Ok((a / b) as f32); }
+                    return Err(bad());
+                }
+            }
+            Err(bad())
+        }
+        _ => Err(bad()),
+    }
+}
+
+fn crop_pixels_from_rect(value: &Json, iw: u32, ih: u32) -> Result<(u32, u32, u32, u32), String> {
+    let nums: Result<Vec<f64>, String> = match value {
+        Json::Arr(items) if items.len() == 4 => items.iter()
+            .map(|v| v.as_f64().ok_or_else(|| "rect entries must be numbers".to_string()))
+            .collect(),
+        Json::Str(s) => {
+            let parsed: Result<Vec<f64>, String> = s.split(',')
+                .map(|p| p.trim().parse::<f64>().map_err(|_| format!("bad rect '{s}' (use x,y,width,height)")))
+                .collect();
+            match parsed {
+                Ok(v) if v.len() == 4 => Ok(v),
+                Ok(_) => Err(format!("bad rect '{s}' (use x,y,width,height)")),
+                Err(e) => Err(e),
+            }
+        }
+        Json::Obj(_) => {
+            let get = |k: &str| value.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            Ok(vec![
+                get("x"),
+                get("y"),
+                get("width"),
+                get("height"),
+            ])
+        }
+        _ => Err("rect must be [x,y,width,height] in pixels".to_string()),
+    };
+    let v = nums?;
+    let (x, y) = (v[0].floor().max(0.0) as u32, v[1].floor().max(0.0) as u32);
+    let (w, h) = (v[2].round().max(0.0) as u32, v[3].round().max(0.0) as u32);
+    clamp_crop_box(x, y, w, h, iw, ih)
+}
+
+fn apply_crop_params(img: &image::DynamicImage, params: &Json) -> Result<image::DynamicImage, String> {
+    let (iw, ih) = (img.width(), img.height());
+    if let Some(rect) = params.get("rect") {
+        let (x, y, w, h) = crop_pixels_from_rect(rect, iw, ih)?;
+        return Ok(img.crop_imm(x, y, w, h));
+    }
+    if ["left", "top", "right", "bottom"].iter().any(|k| params.get(k).is_some()) {
+        let edge = |k: &str, default: f32| -> Result<f32, String> {
+            match params.get(k) {
+                Some(v) => v.as_f64().map(|n| n as f32)
+                    .ok_or_else(|| format!("crop \"{k}\" must be a number between 0 and 1")),
+                None => Ok(default),
+            }
+        };
+        let (l, t, r, b) = (
+            edge("left", 0.0)?.clamp(0.0, 1.0),
+            edge("top", 0.0)?.clamp(0.0, 1.0),
+            edge("right", 1.0)?.clamp(0.0, 1.0),
+            edge("bottom", 1.0)?.clamp(0.0, 1.0),
+        );
+        if r <= l || b <= t {
+            return Err(format!("crop fractions need right > left and bottom > top (got left={l}, top={t}, right={r}, bottom={b})"));
+        }
+        // The window's own crop: identical rounding to Accept.
+        return Ok(crate::apply_crop_frac(img, [l, t, r, b]));
+    }
+    if let Some(ratio_value) = params.get("ratio") {
+        let ratio = parse_ratio(ratio_value, iw, ih)?;
+        let want_w = params.get("width").and_then(|v| v.as_f64());
+        let want_h = params.get("height").and_then(|v| v.as_f64());
+        let (mut w, mut h): (u32, u32) = if let Some(wp) = want_w {
+            let w = (wp.round() as u32).min(iw).max(1);
+            (w, ((w as f32 / ratio).round() as u32).max(1))
+        } else if let Some(hp) = want_h {
+            let h = (hp.round() as u32).min(ih).max(1);
+            (((h as f32 * ratio).round() as u32).max(1), h)
+        } else if (iw as f32 / ih.max(1) as f32) > ratio {
+            // Photo wider than the ratio: height limits the fit.
+            (((ih as f32 * ratio).round() as u32).max(1), ih)
+        } else {
+            (iw, ((iw as f32 / ratio).round() as u32).max(1))
+        };
+        if h > ih { h = ih; w = ((h as f32 * ratio).round() as u32).max(1); }
+        if w > iw { w = iw; h = ((w as f32 / ratio).round() as u32).max(1).min(ih); }
+        let (_, _, w, h) = clamp_crop_box(0, 0, w, h, iw, ih)?;
+        let x = (iw - w) / 2;
+        let y = (ih - h) / 2;
+        return Ok(img.crop_imm(x, y, w, h));
+    }
+    let width = params.get("width").and_then(|v| v.as_f64());
+    let height = params.get("height").and_then(|v| v.as_f64());
+    let (width, height) = match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        _ => return Err("crop needs \"width\" and \"height\" in pixels (with optional \"x\"/\"y\"), or \"rect\", fractional edges, or \"ratio\"".to_string()),
+    };
+    if width <= 0.0 || height <= 0.0 {
+        return Err(format!("crop width and height must be positive (got {width}x{height})"));
+    }
+    let x = params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let y = params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let (x, y, w, h) = clamp_crop_box(
+        x.floor().max(0.0) as u32,
+        y.floor().max(0.0) as u32,
+        width.round().max(0.0) as u32,
+        height.round().max(0.0) as u32,
+        iw, ih,
+    )?;
+    Ok(img.crop_imm(x, y, w, h))
+}
+
+fn straighten_mode_param(params: &Json) -> Result<crate::StraightenMode, String> {
+    use crate::StraightenMode;
+    let s = param_str(params, "mode").unwrap_or("horizontal").trim().to_lowercase();
+    match s.as_str() {
+        "horizontal" | "h" | "level" | "horizon" => Ok(StraightenMode::Horizontal),
+        "vertical" | "v" => Ok(StraightenMode::Vertical),
+        "auto" | "automatic" => Ok(StraightenMode::Auto),
+        other => Err(format!("straighten mode must be \"horizontal\", \"vertical\" or \"auto\" (got '{other}')")),
+    }
+}
+
+fn straighten_crop_image(params: &Json) -> bool {
+    // The big view starts with "Crop image" ticked; automation keeps
+    // that default. Pass "crop_image": false (CLI: --no-crop) to keep
+    // the whole turned photo with white corners instead.
+    for key in ["crop_image", "crop"] {
+        if let Some(b) = params.get(key).and_then(|v| v.as_bool()) {
+            return b;
+        }
+    }
+    true
+}
+
+/// One straighten-line end as photo fractions: accepts [x, y] numbers
+/// or an "x,y" string; values over 1 are read as pixels.
+fn parse_point(value: &Json, iw: u32, ih: u32) -> Result<[f32; 2], String> {
+    let pair: (f64, f64) = match value {
+        Json::Arr(items) if items.len() == 2 => (
+            items[0].as_f64().ok_or("point entries must be numbers")?,
+            items[1].as_f64().ok_or("point entries must be numbers")?,
+        ),
+        Json::Str(s) => {
+            let parts: Vec<&str> = s.split(',').collect();
+            if parts.len() != 2 {
+                return Err(format!("bad point '{s}' (use x,y)"));
+            }
+            (
+                parts[0].trim().parse::<f64>().map_err(|_| format!("bad point '{s}' (use x,y)"))?,
+                parts[1].trim().parse::<f64>().map_err(|_| format!("bad point '{s}' (use x,y)"))?,
+            )
+        }
+        _ => return Err("a straighten point must be [x, y] fractions 0..1 (or \"x,y\")".to_string()),
+    };
+    let (x, y) = (pair.0 as f32, pair.1 as f32);
+    let (x, y) = if x > 1.0 || y > 1.0 {
+        (x / iw.max(1) as f32, y / ih.max(1) as f32)
+    } else {
+        (x, y)
+    };
+    Ok([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)])
+}
+
+/// The clockwise turn (degrees) a straighten request asks for. An
+/// explicit "angle"/"degrees" wins (the big view's Angle); otherwise
+/// the line is read through the window's own correction maths.
+fn straighten_angle_deg(params: &Json, iw: u32, ih: u32) -> Result<f32, String> {
+    for key in ["angle", "degrees"] {
+        if let Some(v) = params.get(key) {
+            let n = v.as_f64().ok_or_else(|| format!("straighten \"{key}\" must be a number of degrees"))?;
+            if !n.is_finite() { return Err(format!("straighten \"{key}\" must be a finite number of degrees")); }
+            return Ok(n as f32);
+        }
+    }
+    let mode = straighten_mode_param(params)?;
+    for key in ["line_angle", "line_degrees"] {
+        if let Some(v) = params.get(key) {
+            let n = v.as_f64().ok_or_else(|| format!("straighten \"{key}\" must be a number of degrees"))?;
+            let norm = ((n as f32 % 180.0) + 180.0) % 180.0;
+            return Ok(crate::straighten_correction_deg(norm, mode));
+        }
+    }
+    if let (Some(p1), Some(p2)) = (params.get("p1"), params.get("p2")) {
+        let a = parse_point(p1, iw, ih)?;
+        let b = parse_point(p2, iw, ih)?;
+        let psi = crate::straighten_line_deg(a, b, iw, ih);
+        return Ok(crate::straighten_correction_deg(psi, mode));
+    }
+    if let Some(line) = params.get("line") {
+        let nums: Vec<f64> = match line {
+            Json::Arr(items) if items.len() == 4 => items.iter()
+                .map(|v| v.as_f64().ok_or_else(|| "line entries must be numbers".to_string()))
+                .collect::<Result<Vec<f64>, String>>()?,
+            Json::Str(s) => {
+                let parsed: Result<Vec<f64>, String> = s.split(',')
+                    .map(|p| p.trim().parse::<f64>().map_err(|_| format!("bad line '{s}' (use x1,y1,x2,y2)")))
+                    .collect();
+                let v = parsed?;
+                if v.len() != 4 { return Err(format!("bad line '{s}' (use x1,y1,x2,y2)")); }
+                v
+            }
+            _ => return Err("straighten \"line\" must be [x1,y1,x2,y2] fractions 0..1".to_string()),
+        };
+        let a = parse_point(&Json::Arr(vec![jnum(nums[0]), jnum(nums[1])]), iw, ih)?;
+        let b = parse_point(&Json::Arr(vec![jnum(nums[2]), jnum(nums[3])]), iw, ih)?;
+        let psi = crate::straighten_line_deg(a, b, iw, ih);
+        return Ok(crate::straighten_correction_deg(psi, mode));
+    }
+    Err("straighten needs \"angle\" (degrees clockwise), or \"line_angle\" with \"mode\", or the line ends \"p1\"/\"p2\", or \"line\":[x1,y1,x2,y2]".to_string())
 }
 
 fn rename_template(template: &str, index: u64, src: &Path) -> String {
@@ -952,6 +1285,8 @@ fn normalize_tool_name(name: &str) -> String {
         "flip" | "mirror" => "thundercraft_flip_images".to_string(),
         "resize" => "thundercraft_resize_images".to_string(),
         "convert" => "thundercraft_convert_images".to_string(),
+        "crop" | "crop_images" => "thundercraft_crop_images".to_string(),
+        "straighten" | "straighten_images" => "thundercraft_straighten_images".to_string(),
         "rename" => "thundercraft_rename_images".to_string(),
         "copy" => "thundercraft_copy_images".to_string(),
         "move" => "thundercraft_move_images".to_string(),
@@ -994,6 +1329,8 @@ pub fn execute_tool(name: &str, params: &Json) -> Result<Json, String> {
         }
         "thundercraft_resize_images" => transform_images(&tool, params, "resize"),
         "thundercraft_convert_images" => transform_images(&tool, params, "convert"),
+        "thundercraft_crop_images" => transform_images(&tool, params, "crop"),
+        "thundercraft_straighten_images" => transform_images(&tool, params, "straighten"),
         "thundercraft_rename_images" => rename_images(params),
         "thundercraft_copy_images" => copy_move_duplicate(&tool, params, "copy"),
         "thundercraft_move_images" => copy_move_duplicate(&tool, params, "move"),
@@ -1095,6 +1432,7 @@ fn schema(props: Vec<(&str, Json)>, required: &[&str]) -> Json {
 }
 fn p_str(desc: &str) -> Json { jobj(vec![("type", jstr("string")), ("description", jstr(desc))] ) }
 fn p_int(desc: &str) -> Json { jobj(vec![("type", jstr("integer")), ("description", jstr(desc))] ) }
+fn p_num(desc: &str) -> Json { jobj(vec![("type", jstr("number")), ("description", jstr(desc))] ) }
 fn p_bool(desc: &str) -> Json { jobj(vec![("type", jstr("boolean")), ("description", jstr(desc))] ) }
 fn p_paths(desc: &str) -> Json {
     jobj(vec![
@@ -1179,6 +1517,56 @@ pub fn tool_defs() -> Vec<Json> {
     cv.push(("format", p_enum(&["png", "jpg", "jpeg", "bmp", "gif", "webp", "tiff"], "Output format")));
     defs.push(tool("thundercraft_convert_images", "Convert images to another file format (png, jpg, bmp, gif, webp, tiff). Writes new files unless in_place is true.", {
         let mut v = cv.clone(); v.extend(p_common_out()); schema(v, &["format"])
+    }, false, false));
+    let mut cr = common.clone();
+    cr.extend(vec![
+        ("x", p_int("Crop rectangle left edge in pixels (default 0; with width/height forms)")),
+        ("y", p_int("Crop rectangle top edge in pixels (default 0; with width/height forms)")),
+        ("width", p_int("Crop width in pixels (with height for a pixel box, or alone with ratio)")),
+        ("height", p_int("Crop height in pixels (with width for a pixel box, or alone with ratio)")),
+        ("rect", jobj(vec![
+            ("type", jstr("array")),
+            ("items", p_num("Pixel value")),
+            ("minItems", jnum(4.0)),
+            ("maxItems", jnum(4.0)),
+            ("description", jstr("Pixel rectangle [x, y, width, height]; takes precedence over the other forms")),
+        ])),
+        ("left", p_num("Left edge as a fraction of the width, 0..1 (default 0)")),
+        ("top", p_num("Top edge as a fraction of the height, 0..1 (default 0)")),
+        ("right", p_num("Right edge as a fraction of the width, 0..1 (default 1)")),
+        ("bottom", p_num("Bottom edge as a fraction of the height, 0..1 (default 1)")),
+        ("ratio", jobj(vec![
+            ("type", jstr("string")),
+            ("description", jstr("Largest centred box of this shape: \"16:9\", \"3:2\", \"square\", \"original\", or a width/height number (a bare number is also accepted)")),
+        ])),
+    ]);
+    defs.push(tool("thundercraft_crop_images", "Crop images to a rectangle: pixel width/height with optional x/y, a [x,y,width,height] rect, fractional left/top/right/bottom edges (0..1, as in the big view), or a centred ratio box. Pixel boxes are clamped inside the photo. Writes new files unless in_place is true.", {
+        let mut v = cr.clone(); v.extend(p_common_out()); schema(v, &[])
+    }, false, false));
+    let mut st = common.clone();
+    st.extend(vec![
+        ("angle", p_num("Turn to apply in degrees, clockwise positive (the big view's Angle; \"degrees\" is also accepted)")),
+        ("line_angle", p_num("Angle in degrees of the horizon/vertical line in the photo (clockwise from horizontal) to level with mode")),
+        ("mode", p_enum(&["horizontal", "vertical", "auto"], "What the line should become: level (default), upright, or whichever it is closer to")),
+        ("p1", jobj(vec![
+            ("type", jstr("array")),
+            ("items", p_num("Fraction 0..1 (values over 1 are read as pixels)")),
+            ("description", jstr("First end of the straighten line as [x, y] fractions of the photo")),
+        ])),
+        ("p2", jobj(vec![
+            ("type", jstr("array")),
+            ("items", p_num("Fraction 0..1 (values over 1 are read as pixels)")),
+            ("description", jstr("Second end of the straighten line as [x, y] fractions of the photo")),
+        ])),
+        ("line", jobj(vec![
+            ("type", jstr("array")),
+            ("items", p_num("Fraction 0..1 (values over 1 are read as pixels)")),
+            ("description", jstr("Straighten line as [x1, y1, x2, y2] fractions of the photo")),
+        ])),
+        ("crop_image", p_bool("Trim the empty corners the turn leaves (default true, like the big view's tick-box; false keeps the whole turned photo with white corners)")),
+    ]);
+    defs.push(tool("thundercraft_straighten_images", "Straighten tilted photos: rotate by angle degrees clockwise (as in the big view), or level a line given by line_angle/p1/p2/line read with mode (horizontal default, vertical, auto). Empty corners are cropped away by default (crop_image). Writes new files unless in_place is true.", {
+        let mut v = st.clone(); v.extend(p_common_out()); schema(v, &[])
     }, false, false));
     defs.push(tool("thundercraft_rename_images",
         "Bulk-rename files. Template: * = original name, each run of # pads the counter (Photo_### → Photo_001); {n}, {n:03}, {name}, {ext}, {YYYY}, {MM}, {DD}, {Width}, {Height} also work. Or use prefix. Use dry_run to preview.",
@@ -1691,7 +2079,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
             }
             match eq {
                 "json" | "in-place" | "dry-run" | "yes" | "desc" | "descending" | "recursive"
-                | "all" | "include-all" | "overwrite" | "allow-remote" | "confirm" => {
+                | "all" | "include-all" | "overwrite" | "allow-remote" | "confirm"
+                | "no-crop" | "crop-image" => {
                     out.switches.insert(eq.to_string());
                 }
                 "cmd" | "params" => {
@@ -1748,7 +2137,10 @@ fn params_from_flags(cli: &CliArgs, skip: &[&str]) -> Json {
             "to" => put(&mut obj, "to", jstr(value.clone())),
             "in" => put(&mut obj, "folder", jstr(value.clone())),
             "degrees" | "angle" => put(&mut obj, "degrees", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
-            "width" | "height" | "percent" | "start" => {
+            "line-angle" | "line_angle" => put(&mut obj, "line_angle", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
+            "crop-image" => put(&mut obj, "crop_image", Json::Bool(!matches!(value.to_lowercase().as_str(), "false" | "0" | "no"))),
+            "width" | "height" | "percent" | "start" | "x" | "y"
+            | "left" | "top" | "right" | "bottom" => {
                 put(&mut obj, key, value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone())));
             }
             other => put(&mut obj, other, jstr(value.clone())),
@@ -1763,6 +2155,8 @@ fn params_from_flags(cli: &CliArgs, skip: &[&str]) -> Json {
             "recursive" => put(&mut obj, "recursive", Json::Bool(true)),
             "all" | "include-all" => put(&mut obj, "include_all", Json::Bool(true)),
             "overwrite" => put(&mut obj, "overwrite", Json::Bool(true)),
+            "no-crop" => put(&mut obj, "crop_image", Json::Bool(false)),
+            "crop-image" => put(&mut obj, "crop_image", Json::Bool(true)),
             _ => {}
         }
     }
@@ -1949,7 +2343,7 @@ pub fn cli_entry(args: &[String]) -> Option<i32> {
     let prog_is_cli = prog.ends_with("-cli") || prog == "thundercraft-cli";
     let first = args[1].clone();
     const SUBCOMMANDS: &[&str] = &[
-        "list", "info", "rotate", "flip", "mirror", "resize", "convert", "rename",
+        "list", "info", "rotate", "flip", "mirror", "resize", "convert", "crop", "straighten", "rename",
         "copy", "move", "duplicate", "delete", "batch", "run", "tools", "status",
         "mcp", "help", "version",
     ];
@@ -2016,6 +2410,8 @@ fn run_cli(args: &[String]) -> i32 {
         }
         "resize" => run_one_tool_cli(&cli, "thundercraft_resize_images"),
         "convert" => run_one_tool_cli(&cli, "thundercraft_convert_images"),
+        "crop" => run_one_tool_cli(&cli, "thundercraft_crop_images"),
+        "straighten" => run_one_tool_cli(&cli, "thundercraft_straighten_images"),
         "rename" => run_one_tool_cli(&cli, "thundercraft_rename_images"),
         "copy" => run_one_tool_cli(&cli, "thundercraft_copy_images"),
         "move" => run_one_tool_cli(&cli, "thundercraft_move_images"),
@@ -2133,6 +2529,179 @@ mod tests {
         // Default output keeps the original untouched.
         assert!(src.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crop_and_straighten_roundtrip() {
+        let dir = temp_dir("cropstraighten");
+        let src = dir.join("photo.png");
+        write_png(&src, 300, 200, 40);
+        let out_dir = dir.join("out");
+
+        // Pixel box: x/y/width/height, clamped inside the photo.
+        let res = execute_tool("crop", &jobj(vec![
+            ("paths", jarr_str(&[src.display().to_string()])),
+            ("x", jnum(10.0)), ("y", jnum(20.0)),
+            ("width", jnum(100.0)), ("height", jnum(50.0)),
+            ("out_dir", jstr(out_dir.display().to_string())),
+        ])).unwrap();
+        assert_eq!(res.get("succeeded").and_then(|v| v.as_f64()), Some(1.0));
+        let one = paths_of(&res);
+        assert!(one[0].ends_with("photo_cropped.png"), "{}", one[0]);
+        assert_eq!(image_dims(Path::new(&one[0])), (100, 50));
+
+        // Fractions go through the window's crop (floor/ceil edges):
+        // .25.. .75 of 300 wide and .2.. .8 of 200 tall is 150x120.
+        let res = execute_tool("thundercraft_crop_images", &jobj(vec![
+            ("paths", jarr_str(&[src.display().to_string()])),
+            ("left", jnum(0.25)), ("top", jnum(0.2)),
+            ("right", jnum(0.75)), ("bottom", jnum(0.8)),
+            ("out_dir", jstr(out_dir.display().to_string())),
+        ])).unwrap();
+        let two = paths_of(&res);
+        assert_eq!(image_dims(Path::new(&two[0])), (150, 120), "fraction crop matches the big view");
+
+        // Rect shorthand and a centred ratio box.
+        let res = execute_tool("crop_images", &jobj(vec![
+            ("paths", jarr_str(&[src.display().to_string()])),
+            ("rect", Json::Arr(vec![jnum(0.0), jnum(0.0), jnum(60.0), jnum(30.0)])),
+            ("out_dir", jstr(out_dir.display().to_string())),
+        ])).unwrap();
+        assert_eq!(image_dims(Path::new(&paths_of(&res)[0])), (60, 30));
+        let res = execute_tool("crop", &jobj(vec![
+            ("paths", jarr_str(&[src.display().to_string()])),
+            ("ratio", jstr("16:9")),
+            ("out_dir", jstr(out_dir.display().to_string())),
+        ])).unwrap();
+        // Largest 16:9 box in 300x200: height limits, 200*16/9 = 356 > 300
+        // so width limits instead: 300 x round(300*9/16)=169.
+        assert_eq!(image_dims(Path::new(&paths_of(&res)[0])), (300, 169));
+
+        // Straighten by angle, cropped corners (the default): the big
+        // view's documented sizes for 300x200 at 35 degrees.
+        let res = execute_tool("straighten", &jobj(vec![
+            ("paths", jarr_str(&[src.display().to_string()])),
+            ("angle", jnum(35.0)),
+            ("out_dir", jstr(out_dir.display().to_string())),
+        ])).unwrap();
+        assert_eq!(res.get("succeeded").and_then(|v| v.as_f64()), Some(1.0));
+        let level = paths_of(&res);
+        assert!(level[0].ends_with("photo_straightened.png"), "{}", level[0]);
+        assert_eq!(image_dims(Path::new(&level[0])), (178, 118), "35 degrees cropped matches the big view");
+
+        // Same turn with white corners kept: the bounding box.
+        let res = execute_tool("straighten_images", &jobj(vec![
+            ("paths", jarr_str(&[src.display().to_string()])),
+            ("angle", jnum(45.0)),
+            ("crop_image", Json::Bool(false)),
+            ("out_dir", jstr(out_dir.display().to_string())),
+        ])).unwrap();
+        assert_eq!(image_dims(Path::new(&paths_of(&res)[0])), (354, 354));
+
+        // Level a 35-degree line in horizontal mode: correction -35,
+        // the same cropped size as angle -35.
+        let res = execute_tool("thundercraft_straighten_images", &jobj(vec![
+            ("paths", jarr_str(&[src.display().to_string()])),
+            ("line_angle", jnum(35.0)),
+            ("mode", jstr("horizontal")),
+            ("out_dir", jstr(out_dir.display().to_string())),
+        ])).unwrap();
+        assert_eq!(image_dims(Path::new(&paths_of(&res)[0])), (178, 118));
+
+        // Missing descriptions refuse, and a dry run writes nothing but
+        // still reports the planned output.
+        assert!(execute_tool("crop", &jobj(vec![
+            ("paths", jarr_str(&[src.display().to_string()])),
+        ])).is_err(), "crop without a rectangle must refuse");
+        assert!(execute_tool("straighten", &jobj(vec![
+            ("paths", jarr_str(&[src.display().to_string()])),
+        ])).is_err(), "straighten without an angle or line must refuse");
+        let dry_out = dir.join("dry");
+        let res = execute_tool("straighten", &jobj(vec![
+            ("paths", jarr_str(&[src.display().to_string()])),
+            ("angle", jnum(10.0)),
+            ("out_dir", jstr(dry_out.display().to_string())),
+            ("dry_run", Json::Bool(true)),
+        ])).unwrap();
+        assert_eq!(res.get("dry_run").and_then(|v| v.as_bool()), Some(true));
+        assert!(!dry_out.join("photo_straightened.png").exists(), "dry run must not write");
+
+        // Originals are untouched throughout.
+        assert_eq!(image_dims(&src), (300, 200));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_can_crop_and_straighten() {
+        let dir = temp_dir("batchcrop");
+        let input = dir.join("in");
+        fs::create_dir_all(&input).unwrap();
+        write_png(&input.join("one.png"), 300, 200, 5);
+        let out = dir.join("out");
+        let params = jobj(vec![
+            ("folder", jstr(input.display().to_string())),
+            ("out_dir", jstr(out.display().to_string())),
+            ("actions", Json::Arr(vec![
+                jobj(vec![("cmd", jstr("crop")), ("params", jobj(vec![
+                    ("left", jnum(0.0)), ("top", jnum(0.0)),
+                    ("right", jnum(1.0)), ("bottom", jnum(0.5)),
+                ]))]),
+                jobj(vec![("cmd", jstr("straighten")), ("angle", jnum(0.0))]),
+            ])),
+        ]);
+        let res = execute_tool("batch", &params).unwrap();
+        assert_eq!(res.get("succeeded").and_then(|v| v.as_f64()), Some(2.0));
+        let produced = out.join("one_cropped.png");
+        assert!(produced.exists(), "batch crop output missing");
+        assert_eq!(image_dims(&produced), (300, 100), "crop then a zero straighten keeps the cropped size");
+        assert_eq!(image_dims(&input.join("one.png")), (300, 200), "original untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_lists_crop_and_straighten() {
+        let mut state = ProtoState::default();
+        let list = parse_json(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+        let resp = handle_rpc(&list, &mut state, None).unwrap();
+        let tools = resp.get("result").and_then(|r| r.get("tools")).and_then(|v| v.as_arr()).unwrap();
+        assert!(tools.iter().any(|t| t.get("name").and_then(|v| v.as_str()) == Some("thundercraft_crop_images")));
+        assert!(tools.iter().any(|t| t.get("name").and_then(|v| v.as_str()) == Some("thundercraft_straighten_images")));
+        // The crop tool's schema documents the rectangle forms.
+        let crop = tools.iter().find(|t| t.get("name").and_then(|v| v.as_str()) == Some("thundercraft_crop_images")).unwrap();
+        let props = crop.get("inputSchema").and_then(|s| s.get("properties")).unwrap();
+        for key in ["rect", "left", "ratio", "width"] {
+            assert!(props.get(key).is_some(), "crop schema missing {key}");
+        }
+        let straighten = tools.iter().find(|t| t.get("name").and_then(|v| v.as_str()) == Some("thundercraft_straighten_images")).unwrap();
+        let props = straighten.get("inputSchema").and_then(|s| s.get("properties")).unwrap();
+        for key in ["angle", "line_angle", "mode", "crop_image"] {
+            assert!(props.get(key).is_some(), "straighten schema missing {key}");
+        }
+    }
+
+    #[test]
+    fn cli_flags_for_crop_and_straighten() {
+        let cli = parse_cli_args(&[
+            "a.jpg".to_string(), "--x".to_string(), "10".to_string(),
+            "--width".to_string(), "100".to_string(), "--height".to_string(), "50".to_string(),
+            "--ratio".to_string(), "16:9".to_string(),
+        ]).unwrap();
+        let params = params_from_flags(&cli, &[]);
+        assert_eq!(params.get("x").and_then(|v| v.as_f64()), Some(10.0));
+        assert_eq!(params.get("width").and_then(|v| v.as_f64()), Some(100.0));
+        assert_eq!(params.get("ratio").and_then(|v| v.as_str()), Some("16:9"));
+
+        let cli = parse_cli_args(&[
+            "a.jpg".to_string(), "--line-angle".to_string(), "-4".to_string(),
+            "--mode".to_string(), "auto".to_string(), "--no-crop".to_string(),
+        ]).unwrap();
+        let params = params_from_flags(&cli, &[]);
+        assert_eq!(params.get("line_angle").and_then(|v| v.as_f64()), Some(-4.0));
+        assert_eq!(params.get("mode").and_then(|v| v.as_str()), Some("auto"));
+        assert_eq!(params.get("crop_image").and_then(|v| v.as_bool()), Some(false));
+        // `--angle -4`: -4 is the value, not a flag.
+        let cli = parse_cli_args(&["a.jpg".to_string(), "--angle".to_string(), "-4".to_string()]).unwrap();
+        assert_eq!(cli.flag("angle"), Some("-4"));
     }
 
     #[test]

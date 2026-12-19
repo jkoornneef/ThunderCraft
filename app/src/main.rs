@@ -12694,6 +12694,8 @@ impl ImageApp {
                     for line in [
                         "thundercraft --cli list \"C:\\Photos\" --json",
                         "thundercraft --cli rotate a.jpg --degrees 90 --out-dir .\\fixed",
+                        "thundercraft --cli crop a.jpg --ratio 16:9 --out-dir .\\framed",
+                        "thundercraft --cli straighten a.jpg --angle -4 --out-dir .\\level",
                         "thundercraft --cli batch --actions grade.json --in .\\raw --out .\\graded",
                         "thundercraft --cli mcp",
                     ] {

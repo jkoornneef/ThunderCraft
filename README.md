@@ -11,6 +11,24 @@ OpenStreetMap view, and a time-progression timeline.
 
 ![ThunderCraft Manage view: folder tree, thumbnail grid, preview pane with an AI description, and the basket](docs/images/manage.jpg)
 
+> **Windows users — please read this first (unsigned release).**
+> ThunderCraft releases are **not code-signed**, so Windows Security
+> (Microsoft Defender) may treat the app with suspicion. Two things
+> can happen on first run: SmartScreen may warn that the app is from
+> an unknown publisher (choose **More info → Run anyway**), and —
+> more importantly — **Controlled Folder Access** (Windows Security →
+> Ransomware protection) can block the app from writing to your
+> personal folders: `Documents`, `Pictures`/`Photos`, `Desktop`,
+> `Downloads`, and everything else under your user folder
+> (`C:\Users\<your name>\…`). Viewing photos still works, but saving
+> an edit, a crop, a rotation or a renamed copy into those folders
+> will fail until you allow the app through: open **Windows
+> Security → Ransomware protection → Allow an app through Controlled
+> folder access** and add `thundercraft.exe`. You do **not** need to
+> turn Defender off — allowing just this app is enough. (Folders
+> outside your user profile, such as `D:\Photos`, are usually not
+> affected.)
+
 ## Features
 
 - **Face recognition (People tab)** — everything stays on your
@@ -33,7 +51,8 @@ OpenStreetMap view, and a time-progression timeline.
 - **Crop and straighten** — crop photos in the big view with adjustable
   rectangles, aspect ratios, and composition guides, or straighten
   horizons and vertical surfaces by dragging a line or entering an angle.
-  Both tools save a new file beside the original.
+  Both tools save a new file beside the original, and both are also
+  available from the command line and MCP (see below).
 - **AI photo descriptions, built in** — ThunderCraft describes
   photos itself with **Auto Describe**: it combines recognised
   faces, the photo path, and any `context.md` / `context.txt`
@@ -53,9 +72,9 @@ OpenStreetMap view, and a time-progression timeline.
   `has-description`…), shows **Blurry**/**Subjectless** quality
   badges from the description tags, and keeps sidecars attached
   through copy/move/rename/delete.
-- **Batch operations** — rotate, flip/mirror, resize, convert,
-  rename (templates with counters, dates, and placeholders), copy,
-  move, duplicate, and delete the selection or basket. Transforms
+- **Batch operations** — rotate, flip/mirror, resize, crop, straighten,
+  convert, rename (templates with counters, dates, and placeholders),
+  copy, move, duplicate, and delete the selection or basket. Transforms
   write new files by default.
 - **Automation** — the same jobs are available headlessly from the
   command line and through an MCP server (stdio or loopback HTTP)
@@ -139,6 +158,9 @@ thundercraft --cli rotate a.jpg b.jpg --degrees 90 --out-dir .\fixed
 thundercraft --cli flip a.jpg --axis horizontal
 thundercraft --cli mirror a.jpg
 thundercraft --cli resize *.jpg --width 1200 --out-dir .\small
+thundercraft --cli crop *.jpg --left 0.1 --top 0.1 --right 0.9 --bottom 0.9 --out-dir .\cropped
+thundercraft --cli crop *.jpg --ratio 16:9 --out-dir .\framed
+thundercraft --cli straighten *.jpg --angle -4 --out-dir .\level
 thundercraft --cli convert *.jpg --format png --out-dir .\png
 thundercraft --cli rename *.jpg --template "Photo_###" --dry-run
 thundercraft --cli copy a.jpg b.jpg --to D:\Backup
@@ -165,6 +187,9 @@ Notes:
   `{Height}`. `--prefix TEXT` is also available.
 - Batch action files are JSON lists, for example:
   `[{"cmd":"rotate","degrees":90},{"cmd":"resize","width":1200}]`.
+  `crop` and `straighten` work in batch and `run` chains too, for
+  example `{"cmd":"straighten","angle":-4}` or
+  `{"cmd":"crop","params":{"ratio":"16:9"}}`.
 
 Run `thundercraft --cli help` for the full list of commands and
 options.
@@ -199,6 +224,8 @@ Exposed tools:
 - `thundercraft_rotate_images`
 - `thundercraft_flip_images`
 - `thundercraft_resize_images`
+- `thundercraft_crop_images`
+- `thundercraft_straighten_images`
 - `thundercraft_convert_images`
 - `thundercraft_rename_images`
 - `thundercraft_copy_images`

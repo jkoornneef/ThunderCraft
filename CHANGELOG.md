@@ -5,6 +5,29 @@ All notable changes to ThunderCraft will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Crop and straighten are now available headlessly, with the same
+  behaviour as the big-view tools: CLI commands
+  (`thundercraft --cli crop …`, `thundercraft --cli straighten …`),
+  MCP tools (`thundercraft_crop_images`,
+  `thundercraft_straighten_images`, also served by the `--control`
+  window channel), and `run`/`batch` actions. Crop accepts a pixel
+  box, a `[x,y,width,height]` rect, fractional edges, or a centred
+  ratio box; straighten accepts an angle or a horizon/vertical
+  line with a mode. Both write new files by default and support
+  `--in-place` and `--dry-run`.
+
+### Documentation
+
+- README now opens with a note for release users: ThunderCraft is
+  unsigned, so Windows Security (Microsoft Defender) SmartScreen
+  and Controlled Folder Access may need the app allowed through
+  before it can save edits into protected personal folders
+  (Documents, Pictures, Desktop, Downloads, …).
+
 ## [0.2.0] - 2026-12-17
 
 ### Added

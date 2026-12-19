@@ -54,6 +54,20 @@ Original Proportions, 16x9, 2x3, 3x4, 4x5, 5x7, Square).
 Pressing Enter accepts, like Accept — and so does double-clicking
 inside the crop rectangle.
 
+**Crop from the command line or MCP:** the same crop is available
+headlessly as `thundercraft --cli crop …` / the
+`thundercraft_crop_images` MCP tool. Give it one rectangle:
+`--x/--y/--width/--height` in pixels, `--rect x,y,width,height`,
+fractional `--left/--top/--right/--bottom` edges (0..1, the big
+view's own fractions — omitted edges default to the photo edge),
+or `--ratio 16:9` (also `3:2`, `square`, `original`, …) for the
+largest centred box of that shape, optionally driven by `--width`
+or `--height`. Pixel boxes are clamped inside the photo. Like the
+other transforms it writes a new `*_cropped.*` file by default
+(add `--in-place` to replace the original, `--dry-run` to preview),
+and it works inside `run` chains and batch action files
+(`{"cmd":"crop","params":{"ratio":"16:9"}}`).
+
 ## Straighten (in the big view)
 
 ![Straighten tool: a level line and floating controls over a photo](../docs/images/straighten.jpg)
@@ -86,6 +100,20 @@ white and keeps the whole turned photo (300×200 at 45° becomes
 clockwise positive: when the photo was taken at a known tilt,
 type the angle there (sign flipped) instead of dragging the
 line — the line re-aims to match.
+
+**Straighten from the command line or MCP:** the same straighten is
+available headlessly as `thundercraft --cli straighten …` / the
+`thundercraft_straighten_images` MCP tool. Pass `--angle DEG` (the
+turn to apply, clockwise positive, exactly the big view's Angle),
+or describe the line instead: `--line-angle DEG` with
+`--mode horizontal|vertical|auto`, the line ends
+`--p1 x,y --p2 x,y` (fractions 0..1), or `--line x1,y1,x2,y2`.
+Empty corners are cropped away by default, like the ticked
+**Crop image** box; add `--no-crop` to keep the whole turned photo
+with white corners. It writes a new `*_straightened.*` file by
+default (the angle gives the same output size as the big view),
+supports `--in-place`/`--dry-run`, and works in `run` chains and
+batch files (`{"cmd":"straighten","angle":-4}`).
 
 ## The three switches at the top
 
@@ -402,6 +430,10 @@ thundercraft --cli rotate a.jpg b.jpg --degrees 90 --out-dir .\fixed
 thundercraft --cli flip a.jpg --axis horizontal
 thundercraft --cli mirror a.jpg
 thundercraft --cli resize *.jpg --width 1200 --out-dir .\small
+thundercraft --cli crop *.jpg --left 0.1 --top 0.1 --right 0.9 --bottom 0.9 --out-dir .\cropped
+thundercraft --cli crop *.jpg --ratio 16:9 --out-dir .\framed
+thundercraft --cli straighten *.jpg --angle -4 --out-dir .\level
+thundercraft --cli straighten *.jpg --line-angle 3 --mode horizontal --no-crop
 thundercraft --cli convert *.jpg --format png --out-dir .\png
 thundercraft --cli rename *.jpg --template "Photo_###" --dry-run
 thundercraft --cli copy a.jpg b.jpg --to D:\Backup
@@ -424,7 +456,9 @@ Notes:
   also work. Or use `--prefix TEXT`.
 - `batch` action files are JSON lists such as
   `[{"cmd":"rotate","degrees":90},{"cmd":"resize","width":1200}]`
-  or `{"cmd":"rotate","params":{"degrees":90}}` entries.
+  or `{"cmd":"rotate","params":{"degrees":90}}` entries. `crop`
+  (pixels, fractions, `rect`, or `ratio`) and `straighten`
+  (`angle`, or a line with `mode`) are batch/run actions too.
 - Add `--json` anywhere for machine-readable output.
 
 ## MCP server
@@ -451,7 +485,8 @@ Windsurf, …) — use the full path to your `thundercraft.exe`:
 
 Tools exposed: `thundercraft_list_folder`, `thundercraft_get_info`,
 `thundercraft_rotate_images`, `thundercraft_flip_images`,
-`thundercraft_resize_images`, `thundercraft_convert_images`,
+`thundercraft_resize_images`, `thundercraft_crop_images`,
+`thundercraft_straighten_images`, `thundercraft_convert_images`,
 `thundercraft_rename_images`, `thundercraft_copy_images`,
 `thundercraft_move_images`, `thundercraft_duplicate_images`,
 `thundercraft_delete_images` (needs `confirm: true`),
