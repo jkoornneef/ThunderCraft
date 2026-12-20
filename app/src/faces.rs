@@ -2752,7 +2752,14 @@ impl FaceStore {
         #[allow(dead_code)]
         struct Cand { person_id: i64, era_id: Option<i64>, score: f32, young: bool }
         let mut per_face: Vec<(i64, i64, Vec<Cand>)> = Vec::new(); // face_id, image_id, cands
-        for q in all_faces.iter().filter(|f| f.status == "unassigned" && !f.embedding.is_empty()) {
+        // Faces that were 'suggested' in the snapshot above have
+        // just been reset to 'unassigned' by the UPDATE, so they
+        // must be scored again here — filtering only on the
+        // snapshot's 'unassigned' skipped every previously
+        // suggested face, and any re-run (e.g. confirming one face
+        // of a group photo) turned all the others unknown instead
+        // of re-suggesting them.
+        for q in all_faces.iter().filter(|f| (f.status == "unassigned" || f.status == "suggested") && !f.embedding.is_empty()) {
             let same_photo = confirmed_by_image.get(&q.image_id);
             let mut cands: Vec<Cand> = Vec::new();
             for p in &people {
@@ -3276,6 +3283,16 @@ pub struct PendingMismatch {
     pub folder: PathBuf,
 }
 
+/// How a confirm attempt in the viewer ended: the face is named
+/// (the panel can close), a date question is now showing (the
+/// panel stays so it can be answered), or nothing was assigned.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConfirmOutcome {
+    Confirmed,
+    DeferredMismatch,
+    Failed,
+}
+
 pub struct FaceUiState {
     pub db_path: PathBuf,
     pub summaries: Vec<PersonSummary>,
@@ -3313,6 +3330,12 @@ pub struct FaceUiState {
     pub add_drag_start: Option<egui::Pos2>,
     pub selected_face: Option<i64>,
     pub name_entry: String,
+    /// The last people picked for a face this session, most
+    /// recent first (at most four): quick picks in the big-view
+    /// face panel while its name box is still empty. Typing a
+    /// name clears them from view (filtered matches take their
+    /// place); they are session-only, never stored.
+    pub recent_people: Vec<i64>,
     pub pending_mismatch: Option<PendingMismatch>,
     pub fix_date_text: String,
     pub apply_fix_to_folder: bool,
@@ -3349,7 +3372,7 @@ impl FaceUiState {
             show_add_person: false, new_name: String::new(), new_birth: String::new(),
             new_active_from: String::new(), new_active_to: String::new(),
             faces_on: false, picker_dismissed: false, show_unrecognised: false, add_face_mode: false, add_drag_start: None,
-            selected_face: None, name_entry: String::new(), pending_mismatch: None,
+            selected_face: None, name_entry: String::new(), recent_people: Vec::new(), pending_mismatch: None,
             fix_date_text: String::new(), apply_fix_to_folder: false, undo: None,
             tex_cache: HashMap::new(), index_rx: None, index_progress: (0, 0),
             tried_view_paths: HashSet::new(), show_settings: false, confirm_delete_all: false,
@@ -3386,6 +3409,22 @@ impl FaceUiState {
         self.name_entry.clear();
         self.pending_mismatch = None;
         self.fix_date_text.clear();
+    }
+    /// Remember a person just picked for a face: they become the
+    /// newest quick pick, an earlier pick of the same person moves
+    /// to the front, and only the last four of this session stay.
+    pub fn note_recent_person(&mut self, person_id: i64) {
+        self.recent_people.retain(|&id| id != person_id);
+        self.recent_people.insert(0, person_id);
+        self.recent_people.truncate(4);
+    }
+    /// The quick picks with names, most recent first. A pick whose
+    /// person no longer exists (deleted this session) is skipped.
+    pub fn recent_people_named(&self) -> Vec<(i64, String)> {
+        self.recent_people.iter().filter_map(|pid| {
+            self.summaries.iter().find(|s| s.person.id == *pid)
+                .map(|s| (*pid, s.person.name.clone()))
+        }).collect()
     }
     /// Close the top face-picker bar (its ✕ button): the bar hides
     /// and any half-drawn missed-face rectangle is cancelled. Face
@@ -3629,6 +3668,7 @@ impl crate::ImageApp {
                 }
                 self.face_ui.review_picks.clear();
                 self.face_ui.tex_cache.clear();
+                self.face_ui.recent_people.retain(|&id| id != person_id);
                 self.face_ui.dismiss_selected_face();
                 self.face_refresh();
                 if erase_faces {
@@ -3828,21 +3868,25 @@ impl crate::ImageApp {
             let (r, settings) = (store.confirm_face(face_id, person_id, era_id), store.settings());
             r.is_ok() && store.run_matching(&settings).is_ok()
         };
-        if ok { self.face_refresh(); }
+        if ok {
+            self.face_ui.note_recent_person(person_id);
+            self.face_refresh();
+        }
         ok
     }
-    /// Confirm with the date-mismatch prompt in front (design 6.2).
-    /// Returns true when an interactive prompt is now showing.
-    pub fn face_try_confirm(&mut self, face_id: i64, person_id: i64, era_id: Option<i64>) -> bool {
-        let Some(store_arc) = &self.face_store else { return false };
+    /// Confirm with the date-mismatch prompt in front (design 6.2),
+    /// reporting exactly how it ended so the big-view panel can
+    /// close itself once a pick is actually completed.
+    pub fn face_try_confirm_outcome(&mut self, face_id: i64, person_id: i64, era_id: Option<i64>) -> ConfirmOutcome {
+        let Some(store_arc) = &self.face_store else { return ConfirmOutcome::Failed };
         let loaded = {
-            let Ok(store) = store_arc.lock() else { return false };
+            let Ok(store) = store_arc.lock() else { return ConfirmOutcome::Failed };
             let face = store.face_by_id(face_id).ok().flatten();
             let person = store.person(person_id);
             let era = era_id.and_then(|eid| store.eras_for(person_id).into_iter().find(|e| e.id == eid));
             (face, person, era)
         };
-        let (Some(face), Some(person), era) = loaded else { return false };
+        let (Some(face), Some(person), era) = loaded else { return ConfirmOutcome::Failed };
         if let Some(msg) = self.face_mismatch(&face, &person, era.as_ref()) {
             let default_year = era.as_ref().and_then(|e| e.start_secs()).or_else(|| person.birth_secs())
                 .and_then(secs_to_year).map(|y| y.to_string()).unwrap_or_else(|| fmt_year(face.capture_secs));
@@ -3851,16 +3895,25 @@ impl crate::ImageApp {
             self.face_ui.pending_mismatch = Some(PendingMismatch {
                 face_id, person_id, era_id, message: msg, folder: face.image_path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
             });
-            return true;
+            return ConfirmOutcome::DeferredMismatch;
         }
         if self.face_confirm_now(face_id, person_id, era_id) {
             self.set_status(format!("Confirmed as {}.", person.name));
+            ConfirmOutcome::Confirmed
+        } else {
+            ConfirmOutcome::Failed
         }
-        false
     }
-    fn face_resolve_mismatch(&mut self, fix_date: bool) {
-        let Some(pm) = self.face_ui.pending_mismatch.take() else { return };
-        let Some(store_arc) = self.face_store.clone() else { return };
+    /// Confirm with the date-mismatch prompt in front (design 6.2).
+    /// Returns true when an interactive prompt is now showing.
+    pub fn face_try_confirm(&mut self, face_id: i64, person_id: i64, era_id: Option<i64>) -> bool {
+        self.face_try_confirm_outcome(face_id, person_id, era_id) == ConfirmOutcome::DeferredMismatch
+    }
+    /// Answer the date question (fix the date, or assign anyway).
+    /// Returns true when the face ended up assigned.
+    fn face_resolve_mismatch(&mut self, fix_date: bool) -> bool {
+        let Some(pm) = self.face_ui.pending_mismatch.take() else { return false };
+        let Some(store_arc) = self.face_store.clone() else { return false };
         if fix_date {
             if let Ok(y) = self.face_ui.fix_date_text.trim().parse::<i64>() {
                 if let Some(secs) = rel_secs(y) {
@@ -3878,6 +3931,9 @@ impl crate::ImageApp {
         }
         if self.face_confirm_now(pm.face_id, pm.person_id, pm.era_id) {
             self.set_status("Face assigned.".to_string());
+            true
+        } else {
+            false
         }
     }
     /// Crop texture for a face (thumbnail cache: DB JPEG first,
@@ -3989,7 +4045,12 @@ impl crate::ImageApp {
                 if let Some(f) = faces.iter().find(|f| f.id == fid) {
                     if f.status == "suggested" {
                         if let Some(pid) = f.suggested_person_id {
-                            self.face_try_confirm(fid, pid, None);
+                            // A completed pick closes the face
+                            // panel, like clicking a person in it;
+                            // a date question keeps it open.
+                            if self.face_try_confirm_outcome(fid, pid, None) == ConfirmOutcome::Confirmed {
+                                self.face_ui.dismiss_selected_face();
+                            }
                             return true;
                         }
                     }
@@ -5157,7 +5218,28 @@ impl crate::ImageApp {
                     }
                 });
                 let q = self.face_ui.name_entry.trim().to_lowercase();
-                if !q.is_empty() {
+                if q.is_empty() {
+                    // Nothing typed yet: offer the last four people
+                    // picked this session as one-click picks. As
+                    // soon as the person starts typing a name these
+                    // clear away and the filtered matches below
+                    // take their place.
+                    let recents: Vec<(i64, String)> = self.face_ui.recent_people_named().into_iter()
+                        .filter(|(pid, _)| !(face.status == "confirmed" && face.person_id == Some(*pid)))
+                        .collect();
+                    if !recents.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Recent:").color(crate::MUTED).size(11.5));
+                            for (pid, name) in recents {
+                                if ui.button(egui::RichText::new(name).color(crate::TXT).size(11.5))
+                                    .on_hover_text("Name this face as this person (one of the last four picked this session).")
+                                    .clicked() {
+                                    assign_named = Some(pid);
+                                }
+                            }
+                        });
+                    }
+                } else {
                     let matches: Vec<(i64, String)> = self.face_ui.summaries.iter()
                         .map(|s| (s.person.id, s.person.name.clone()))
                         .filter(|(_, n)| n.to_lowercase().contains(&q))
@@ -5210,8 +5292,15 @@ impl crate::ImageApp {
             self.face_ui.dismiss_selected_face();
             self.set_status("Face panel closed — click a face box to name another one.".to_string());
         }
+        // A completed pick (confirming a suggestion, clicking a
+        // recent or matching name, adding a new person, or
+        // answering the date question) closes this panel at once;
+        // a date question still open keeps it up to be answered.
+        let mut assigned_done = false;
         if confirm_suggestion {
-            if let Some(pid) = face.suggested_person_id { self.face_try_confirm(face.id, pid, None); }
+            if let Some(pid) = face.suggested_person_id {
+                assigned_done = self.face_try_confirm_outcome(face.id, pid, None) == ConfirmOutcome::Confirmed;
+            }
         }
         if reject_suggestion {
             if let Some(pid) = face.suggested_person_id {
@@ -5226,13 +5315,13 @@ impl crate::ImageApp {
             }
         }
         if let Some(pid) = assign_named {
-            self.face_try_confirm(face.id, pid, None);
+            assigned_done = self.face_try_confirm_outcome(face.id, pid, None) == ConfirmOutcome::Confirmed;
         }
         if create_named {
             let name = self.face_ui.name_entry.trim().to_string();
             let created: Option<i64> = self.face_store.clone().and_then(|sa| sa.lock().ok().and_then(|st| st.add_person(&name, None).ok()));
             if let Some(pid) = created {
-                self.face_try_confirm(face.id, pid, None);
+                assigned_done = self.face_try_confirm_outcome(face.id, pid, None) == ConfirmOutcome::Confirmed;
                 self.set_status(format!("Created {name} and assigned this face. Matching re-ran across the library."));
             }
         }
@@ -5253,10 +5342,13 @@ impl crate::ImageApp {
             self.face_refresh();
             self.set_status("Marked “not a face” — hidden, and excluded from matching and clustering.".to_string());
         }
-        if fix_and_assign { self.face_resolve_mismatch(true); }
-        if just_assign { self.face_resolve_mismatch(false); }
+        if fix_and_assign { assigned_done = self.face_resolve_mismatch(true); }
+        if just_assign { assigned_done = self.face_resolve_mismatch(false); }
         if do_undo { self.face_do_undo(); }
         if cancel_pm { self.face_ui.pending_mismatch = None; }
+        if assigned_done {
+            self.face_ui.dismiss_selected_face();
+        }
     }
 
     fn face_settings_window(&mut self, ctx: &egui::Context) {
@@ -6137,6 +6229,84 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn matching_keeps_other_suggestions_after_one_face_in_a_group_photo_is_confirmed() {
+        // Regression: confirming one face re-runs matching for the
+        // whole library. Previously suggested faces were reset to
+        // 'unassigned' and then skipped (their snapshot still said
+        // 'suggested'), so every other correct suggestion — in the
+        // same group photo included — turned unknown.
+        let db = tmp_db("group-keep-suggestions");
+        let store = FaceStore::open_at(db.clone()).unwrap();
+        let settings = FaceSettings { t_high: 0.6, t_low: 0.4, margin: 0.05, lambda: 0.0, ..Default::default() };
+        let alice = store.add_person("Alice", None).unwrap();
+        let bob = store.add_person("Bob", None).unwrap();
+        let basis = |idx: usize| { let mut v = vec![0f32; 128]; v[idx] = 1.0; v };
+        let dir = std::env::temp_dir().join(format!("thundercraft-faces-test-group-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut add_image = |name: &str| -> i64 {
+            let p = dir.join(name);
+            store.conn.execute("INSERT INTO images(path,content_hash) VALUES(?1,?2)",
+                params![p.to_string_lossy().to_string(), name]).unwrap();
+            store.conn.last_insert_rowid()
+        };
+        let mut add_face = |image_id: i64, emb: Vec<f32>, status: &str, person: Option<i64>, x: f64| -> i64 {
+            store.conn.execute("INSERT INTO faces(image_id,x,y,w,h,landmarks,det_score,quality,embedding,model_id,status,person_id,created_at) VALUES(?1,?2,0.2,0.2,0.2,'',0.9,1.0,?3,?4,?5,?6,1)",
+                params![image_id, x, FaceStore::emb_blob(&emb), MODEL_ID, status, person]).unwrap();
+            store.conn.last_insert_rowid()
+        };
+        // Galleries: one confirmed face each, in their own photos.
+        let ga = add_image("alice.jpg");
+        add_face(ga, basis(0), "confirmed", Some(alice), 0.1);
+        let gb = add_image("bob.jpg");
+        add_face(gb, basis(1), "confirmed", Some(bob), 0.1);
+        // One group photo with both faces, still unnamed.
+        let gp = add_image("group.jpg");
+        let fa = add_face(gp, basis(0), "unassigned", None, 0.1);
+        let fb = add_face(gp, basis(1), "unassigned", None, 0.6);
+        let group_path = dir.join("group.jpg");
+
+        let written = store.run_matching(&settings).unwrap();
+        assert_eq!(written, 2, "both group faces get a suggestion");
+        let faces = store.faces_for_image_path(&group_path);
+        assert_eq!(faces.iter().filter(|f| f.id == fa).next().unwrap().suggested_person_id, Some(alice));
+        assert_eq!(faces.iter().filter(|f| f.id == fb).next().unwrap().suggested_person_id, Some(bob));
+
+        // Confirm Alice's face (the app then re-runs matching);
+        // Bob's suggestion in the same photo must survive — and a
+        // further plain re-run must keep it too.
+        store.confirm_face(fa, alice, None).unwrap();
+        store.run_matching(&settings).unwrap();
+        store.run_matching(&settings).unwrap();
+        let after_a = store.face_by_id(fa).unwrap().unwrap();
+        assert_eq!(after_a.status, "confirmed");
+        assert_eq!(after_a.person_id, Some(alice));
+        let after_b = store.face_by_id(fb).unwrap().unwrap();
+        assert_eq!(after_b.status, "suggested", "Bob's face keeps its suggestion after Alice is confirmed");
+        assert_eq!(after_b.suggested_person_id, Some(bob));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn recent_people_keep_only_the_last_four_picked_this_session() {
+        let mut ui = FaceUiState::new(PathBuf::from("faces.db"));
+        let person = |id: i64, name: &str| PersonSummary {
+            person: Person { id, name: name.to_string(), birth_date: None, active_from: None, active_to: None, representative_face_id: None, calibrated_threshold: None, hidden: false },
+            confirmed: 1, pending: 0, eras: Vec::new(), representative: None,
+        };
+        ui.summaries = vec![person(1, "Alice"), person(2, "Bob"), person(3, "Carol"), person(4, "Dan"), person(5, "Erin")];
+        for id in [1, 2, 3, 4, 5] { ui.note_recent_person(id); }
+        assert_eq!(ui.recent_people, vec![5, 4, 3, 2], "only the last four stay, newest first");
+        ui.note_recent_person(3);
+        assert_eq!(ui.recent_people, vec![3, 5, 4, 2], "re-picking moves that person to the front");
+        // Names resolve for the quick picks; a deleted person (no
+        // summary any more) is skipped rather than shown blank.
+        ui.recent_people = vec![99, 2, 1];
+        assert_eq!(ui.recent_people_named(), vec![(2, "Bob".to_string()), (1, "Alice".to_string())]);
     }
 
     #[test]

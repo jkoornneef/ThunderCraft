@@ -17249,6 +17249,10 @@ fn main() -> Result<(), eframe::Error> {
     // instead: the selected-face panel (bottom) and picker bar
     // (top) both on screen, each with its ✕ Dismiss button.
     let mut start_faces_dismiss_demo = false;
+    // --faces-recent-demo is the dismiss demo with the name box
+    // still empty and this session's recent people seeded: the
+    // last-four quick picks under the name box can be photographed.
+    let mut start_faces_recent_demo = false;
     // --faces-delete-demo (alias --faces-remove-demo) is the People
     // list with one person's Remove confirmation open (every card
     // shows its Remove button), so the list removal can be photographed.
@@ -17404,6 +17408,9 @@ fn main() -> Result<(), eframe::Error> {
         } else if args[i] == "--faces-dismiss-demo" {
             start_faces_dismiss_demo = true;
             initial_mode = Some(Mode::View);
+        } else if args[i] == "--faces-recent-demo" {
+            start_faces_recent_demo = true;
+            initial_mode = Some(Mode::View);
         } else if args[i] == "--faces-delete-demo" || args[i] == "--faces-remove-demo" {
             start_faces_demo = true;
             start_faces_delete_demo = true;
@@ -17531,11 +17538,14 @@ fn main() -> Result<(), eframe::Error> {
             }
             app.face_set_draw_mode(true);
         }
-        if start_faces_dismiss_demo {
+        if start_faces_dismiss_demo || start_faces_recent_demo {
             // Big View, Faces on, one face selected: the face
             // naming panel at the bottom (with its ✕ Dismiss at
             // top-right) and the picker bar at the top (with its
             // own ✕ Dismiss), as in attachments/picture-77.png.
+            // The recent demo leaves the name box empty instead of
+            // half-typed, with the demo people as this session's
+            // recent picks.
             let demo = faces::stage_faces_demo();
             app.navigate_to(demo.clone());
             app.face_demo_seed(&demo);
@@ -17551,7 +17561,19 @@ fn main() -> Result<(), eframe::Error> {
                     app.face_ui.selected_face = Some(f.id);
                 }
             }
-            app.face_ui.name_entry = "ma".to_string();
+            if start_faces_recent_demo {
+                app.face_ui.name_entry.clear();
+                let mut recents: Vec<i64> = app.face_ui.summaries.iter()
+                    .filter(|s| s.person.name.starts_with("Leo") || s.person.name.starts_with("Maya"))
+                    .map(|s| s.person.id).collect();
+                recents.sort_by_key(|id| {
+                    let n = app.face_ui.summaries.iter().find(|s| s.person.id == *id).map(|s| s.person.name.clone()).unwrap_or_default();
+                    if n.starts_with("Leo") { 0 } else { 1 }
+                });
+                for id in recents.into_iter().rev() { app.face_ui.note_recent_person(id); }
+            } else {
+                app.face_ui.name_entry = "ma".to_string();
+            }
         }
         if start_settings_demo {
             app.show_settings = true;

@@ -424,6 +424,16 @@ a person's page — each lands at the top of the list.
   over the photo any more), and click a face box to name it
   (clicking ✓/✗ confirms or rejects a suggestion). Or use
   **+ Add person** on the People page.
+  In the naming panel, while the name box is still empty, your
+  **last four people picked this session** show as **Recent:**
+  quick picks — click one to name the face without typing.
+  Start typing and they clear away, replaced by the matching
+  names. Picking a person there, confirming a suggestion, or
+  adding a new person closes the panel straight away (a date
+  question still keeps it open until you answer it), and
+  confirming one face of a group photo no longer turns the
+  other faces' correct suggestions unknown — matching re-scores
+  them and keeps them.
   Missed a face? **Draw a rect for a missed face** in the face
   picker in the window (or **Add a missed face…** on the big
   photo's right-click menu) lets you draw the box.
