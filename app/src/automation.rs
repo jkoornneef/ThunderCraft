@@ -38,14 +38,73 @@ Usage:
   thundercraft --control [--control-port N] Open the window + loopback JSON control
 
 Commands:
-  list <folder> [--sort name|size|type|date|taken|height|width]
-              [--desc] [--recursive] [--all] [--json]
-              List the images (and folders) in a folder.
+  search [--source database|folder] [--folder DIR] [--db FILE]
+              [--query WORDS] [--ext jpg,png]
+              [--taken-from DATE] [--taken-to DATE]
+              [--modified-from DATE] [--modified-to DATE]
+              [--min-size N|--size 1MB..3MB] [--max-size N]
+              [--min-width PX] [--max-width PX] [--min-height PX] [--max-height PX]
+              [--city NAME] [--province NAME] [--country NAME] [--place NAME]
+              [--lat N --lon N --radius-km N | --min-lat N --max-lat N --min-lon N --max-lon N]
+              [--has-gps|--no-gps] [--people NAME] [--blurry-min N] [--subjectless-min N]
+              [--has-description|--no-description] [--orientation portrait|landscape|square]
+              [--sort name|size|type|date|taken|width|height|dimensions|location]
+              [--desc] [--recursive] [--limit N] [--offset N] [--json]
+              Search photos (see 'Search filters' below). The default
+              source is ThunderCraft's indexed database, so no
+              folder is needed and nothing is re-read from disk;
+              --source folder walks --folder on disk instead.
+              A bare folder positional scopes a database search
+              to that branch.
+  list <folder> [--sort name|size|type|date|taken|height|width|dimensions|location]
+              [--desc] [--recursive] [--all] [--json] [search filters as above]
+              List the images (and folders) in a folder. With any
+              search filter it narrows the listing the same way
+              `search` does; with none it is the plain listing.
   info <file-or-folder>... [--json]
-              Sizes, dimensions, dates and GPS where the file has them.
+              Sizes, dimensions, dates, GPS, place names,
+              description and confirmed people where the file has them.
+
+Search filters (shared by the window's Search box, `list`,
+`search`, the MCP search tool and the window's --control channel):
+  Plain words match file names and descriptions; every word must
+  match. Quality words: blurry, blurry:8, subjectless:8,
+  has-description. Skin-tone word: deep-skin (a brown-or-deep
+  measured face tone). Structured words:
+    ext:jpg,png            extension(s)
+    taken:2020             whole year (2020-01-01..2020-12-31)
+    taken:2020-06-15       that day; taken:2020-06 that month
+    taken:>=2020-01-01     operators >= > <= < = work too
+    taken:2020-01-01..2020-12-31   explicit range
+    modified:2024-03       modified (edited) date, same forms
+    before:DATE after:DATE taken-date bounds
+    min-width:1920 width:>=1920 max-height:1000
+    min-size:1MB max-size:10MB size:1MB..3MB   (KB = 1024 bytes)
+    city:Toronto province:Ontario country:Canada place:Toronto
+    has-gps no-gps
+    near:43.65,-79.38 radius:10km   (or within:10km@43.65,-79.38)
+    person:Jane_Doe        confirmed face name (_ = space)
+    orientation:portrait|landscape|square
+  Dates also accept YYYY-MM-DDTHH:MM:SS and Unix timestamps.
+  Structured parameters (--taken-from, --min-width, --city,
+  --people, ...) mean the same thing and win over the words.
+  Results page with --limit/--offset; 'total' counts all matches.
   rotate <files...> --degrees 90|180|270 [--out-dir DIR | --out FILE | --in-place]
   flip <files...> --axis horizontal|vertical   (mirror = flip horizontal)
   resize <files...> (--width PX | --height PX | --percent N) [as above]
+  smart-resize <files-or-folder...> [--target-mb N | --target-size 1.3MB]
+               [--tolerance N] [--quality N] [--max-passes N]
+               [--keep-original] [--recursive] [--out-dir DIR] [--dry-run]
+               Smart shrink: re-encode each JPEG at quality 85, then
+               90% shrink steps (80% first when far over target)
+               until it fits the target (+tolerance); flag for
+               review when the re-encode would grow the file or
+               max-passes (default 4) steps are not enough. Replaces
+               the originals in place by default (--keep-original
+               renames each to *-original.*; --out-dir DIR writes
+               the shrunk copies there instead). --dry-run
+               prints the table (filename, original/new size,
+               original/new dimensions, action) and writes nothing.
   crop <files...> (--x PX --y PX --width PX --height PX
               | --rect x,y,width,height
               | --left F --top F --right F --bottom F   (fractions 0..1)
@@ -89,6 +148,9 @@ Commands:
 Every command accepts --json for machine-readable output.
 Examples:
   thundercraft --cli list \"C:\\Photos\\Camera Roll\" --json
+  thundercraft --cli search --query church --taken-from 2024 --json
+  thundercraft --cli search --source folder --folder \"C:\\Photos\" --min-width 1920 --has-gps --json
+  thundercraft --cli search --lat 43.65 --lon -79.38 --radius-km 10 --limit 50 --json
   thundercraft --cli rotate a.jpg b.jpg --degrees 90 --out-dir .\\fixed
   thundercraft --cli crop a.jpg --left 0.1 --top 0.1 --right 0.9 --bottom 0.9 --out-dir .\\cropped
   thundercraft --cli straighten a.jpg --angle -4 --out-dir .\\level
@@ -401,12 +463,15 @@ pub fn info_for(path: &Path) -> Json {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string());
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let (width, height, taken, gps) = if is_dir {
-        (0, 0, None, None)
+    let (width, height, taken, gps, exif_meta, orientation) = if is_dir {
+        (0, 0, None, None, std::collections::HashMap::new(), 0)
     } else {
         let (w, h) = image_dims(path);
         let ex = crate::read_exif_metadata(path);
-        (w, h, ex.taken, ex.gps)
+        let mut meta = ex.meta.clone();
+        for (k, v) in crate::read_iptc_map(path) { meta.entry(k).or_insert(v); }
+        let orientation = ex.orientation;
+        (w, h, ex.taken, ex.gps, meta, orientation)
     };
     let mut pairs = vec![
         ("path", jstr(path.display().to_string())),
@@ -444,6 +509,17 @@ pub fn info_for(path: &Path) -> Json {
         pairs.push(("entries", jnum(count as f64)));
         pairs.push(("images", jnum(images as f64)));
     } else if crate::is_image(path) {
+        // Place names from the file's own EXIF/IPTC metadata only
+        // (the cache's rule — never invented from GPS), plus the
+        // camera basics search can filter on.
+        let meta_first = |keys: &[&str]| -> String {
+            keys.iter().filter_map(|k| exif_meta.get(*k)).find(|v| !v.trim().is_empty()).cloned().unwrap_or_default()
+        };
+        pairs.push(("city", jstr(meta_first(&["iptc:city", "exif:city"]))));
+        pairs.push(("province", jstr(meta_first(&["iptc:state/province", "iptc:province", "exif:state/province", "exif:province"]))));
+        pairs.push(("country", jstr(meta_first(&["iptc:country", "exif:country"]))));
+        pairs.push(("iso", meta_first(&["exif:iso"]).parse::<f64>().map(jnum).unwrap_or(Json::Null)));
+        pairs.push(("orientation", jnum(orientation as f64)));
         // Bulk-Photo-Descriptor sidecar: its full text, the
         // blurry/subjectless scores from its leading tags, and
         // which file it came from (nulls when there is none).
@@ -487,6 +563,312 @@ pub fn info_for(path: &Path) -> Json {
     Json::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
+/// Confirmed people per photo path, from the face database
+/// (empty map when it cannot be opened). Opened once per search
+/// instead of once per photo.
+fn face_people_map(faces_db: Option<&Path>) -> HashMap<PathBuf, Vec<String>> {
+    let path = faces_db.map(|p| p.to_path_buf())
+        .unwrap_or_else(|| crate::faces::FaceStore::default_path());
+    match crate::faces::FaceStore::open_at(path) {
+        Ok(store) => store.photo_people().into_iter()
+            .map(|(p, joined)| (p, joined.split(", ").filter(|s| !s.is_empty()).map(|s| s.to_string()).collect()))
+            .collect(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// The stored faces database path for a search, if the caller
+/// named one (`faces_db`), else the default.
+fn faces_db_path(params: &Json) -> Option<PathBuf> {
+    param_str(params, "faces_db").or_else(|| param_str(params, "faces-db")).map(PathBuf::from)
+}
+
+/// One on-disk file as a [`crate::search::SearchRecord`] (folder
+/// search and filtered `list`): dimensions/date/GPS read from the
+/// file's EXIF, description + quality scores from its sidecar or
+/// embedded text, place names from its EXIF/IPTC metadata.
+fn record_for_path(path: &Path, people: &[String]) -> crate::search::SearchRecord {
+    let meta = fs::metadata(path).ok();
+    let (mut width, mut height, mut taken, mut gps) = (0i64, 0i64, 0i64, None);
+    let mut exif_meta: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if path.is_file() {
+        let (w, h) = image_dims(path);
+        width = w as i64;
+        height = h as i64;
+        let ex = crate::read_exif_metadata(path);
+        taken = ex.taken.unwrap_or(0) as i64;
+        gps = ex.gps;
+        exif_meta = ex.meta.clone();
+        for (k, v) in crate::read_iptc_map(path) { exif_meta.entry(k).or_insert(v); }
+    }
+    let (description, blurry, subjectless) = match crate::descriptions::read_sidecar(path) {
+        Some(s) => (s.text.clone(), s.blurry, s.subjectless),
+        None => {
+            let embedded = ["iptc:description", "exif:image description", "exif:user comment"]
+                .iter().filter_map(|k| exif_meta.get(*k)).find(|v| !v.trim().is_empty())
+                .cloned().unwrap_or_default();
+            let parsed = crate::descriptions::parse_description(&embedded);
+            (embedded, parsed.blurry, parsed.subjectless)
+        }
+    };
+    let meta_first = |keys: &[&str]| -> String {
+        keys.iter().filter_map(|k| exif_meta.get(*k)).find(|v| !v.trim().is_empty()).cloned().unwrap_or_default()
+    };
+    crate::search::SearchRecord {
+        path: path.to_path_buf(),
+        name: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        ext: path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default(),
+        folder: path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+        description,
+        blurry,
+        subjectless,
+        taken_secs: taken,
+        modified_secs: meta.as_ref().and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0),
+        size_bytes: meta.as_ref().map(|m| m.len() as i64).unwrap_or(0),
+        width,
+        height,
+        lat: gps.map(|g| g.0),
+        lon: gps.map(|g| g.1),
+        city: meta_first(&["iptc:city", "exif:city"]),
+        province: meta_first(&["iptc:state/province", "iptc:province", "exif:state/province", "exif:province"]),
+        country: meta_first(&["iptc:country", "exif:country"]),
+        people: people.to_vec(),
+    }
+}
+
+/// One database row as an `info`-shaped JSON object — the values
+/// ThunderCraft stored when it last indexed the photo, answered
+/// from the database alone (no file is opened), which is what
+/// lets CoraCortex query through the CLI instead of keeping its
+/// own copy of all of this.
+fn cached_info_json(e: &crate::cache_db::CachedPhoto, people: &[String]) -> Json {
+    let instant = |secs: i64| -> Json {
+        if secs > 0 { fmt_instant(secs as u64) } else { Json::Null }
+    };
+    let parsed = crate::descriptions::parse_description(&e.description);
+    jobj(vec![
+        ("path", jstr(e.path.clone())),
+        ("name", jstr(if e.filename.is_empty() {
+            Path::new(&e.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+        } else { e.filename.clone() })),
+        ("type", jstr("image")),
+        ("extension", jstr(e.path.rsplit('.').next().unwrap_or("").to_lowercase())),
+        ("folder", jstr(e.folder.clone())),
+        ("size_bytes", jnum(e.file_size as f64)),
+        ("width", jnum(e.width as f64)),
+        ("height", jnum(e.height as f64)),
+        ("modified", instant(e.modified_secs)),
+        ("taken", instant(e.taken_secs)),
+        ("gps", match (e.lat, e.lon) {
+            (Some(lat), Some(lon)) => jobj(vec![("lat", jnum(lat)), ("lon", jnum(lon))]),
+            _ => Json::Null,
+        }),
+        ("lat", e.lat.map(jnum).unwrap_or(Json::Null)),
+        ("lon", e.lon.map(jnum).unwrap_or(Json::Null)),
+        ("city", jstr(e.city.clone())),
+        ("province", jstr(e.province.clone())),
+        ("country", jstr(e.country.clone())),
+        ("iso", e.iso.map(|n| jnum(n as f64)).unwrap_or(Json::Null)),
+        ("orientation", jnum(e.orientation as f64)),
+        ("description", if e.description.trim().is_empty() { Json::Null } else { jstr(e.description.clone()) }),
+        ("description_clean", if parsed.body.trim().is_empty() { Json::Null } else { jstr(parsed.body.clone()) }),
+        ("description_file", if e.description_path.is_empty() { Json::Null } else { jstr(e.description_path.clone()) }),
+        ("blurry", e.blurry.map(|n| jnum(n as f64)).unwrap_or(Json::Null)),
+        ("subjectless", e.subjectless.map(|n| jnum(n as f64)).unwrap_or(Json::Null)),
+        ("people", Json::Arr(people.iter().map(|s| jstr(s.clone())).collect())),
+        ("in_database", Json::Bool(true)),
+    ])
+}
+
+/// Parameter map with lower-cased, underscore keys, so CLI flags
+/// (`--min-width`), MCP fields (`min_width`) and plain words all
+/// land on the same names.
+fn norm_param_map(params: &Json) -> HashMap<String, Json> {
+    let mut out = HashMap::new();
+    if let Json::Obj(pairs) = params {
+        for (k, v) in pairs {
+            out.insert(k.to_lowercase().replace('-', "_"), v.clone());
+        }
+    }
+    out
+}
+
+fn np_get<'a>(m: &'a HashMap<String, Json>, aliases: &[&str]) -> Option<&'a Json> {
+    aliases.iter().find_map(|a| m.get(*a))
+}
+
+fn np_f64(m: &HashMap<String, Json>, aliases: &[&str], label: &str) -> Result<Option<f64>, String> {
+    match np_get(m, aliases) {
+        None => Ok(None),
+        Some(Json::Num(n)) => Ok(Some(*n)),
+        Some(Json::Str(s)) => s.trim().parse::<f64>().ok().map(Some)
+            .ok_or_else(|| format!("\"{}\" must be a number, got '{s}'", label)),
+        Some(other) => Err(format!("\"{}\" must be a number, got {}", label, other.to_compact())),
+    }
+}
+
+fn np_i64(m: &HashMap<String, Json>, aliases: &[&str], label: &str) -> Result<Option<i64>, String> {
+    np_f64(m, aliases, label).map(|v| v.map(|n| n.round() as i64))
+}
+
+fn np_size(m: &HashMap<String, Json>, aliases: &[&str], label: &str) -> Result<Option<i64>, String> {
+    match np_get(m, aliases) {
+        None => Ok(None),
+        Some(Json::Num(n)) => Ok(Some(n.round() as i64)),
+        Some(Json::Str(s)) => crate::search::parse_size_bytes(s).map(Some)
+            .ok_or_else(|| format!("\"{}\" must be a size like 1048576 or 1MB, got '{s}'", label)),
+        Some(other) => Err(format!("\"{}\" must be a size, got {}", label, other.to_compact())),
+    }
+}
+
+fn np_date(m: &HashMap<String, Json>, aliases: &[&str], label: &str, end: bool) -> Result<Option<i64>, String> {
+    match np_get(m, aliases) {
+        None => Ok(None),
+        Some(Json::Num(n)) => Ok(Some(n.round() as i64)),
+        Some(Json::Str(s)) => match crate::search::parse_date_period(s) {
+            Some((start, stop)) => Ok(Some(if end { stop } else { start })),
+            None => Err(format!("\"{}\" must be a date (YYYY, YYYY-MM, YYYY-MM-DD or a timestamp), got '{s}'", label)),
+        },
+        Some(other) => Err(format!("\"{}\" must be a date, got {}", label, other.to_compact())),
+    }
+}
+
+fn np_bool(m: &HashMap<String, Json>, aliases: &[&str]) -> Option<bool> {
+    np_get(m, aliases).and_then(|v| v.as_bool())
+}
+
+fn np_strings(m: &HashMap<String, Json>, aliases: &[&str]) -> Vec<String> {
+    match np_get(m, aliases) {
+        Some(Json::Arr(items)) => items.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
+        Some(Json::Str(s)) => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Build the shared [`crate::search::SearchFilter`] from tool
+/// parameters: the `query` words first, then the structured
+/// fields (which win over the words for the same condition).
+pub fn filter_from_params(params: &Json) -> Result<crate::search::SearchFilter, String> {
+    let m = norm_param_map(params);
+    let query = np_get(&m, &["query", "q", "text", "search"])
+        .and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut f = crate::search::SearchFilter::from_query(&query);
+    for ext in np_strings(&m, &["extensions", "extension", "ext", "type", "types", "format", "formats", "file_type", "file_types"]) {
+        let e = ext.trim().trim_start_matches('.').to_lowercase();
+        if !e.is_empty() && !f.extensions.contains(&e) { f.extensions.push(e); }
+    }
+    if let Some(v) = np_date(&m, &["taken_from", "taken_after", "date_from", "from_date", "after", "taken_start", "start_date"], "taken_from", false)? { f.taken_from = Some(v); }
+    if let Some(v) = np_date(&m, &["taken_to", "taken_before", "date_to", "to_date", "before", "taken_end", "end_date"], "taken_to", true)? { f.taken_to = Some(v); }
+    if let Some(v) = np_date(&m, &["modified_from", "modified_after", "mtime_from", "mod_from", "edited_from"], "modified_from", false)? { f.modified_from = Some(v); }
+    if let Some(v) = np_date(&m, &["modified_to", "modified_before", "mtime_to", "mod_to", "edited_to"], "modified_to", true)? { f.modified_to = Some(v); }
+    if let Some(v) = np_size(&m, &["min_size", "min_file_size", "size_min", "min_bytes"], "min_size")? { f.min_size = Some(v); }
+    if let Some(v) = np_size(&m, &["max_size", "max_file_size", "size_max", "max_bytes"], "max_size")? { f.max_size = Some(v); }
+    if let Some(v) = np_i64(&m, &["min_width", "width_min"], "min_width")? { f.min_width = Some(v); }
+    if let Some(v) = np_i64(&m, &["max_width", "width_max"], "max_width")? { f.max_width = Some(v); }
+    if let Some(v) = np_i64(&m, &["min_height", "height_min"], "min_height")? { f.min_height = Some(v); }
+    if let Some(v) = np_i64(&m, &["max_height", "height_max"], "max_height")? { f.max_height = Some(v); }
+    if let Some(s) = np_get(&m, &["city"]).and_then(|v| v.as_str()) { f.city = Some(s.to_string()); }
+    if let Some(s) = np_get(&m, &["province", "state"]).and_then(|v| v.as_str()) { f.province = Some(s.to_string()); }
+    if let Some(s) = np_get(&m, &["country"]).and_then(|v| v.as_str()) { f.country = Some(s.to_string()); }
+    if let Some(s) = np_get(&m, &["place", "location"]).and_then(|v| v.as_str()) { f.place = Some(s.to_string()); }
+    if let Some(v) = np_bool(&m, &["has_gps", "with_gps", "gps"]) { f.has_gps = Some(v); }
+    let lat = np_f64(&m, &["lat", "latitude", "centre_lat", "center_lat"], "lat")?;
+    let lon = np_f64(&m, &["lon", "lng", "longitude", "centre_lon", "center_lon"], "lon")?;
+    if lat.is_some() != lon.is_some() {
+        return Err("a radius search needs both \"lat\" and \"lon\"".to_string());
+    }
+    if let Some(v) = lat { f.centre_lat = Some(v); }
+    if let Some(v) = lon { f.centre_lon = Some(v); }
+    let radius = match np_get(&m, &["radius_km", "radius", "within_km", "distance_km"]) {
+        None => None,
+        Some(Json::Num(n)) => Some(*n),
+        Some(Json::Str(s)) => Some(crate::search::parse_distance_km(s)
+            .ok_or_else(|| format!("\"radius\" must be a distance like 10km, got '{s}'"))?),
+        Some(other) => return Err(format!("\"radius\" must be a distance, got {}", other.to_compact())),
+    };
+    if radius.is_some() && (f.centre_lat.is_none() || f.centre_lon.is_none()) {
+        return Err("a radius search needs a centre: pass \"lat\" and \"lon\" (or near:lat,lon in the query)".to_string());
+    }
+    if let Some(v) = radius { f.radius_km = Some(v); }
+    let min_lat = np_f64(&m, &["min_lat"], "min_lat")?;
+    let max_lat = np_f64(&m, &["max_lat"], "max_lat")?;
+    let min_lon = np_f64(&m, &["min_lon"], "min_lon")?;
+    let max_lon = np_f64(&m, &["max_lon"], "max_lon")?;
+    let bbox_parts = [min_lat, min_lon, max_lat, max_lon];
+    if bbox_parts.iter().any(|v| v.is_some()) {
+        if bbox_parts.iter().any(|v| v.is_none()) {
+            return Err("a bounding box needs all of min_lat, max_lat, min_lon, max_lon".to_string());
+        }
+        f.bbox = Some((min_lat.unwrap(), min_lon.unwrap(), max_lat.unwrap(), max_lon.unwrap()));
+    }
+    for p in np_strings(&m, &["people", "person", "persons", "face", "faces"]) {
+        if !p.trim().is_empty() && !f.people.iter().any(|x| x.eq_ignore_ascii_case(p.trim())) {
+            f.people.push(p.trim().to_string());
+        }
+    }
+    // Quality minimums: a number, or true for "any score".
+    let quality = |aliases: &[&str], label: &str| -> Result<Option<i64>, String> {
+        match np_get(&m, aliases) {
+            None => Ok(None),
+            Some(Json::Bool(true)) => Ok(Some(0)),
+            Some(Json::Bool(false)) => Ok(None),
+            Some(Json::Num(n)) => Ok(Some(n.round() as i64)),
+            Some(Json::Str(s)) => s.trim().parse::<i64>().map(Some)
+                .map_err(|_| format!("\"{}\" must be a score 0-10, got '{s}'", label)),
+            Some(other) => Err(format!("\"{}\" must be a score, got {}", label, other.to_compact())),
+        }
+    };
+    if let Some(v) = quality(&["blurry_min", "min_blurry", "blurry"], "blurry_min")? { f.blurry_min = Some(v); }
+    if let Some(v) = quality(&["subjectless_min", "min_subjectless", "subjectless"], "subjectless_min")? { f.subjectless_min = Some(v); }
+    if let Some(v) = np_bool(&m, &["has_description", "described"]) { f.has_description = Some(v); }
+    if let Some(s) = np_get(&m, &["orientation"]).and_then(|v| v.as_str()) {
+        let o = s.trim().to_lowercase();
+        if ["portrait", "landscape", "square"].contains(&o.as_str()) {
+            f.orientation = Some(o);
+        } else {
+            return Err(format!("\"orientation\" must be portrait, landscape or square, got '{s}'"));
+        }
+    }
+    if let Some(s) = np_get(&m, &["folder", "path", "in", "dir", "directory"]).and_then(|v| v.as_str()) {
+        let p = PathBuf::from(s);
+        f.folder = Some(if p.is_file() {
+            p.parent().map(|x| x.to_path_buf()).unwrap_or(p)
+        } else { p });
+    }
+    f.recursive = np_bool(&m, &["recursive"]).unwrap_or(false);
+    if let Some(s) = np_get(&m, &["sort", "order_by", "orderby"]).and_then(|v| v.as_str()) {
+        f.sort = s.trim().to_lowercase();
+    }
+    if f.sort.trim().is_empty() { f.sort = "name".to_string(); }
+    f.descending = np_bool(&m, &["descending", "desc"]).unwrap_or(f.descending);
+    if let Some(v) = np_i64(&m, &["limit", "max_results", "max"], "limit")? {
+        if v < 0 { return Err("\"limit\" cannot be negative".to_string()); }
+        f.limit = Some(v as usize);
+    }
+    if let Some(v) = np_i64(&m, &["offset", "skip"], "offset")? {
+        if v < 0 { return Err("\"offset\" cannot be negative".to_string()); }
+        f.offset = v as usize;
+    }
+    Ok(f)
+}
+
+/// The skin-tone gate for a search, as in the window: when the
+/// query holds a tone word, only photos whose stored face tones
+/// match pass. Returns None when the query has no tone word.
+fn skin_tone_gate(filter: &crate::search::SearchFilter, faces_db: Option<&Path>)
+    -> Option<HashSet<PathBuf>>
+{
+    let bands = filter.query.split_whitespace()
+        .find_map(|w| crate::faces::skin_tone_bands_for_query_word(w))?;
+    let path = faces_db.map(|p| p.to_path_buf())
+        .unwrap_or_else(|| crate::faces::FaceStore::default_path());
+    match crate::faces::FaceStore::open_at(path) {
+        Ok(store) => Some(store.paths_with_skin_tones(bands)),
+        Err(_) => Some(HashSet::new()),
+    }
+}
+
 fn sort_entries(entries: &mut Vec<PathBuf>, sort: &str, desc: bool, include_all: bool) {
     let key_of = |p: &PathBuf| -> (String, f64) {
         let meta = fs::metadata(p).ok();
@@ -518,6 +900,24 @@ fn sort_entries(entries: &mut Vec<PathBuf>, sort: &str, desc: bool, include_all:
 }
 
 pub fn list_folder(folder: &Path, sort: &str, desc: bool, recursive: bool, include_all: bool) -> Result<Json, String> {
+    let filter = crate::search::SearchFilter {
+        sort: sort.to_string(),
+        descending: desc,
+        recursive,
+        ..Default::default()
+    };
+    list_folder_filtered(folder, include_all, &filter, None, false)
+}
+
+/// `list_folder` with the shared search filter applied (the
+/// enhanced `list`): any filter condition, a location sort, or
+/// pagination switches it to the filtered path; with none of
+/// those it is exactly the old listing (folders first, same
+/// fields). When `images_only` is set (folder-source search)
+/// folder entries never appear. `faces_db` overrides the face
+/// database used for people/skin-tone conditions.
+pub fn list_folder_filtered(folder: &Path, include_all: bool, filter: &crate::search::SearchFilter,
+                            faces_db: Option<&Path>, images_only: bool) -> Result<Json, String> {
     if !folder.is_dir() { return Err(format!("not a folder: {}", folder.display())); }
     let mut entries: Vec<PathBuf> = Vec::new();
     let mut stack = vec![folder.to_path_buf()];
@@ -533,8 +933,8 @@ pub fn list_folder(folder: &Path, sort: &str, desc: bool, recursive: bool, inclu
             .collect();
         for p in paths {
             if p.is_dir() {
-                entries.push(p.clone());
-                if recursive { stack.push(p); }
+                if !images_only { entries.push(p.clone()); }
+                if filter.recursive { stack.push(p); }
             } else if !crate::descriptions::is_description_of(&p, &stems)
                 && (include_all || crate::is_image(&p))
             {
@@ -542,17 +942,163 @@ pub fn list_folder(folder: &Path, sort: &str, desc: bool, recursive: bool, inclu
             }
         }
     }
-    sort_entries(&mut entries, sort, desc, include_all);
-    let total: u64 = entries.iter().filter(|p| p.is_file())
-        .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
-    let items: Vec<Json> = entries.iter().map(|p| info_for(p)).collect();
-    Ok(jobj(vec![
+    let sort = if filter.sort.trim().is_empty() { "name" } else { filter.sort.as_str() };
+    let filtered = filter.has_filters() || filter.limit.is_some() || filter.offset > 0
+        || sort.eq_ignore_ascii_case("location");
+    let (page_entries, total_before, total_size) = if !filtered {
+        sort_entries(&mut entries, sort, filter.descending, include_all);
+        let total: u64 = entries.iter().filter(|p| p.is_file())
+            .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
+        let n = entries.len();
+        (entries, n as u64, total)
+    } else {
+        let people_map = if filter.people.is_empty() { HashMap::new() } else { face_people_map(faces_db) };
+        let tone_gate = skin_tone_gate(filter, faces_db);
+        let mut records: Vec<crate::search::SearchRecord> = entries.iter()
+            .map(|p| {
+                let people = people_map.get(p).cloned().unwrap_or_default();
+                record_for_path(p, &people)
+            })
+            .filter(|r| {
+                filter.matches(r)
+                    && tone_gate.as_ref().map_or(true, |paths| paths.contains(&r.path))
+            })
+            .collect();
+        crate::search::sort_records(&mut records, sort, filter.descending);
+        let total_before = records.len() as u64;
+        let total_size: u64 = records.iter().filter(|r| r.path.is_file())
+            .map(|r| r.size_bytes.max(0) as u64).sum();
+        let start = filter.offset.min(records.len());
+        let take = filter.limit.unwrap_or(usize::MAX);
+        let page: Vec<PathBuf> = records.into_iter().skip(start).take(take).map(|r| r.path).collect();
+        (page, total_before, total_size)
+    };
+    let items: Vec<Json> = page_entries.iter().map(|p| info_for(p)).collect();
+    let mut pairs = vec![
         ("folder", jstr(folder.display().to_string())),
         ("count", jnum(items.len() as f64)),
-        ("total_size_bytes", jnum(total as f64)),
+        ("total_size_bytes", jnum(total_size as f64)),
         ("sort", jstr(sort.to_string())),
+        ("descending", Json::Bool(filter.descending)),
         ("items", Json::Arr(items)),
-    ]))
+    ];
+    if filtered {
+        pairs.push(("filtered", Json::Bool(true)));
+        pairs.push(("total", jnum(total_before as f64)));
+        pairs.push(("offset", jnum(filter.offset as f64)));
+        pairs.push(("limit", filter.limit.map(|n| jnum(n as f64)).unwrap_or(Json::Null)));
+        pairs.push(("query", jstr(filter.query.clone())));
+    }
+    Ok(jobj(pairs))
+}
+
+/// The dedicated search operation (`thundercraft_search_images`
+/// / CLI `search`): one filter language (see
+/// [`crate::search`]) over two sources.
+///
+/// - `"database"` (the default): ask ThunderCraft's own photo
+///   cache database (`photo_cache.db`, or the `db` path / the
+///   `THUNDERCRAFT_CACHE_DB` environment choice) with SQL, then
+///   apply the full shared filter in Rust. No folder is needed —
+///   the whole indexed library is searched; `folder` scopes the
+///   query to one branch (`recursive` widens it to subfolders).
+///   This is the mode CoraCortex drives through the CLI: it
+///   calls `thundercraft --cli search … --json` and gets current
+///   sizes, dimensions, dates, GPS, place names, descriptions,
+///   quality scores and confirmed people from the database —
+///   nothing to ingest or keep in sync on that side. MCP does
+///   not need to be running.
+/// - `"folder"`: walk one folder on disk (like `list`, images
+///   only) and filter what is really there — for photos that
+///   have never been indexed.
+///
+/// Answers are paged: `total` counts every match, `count` the
+/// page returned (`limit` / `offset`).
+pub fn search_images(params: &Json) -> Result<Json, String> {
+    let mut filter = filter_from_params(params)?;
+    let m = norm_param_map(params);
+    if let Some(v) = np_bool(&m, &["recursive"]) { filter.recursive = v; }
+    let source_raw = param_str(params, "source").unwrap_or("").to_lowercase();
+    let source_is_folder = source_raw == "folder" || source_raw == "filesystem" || source_raw == "files" || source_raw == "disk";
+    let source_is_db = source_raw.is_empty() || source_raw == "database" || source_raw == "db" || source_raw == "cache";
+    if !source_is_folder && !source_is_db {
+        return Err(format!("\"source\" must be \"database\" or \"folder\", got '{source_raw}'"));
+    }
+    let faces_db = faces_db_path(params);
+    if source_is_folder {
+        let folder = filter.folder.clone()
+            .ok_or("folder-source search needs \"folder\" (or pass source:\"database\" to search the indexed library)")?;
+        if !folder.is_dir() { return Err(format!("not a folder: {}", folder.display())); }
+        // The folder walk already scopes to this folder, so the
+        // record-level folder scope must not re-apply.
+        let walk_filter = crate::search::SearchFilter { folder: None, ..filter.clone() };
+        let listing = list_folder_filtered(&folder, false, &walk_filter, faces_db.as_deref(), true)?;
+        let items = listing.get("items").cloned().unwrap_or(Json::Arr(vec![]));
+        let total = listing.get("total").cloned()
+            .unwrap_or_else(|| jnum(listing.get("count").and_then(|v| v.as_f64()).unwrap_or(0.0)));
+        let count = items.as_arr().map(|a| a.len()).unwrap_or(0);
+        return Ok(jobj(vec![
+            ("tool", jstr("thundercraft_search_images")),
+            ("source", jstr("folder")),
+            ("folder", jstr(folder.display().to_string())),
+            ("count", jnum(count as f64)),
+            ("total", total),
+            ("sort", jstr(filter.sort.clone())),
+            ("descending", Json::Bool(filter.descending)),
+            ("offset", jnum(filter.offset as f64)),
+            ("limit", filter.limit.map(|n| jnum(n as f64)).unwrap_or(Json::Null)),
+            ("items", items),
+        ]));
+    }
+    // Database source.
+    let db_path = param_str(params, "db").or_else(|| param_str(params, "database"))
+        .or_else(|| param_str(params, "database_path")).or_else(|| param_str(params, "cache_db"))
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::cache_db::default_db_path);
+    let cache = crate::cache_db::PhotoCache::open_at(db_path.clone())?;
+    let rows = cache.query_photos(&filter)?;
+    let people_map = face_people_map(faces_db.as_deref());
+    let tone_gate = skin_tone_gate(&filter, faces_db.as_deref());
+    let mut matched: Vec<(crate::search::SearchRecord, Json)> = Vec::new();
+    for e in &rows {
+        let people = people_map.get(&PathBuf::from(&e.path)).cloned().unwrap_or_default();
+        // The cache's own people text (usually empty today) is a
+        // fallback when the face database knows nobody.
+        let people = if people.is_empty() && !e.people.trim().is_empty() {
+            e.people.split(", ").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+        } else { people };
+        let record = crate::search::SearchRecord::from_cached(e, people.clone());
+        if !filter.matches(&record) { continue; }
+        if let Some(paths) = &tone_gate {
+            if !paths.contains(&record.path) { continue; }
+        }
+        matched.push((record, cached_info_json(e, &people)));
+    }
+    matched.sort_by(|a, b| crate::search::compare_records(&a.0, &b.0, &filter.sort, filter.descending));
+    let total = matched.len() as u64;
+    let start = filter.offset.min(matched.len());
+    let take = filter.limit.unwrap_or(usize::MAX);
+    let mut pairs: Vec<(&str, Json)> = vec![
+        ("tool", jstr("thundercraft_search_images")),
+        ("source", jstr("database")),
+        ("database", jstr(db_path.display().to_string())),
+        ("count", jnum(0.0)), // set below once the page is cut
+        ("total", jnum(total as f64)),
+        ("sort", jstr(filter.sort.clone())),
+        ("descending", Json::Bool(filter.descending)),
+        ("offset", jnum(filter.offset as f64)),
+        ("limit", filter.limit.map(|n| jnum(n as f64)).unwrap_or(Json::Null)),
+    ];
+    if let Some(folder) = &filter.folder {
+        pairs.push(("folder", jstr(folder.display().to_string())));
+    }
+    let page_items: Vec<Json> = matched.into_iter().skip(start).take(take).map(|(_, j)| j).collect();
+    // count = this page's size (kept in the fixed slot above).
+    if let Some(slot) = pairs.iter_mut().find(|(k, _)| *k == "count") {
+        slot.1 = jnum(page_items.len() as f64);
+    }
+    pairs.push(("items", Json::Arr(page_items)));
+    Ok(jobj(pairs))
 }
 
 /// Expand user-supplied paths: files stay, folders expand to the images
@@ -743,6 +1289,144 @@ fn transform_images(tool: &str, params: &Json, kind: &str) -> Result<Json, Strin
         }
     }
     Ok(op_result(tool, items, dry_run, vec![]))
+}
+
+/// Smart-shrink settings from tool parameters: "target_mb" (number,
+/// MB = 1024*1024 bytes, default 1.3), "target_bytes", or
+/// "target_size" ("1.3MB"); "tolerance_percent" (alias "tolerance",
+/// default 2); "quality" (default 85); "max_passes" (default 4);
+/// "keep_original"; "dry_run".
+fn smart_options_from_params(params: &Json) -> Result<crate::SmartOptions, String> {
+    let mut opts = crate::SmartOptions::default();
+    if let Some(b) = params.get("target_bytes").and_then(|v| v.as_f64()) {
+        if !(b > 0.0 && b.is_finite()) { return Err("target_bytes must be positive".to_string()); }
+        opts.target_bytes = b.round() as u64;
+    } else if let Some(mb) = params.get("target_mb").or_else(|| params.get("target")).and_then(|v| v.as_f64()) {
+        if !(mb > 0.0 && mb.is_finite()) { return Err("target_mb must be positive".to_string()); }
+        opts.set_target_mb(mb);
+    } else if let Some(s) = param_str(params, "target_size").or_else(|| param_str(params, "target")) {
+        let parsed = crate::search::parse_size_bytes(s).filter(|n| *n > 0)
+            .ok_or_else(|| format!("bad target_size '{s}' (use e.g. \"1.3MB\" or \"1300000\")"))?;
+        opts.target_bytes = parsed as u64;
+    }
+    if let Some(t) = params.get("tolerance_percent").or_else(|| params.get("tolerance")).and_then(|v| v.as_f64()) {
+        if !t.is_finite() || t < 0.0 || t > 1000.0 { return Err("tolerance_percent must be between 0 and 1000".to_string()); }
+        opts.tolerance_percent = t;
+    }
+    if let Some(q) = params.get("quality").and_then(|v| v.as_f64()) {
+        if !(q >= 1.0 && q <= 100.0) { return Err("quality must be between 1 and 100".to_string()); }
+        opts.quality = q.round() as u32;
+    }
+    if let Some(p) = params.get("max_passes").and_then(|v| v.as_f64()) {
+        if !p.is_finite() || p < 0.0 { return Err("max_passes must be 0 or more".to_string()); }
+        opts.max_passes = p.round() as u32;
+    }
+    opts.keep_original = param_bool(params, "keep_original") || param_bool(params, "keep_orig");
+    opts.dry_run = param_bool(params, "dry_run");
+    Ok(opts)
+}
+
+/// The smart shrink process headlessly (window dialog = same engine):
+/// re-encode each JPEG at quality 85, then 90%/80% shrink steps until
+/// it fits the target, safety-braked at max_passes. Unlike the other
+/// transforms this one replaces the original photo by default (that
+/// is its purpose), unless "in_place": false (writes *_smart copies)
+/// or an output folder/file is given; "keep_original" renames a
+/// replaced original to "<stem>-original.<ext>" first. Each item
+/// carries the full table row (sizes, dimensions, action).
+fn smart_resize_images(params: &Json) -> Result<Json, String> {
+    let raw = paths_from(params);
+    if raw.is_empty() { return Err("smart_resize needs at least one path (\"paths\" or \"folder\")".to_string()); }
+    let recursive = param_bool(params, "recursive");
+    let (inputs, _missing) = expand_inputs(&raw, recursive);
+    let opts = smart_options_from_params(params)?;
+    let dry_run = opts.dry_run;
+    let single = inputs.len() == 1;
+    let in_place_explicit = params.get("in_place").and_then(|v| v.as_bool());
+    let out_param = param_str(params, "out").map(|s| s.to_string());
+    let out_dir = param_str(params, "out_dir").map(|s| s.to_string());
+    let mut items: Vec<Json> = Vec::new();
+    let mut written = 0usize;
+    let mut already = 0usize;
+    let mut needs_review = 0usize;
+    for src in &inputs {
+        let row = crate::smart_process_file(src, &opts);
+        let dst: PathBuf = if single {
+            if let Some(o) = &out_param { PathBuf::from(o) }
+            else if let Some(d) = &out_dir { PathBuf::from(d).join(row.file_name()) }
+            else if in_place_explicit == Some(false) { output_path(src, params, "_smart", None, false) }
+            else { src.clone() }
+        } else if let Some(d) = &out_dir {
+            PathBuf::from(d).join(row.file_name())
+        } else if let Some(o) = &out_param {
+            let p = PathBuf::from(o);
+            if p.extension().is_none() || p.is_dir() { p.join(row.file_name()) } else { src.clone() }
+        } else if in_place_explicit == Some(false) {
+            output_path(src, params, "_smart", None, false)
+        } else {
+            src.clone()
+        };
+        let mut error: Option<String> = None;
+        let mut output: Option<PathBuf> = None;
+        match &row.action {
+            crate::SmartAction::AlreadyFits => { already += 1; output = Some(src.clone()); }
+            crate::SmartAction::GrewNeedsReview | crate::SmartAction::TooManyPassesNeedsReview => { needs_review += 1; }
+            crate::SmartAction::Error(_) => { needs_review += 1; }
+            _ => {}
+        }
+        if row.action.writes() {
+            if dry_run {
+                output = Some(dst.clone());
+            } else {
+                match crate::smart_write_row(&row, &dst, opts.keep_original) {
+                    Ok(done) => {
+                        written += 1;
+                        if done != *src { crate::descriptions::copy_companions(src, &done); }
+                        output = Some(done);
+                    }
+                    Err(e) => { error = Some(e); needs_review += 1; }
+                }
+            }
+        }
+        if let crate::SmartAction::Error(e) = &row.action { error = Some(e.clone()); }
+        let ok = error.is_none() && !matches!(row.action, crate::SmartAction::Error(_));
+        let action_code = match &row.action {
+            crate::SmartAction::AlreadyFits => "already_fits",
+            crate::SmartAction::Reencoded => "reencoded",
+            crate::SmartAction::Resized { .. } => "resized",
+            crate::SmartAction::GrewNeedsReview => "grew_needs_review",
+            crate::SmartAction::TooManyPassesNeedsReview => "too_many_passes_needs_review",
+            crate::SmartAction::NotJpeg => "skipped_not_jpeg",
+            crate::SmartAction::Error(_) => "error",
+        };
+        items.push(jobj(vec![
+            ("source", jstr(src.display().to_string())),
+            ("output", output.map(|p| jstr(p.display().to_string())).unwrap_or(Json::Null)),
+            ("ok", Json::Bool(ok)),
+            ("error", error.map(jstr).unwrap_or(Json::Null)),
+            ("filename", jstr(row.file_name())),
+            ("original_size_bytes", jnum(row.original_size as f64)),
+            ("new_size_bytes", row.new_size.map(|n| jnum(n as f64)).unwrap_or(Json::Null)),
+            ("original_width", jnum(row.original_dims.0 as f64)),
+            ("original_height", jnum(row.original_dims.1 as f64)),
+            ("new_width", jnum(row.new_dims.0 as f64)),
+            ("new_height", jnum(row.new_dims.1 as f64)),
+            ("action", jstr(row.action.label())),
+            ("action_code", jstr(action_code.to_string())),
+            ("needs_review", Json::Bool(matches!(row.action,
+                crate::SmartAction::GrewNeedsReview | crate::SmartAction::TooManyPassesNeedsReview | crate::SmartAction::Error(_)))),
+        ]));
+    }
+    Ok(op_result("thundercraft_smart_resize_images", items, dry_run, vec![
+        ("target_bytes", jnum(opts.target_bytes as f64)),
+        ("tolerance_percent", jnum(opts.tolerance_percent)),
+        ("quality", jnum(opts.quality as f64)),
+        ("max_passes", jnum(opts.max_passes as f64)),
+        ("keep_original", Json::Bool(opts.keep_original)),
+        ("written", jnum(written as f64)),
+        ("already_fits", jnum(already as f64)),
+        ("needs_review", jnum(needs_review as f64)),
+    ]))
 }
 
 fn normalize_format(fmt: &str) -> Result<String, String> {
@@ -1280,10 +1964,12 @@ fn normalize_tool_name(name: &str) -> String {
     let short = name.strip_prefix("thundercraft_").unwrap_or(name);
     match short {
         "list" | "list_folder" => "thundercraft_list_folder".to_string(),
+        "search" | "search_images" | "search_photos" | "query" => "thundercraft_search_images".to_string(),
         "info" | "get_info" => "thundercraft_get_info".to_string(),
         "rotate" => "thundercraft_rotate_images".to_string(),
         "flip" | "mirror" => "thundercraft_flip_images".to_string(),
         "resize" => "thundercraft_resize_images".to_string(),
+        "smart-resize" | "smart_resize" | "smart-shrink" | "smart_shrink" | "shrink" => "thundercraft_smart_resize_images".to_string(),
         "convert" => "thundercraft_convert_images".to_string(),
         "crop" | "crop_images" => "thundercraft_crop_images".to_string(),
         "straighten" | "straighten_images" => "thundercraft_straighten_images".to_string(),
@@ -1305,12 +1991,21 @@ pub fn execute_tool(name: &str, params: &Json) -> Result<Json, String> {
     match tool.as_str() {
         "thundercraft_list_folder" => {
             let folder = param_str(params, "folder").or_else(|| param_str(params, "path"))
+                .or_else(|| param_str(params, "in"))
                 .ok_or("list_folder needs \"folder\"")?;
-            let sort = param_str(params, "sort").unwrap_or("name");
-            list_folder(Path::new(folder), sort,
-                param_bool(params, "descending") || param_bool(params, "desc"),
-                param_bool(params, "recursive"), param_bool(params, "include_all"))
+            // The same shared filter as `search`: with no filter
+            // parameters this is the plain folder listing exactly
+            // as before; query/date/place/size/people/quality
+            // parameters (and limit/offset, location sort) narrow
+            // it through `list_folder_filtered`.
+            let mut filter = filter_from_params(params)?;
+            filter.folder = None; // the walk itself is the scope
+            filter.recursive = param_bool(params, "recursive");
+            let faces_db = faces_db_path(params);
+            list_folder_filtered(Path::new(folder), param_bool(params, "include_all"),
+                &filter, faces_db.as_deref(), false)
         }
+        "thundercraft_search_images" => search_images(params),
         "thundercraft_get_info" => {
             let raw = paths_from(params);
             if raw.is_empty() { return Err("get_info needs \"path\" or \"paths\"".to_string()); }
@@ -1328,6 +2023,7 @@ pub fn execute_tool(name: &str, params: &Json) -> Result<Json, String> {
             transform_images(&tool, &p, "flip")
         }
         "thundercraft_resize_images" => transform_images(&tool, params, "resize"),
+        "thundercraft_smart_resize_images" => smart_resize_images(params),
         "thundercraft_convert_images" => transform_images(&tool, params, "convert"),
         "thundercraft_crop_images" => transform_images(&tool, params, "crop"),
         "thundercraft_straighten_images" => transform_images(&tool, params, "straighten"),
@@ -1345,7 +2041,14 @@ pub fn execute_tool(name: &str, params: &Json) -> Result<Json, String> {
 fn batch_actions(params: &Json) -> Result<Json, String> {
     let folder = param_str(params, "folder").or_else(|| param_str(params, "in"))
         .ok_or("batch needs \"folder\" (the input folder)")?;
-    let listing = list_folder(Path::new(folder), "name", false, param_bool(params, "recursive"), false)?;
+    // The shared search filter applies here too: a batch given
+    // e.g. "query": "church taken:2020" (or min_width, city,
+    // people, …) runs only on the matching images in the folder.
+    let mut filter = filter_from_params(params)?;
+    filter.folder = None; // the walk itself is the scope
+    filter.recursive = param_bool(params, "recursive");
+    let faces_db = faces_db_path(params);
+    let listing = list_folder_filtered(Path::new(folder), false, &filter, faces_db.as_deref(), true)?;
     let files: Vec<String> = listing.get("items").and_then(|v| v.as_arr())
         .map(|items| items.iter().filter(|i| i.get("type").and_then(|v| v.as_str()) == Some("image"))
             .filter_map(|i| i.get("path").and_then(|v| v.as_str()).map(|s| s.to_string())).collect())
@@ -1414,6 +2117,23 @@ pub fn server_info() -> Json {
         ("version", jstr(VERSION)),
         ("transports", Json::Arr(vec![jstr("stdio"), jstr("http"), jstr("cli")])),
         ("tools", Json::Arr(tool_defs().iter().map(|t| t.get("name").cloned().unwrap_or(Json::Null)).collect())),
+        // Search: the same filter everywhere (window, CLI, MCP).
+        // The CLI needs no server running — `thundercraft --cli
+        // search … --json` answers from the database below, which
+        // is how CoraCortex queries instead of ingesting a copy.
+        ("search", jobj(vec![
+            ("sources", Json::Arr(vec![jstr("database"), jstr("folder")])),
+            ("database_path", jstr(crate::cache_db::default_db_path().display().to_string())),
+            ("filters", Json::Arr(vec![
+                jstr("query (plain words + blurry/subjectless/has-description/skin-tone words)"),
+                jstr("taken_from/taken_to, modified_from/modified_to (YYYY, YYYY-MM, YYYY-MM-DD or a Unix timestamp)"),
+                jstr("city, province, country, place; lat+lon+radius_km; min/max lat/lon box; has_gps"),
+                jstr("min_size/max_size, min/max width/height, extensions"),
+                jstr("people (confirmed face names), blurry_min, subjectless_min, has_description, orientation"),
+            ])),
+            ("sorts", Json::Arr(crate::search::SORT_KINDS.iter().map(|s| jstr(*s)).collect())),
+            ("paging", jstr("limit + offset; the result's \"total\" counts every match")),
+        ])),
     ])
 }
 
@@ -1471,6 +2191,47 @@ fn tool(name: &str, desc: &str, schema: Json, read_only: bool, destructive: bool
     ])
 }
 
+/// The shared search-filter fields every search surface accepts
+/// (window words as parameters, CLI flags, MCP fields). `list`
+/// and `search` both take all of these.
+fn search_filter_props() -> Vec<(&'static str, Json)> {
+    vec![
+        ("query", p_str("Search words, as in the window's Search box: plain name/description words plus blurry, blurry:8, subjectless, has-description, deep-skin, ext:jpg, taken:2020, taken:>=2020-01-01, city:Toronto, person:Jane_Doe, near:43.65,-79.38, radius:10km, min-width:1920")),
+        ("extensions", jobj(vec![("type", jstr("array")), ("items", jobj(vec![("type", jstr("string"))])), ("description", jstr("File extensions to keep, e.g. [\"jpg\", \"png\"] (also accepted as one string: \"extension\"/\"ext\"/\"type\""))])),
+        ("taken_from", p_str("Taken on/after this date: YYYY, YYYY-MM, YYYY-MM-DD, an ISO date-time or a Unix timestamp")),
+        ("taken_to", p_str("Taken on/before this date (a bare day/month/year covers the whole period)")),
+        ("modified_from", p_str("Modified on/after this date (same formats as taken_from)")),
+        ("modified_to", p_str("Modified on/before this date (same formats as taken_to)")),
+        ("min_size", p_int("Smallest file size in bytes (a string like \"1MB\" also works on the CLI)")),
+        ("max_size", p_int("Largest file size in bytes")),
+        ("min_width", p_int("Smallest width in pixels")),
+        ("max_width", p_int("Largest width in pixels")),
+        ("min_height", p_int("Smallest height in pixels")),
+        ("max_height", p_int("Largest height in pixels")),
+        ("city", p_str("City name in the photo's metadata (case-insensitive substring)")),
+        ("province", p_str("Province/state in the photo's metadata")),
+        ("country", p_str("Country in the photo's metadata")),
+        ("place", p_str("Any of city/province/country containing this text")),
+        ("lat", p_num("Centre latitude for a radius search (with lon)")),
+        ("lon", p_num("Centre longitude for a radius search (with lat)")),
+        ("radius_km", p_num("Search radius in kilometres around lat/lon (a string like \"10km\" also works)")),
+        ("min_lat", p_num("Southern edge of a GPS bounding box (needs max_lat, min_lon, max_lon)")),
+        ("max_lat", p_num("Northern edge of a GPS bounding box")),
+        ("min_lon", p_num("Western edge of a GPS bounding box")),
+        ("max_lon", p_num("Eastern edge of a GPS bounding box")),
+        ("has_gps", p_bool("true: only photos with GPS; false: only photos without")),
+        ("people", jobj(vec![("type", jstr("array")), ("items", jobj(vec![("type", jstr("string"))])), ("description", jstr("Confirmed person names; a photo matches when any confirmed person matches any name (also accepted as one string: \"person\""))])),
+        ("blurry_min", p_int("Only photos tagged blurry at least this score (0-10)")),
+        ("subjectless_min", p_int("Only photos tagged subjectless at least this score (0-10)")),
+        ("has_description", p_bool("true: only described photos; false: only undescribed")),
+        ("orientation", p_enum(&["portrait", "landscape", "square"], "Photo shape")),
+        ("sort", p_enum(&["name", "size", "type", "date", "taken", "width", "height", "dimensions", "location"], "Sort key (default name)")),
+        ("descending", p_bool("Reverse the sort (default false)")),
+        ("limit", p_int("Maximum results to return (default: all matches)")),
+        ("offset", p_int("Results to skip first (default 0)")),
+    ]
+}
+
 pub fn tool_defs() -> Vec<Json> {
     let mut defs: Vec<Json> = Vec::new();
     let mut common = vec![
@@ -1479,15 +2240,29 @@ pub fn tool_defs() -> Vec<Json> {
         ("folder", p_str("A folder whose images should be used")),
         ("recursive", p_bool("Also use subfolders (default false)")),
     ];
+    let mut list_props = vec![
+        ("folder", p_str("Folder to list")),
+        ("sort", p_enum(&["name", "size", "type", "date", "taken", "width", "height", "dimensions", "location"], "Sort key (default name)")),
+        ("descending", p_bool("Largest/newest first (default false)")),
+        ("recursive", p_bool("Include subfolders (default false)")),
+        ("include_all", p_bool("Include non-image files too (default false)")),
+    ];
+    list_props.extend(search_filter_props());
     defs.push(tool("thundercraft_list_folder",
-        "List the images (and folders) in a folder, with size, dimensions, dates and GPS where present. Sort by name, size, type or date.",
-        schema(vec![
-            ("folder", p_str("Folder to list")),
-            ("sort", p_enum(&["name", "size", "type", "date", "taken", "width", "height"], "Sort key (default name)")),
-            ("descending", p_bool("Largest/newest first (default false)")),
-            ("recursive", p_bool("Include subfolders (default false)")),
-            ("include_all", p_bool("Include non-image files too (default false)")),
-        ], &["folder"]), true, false));
+        "List the images (and folders) in a folder, with size, dimensions, dates, GPS, place names, description and confirmed people where present. Sort by name, size, type, date, taken, width, height, dimensions or location. Accepts the same search filters as thundercraft_search_images (query, date ranges, place/radius, sizes, extensions, people, quality) plus limit/offset — with none of them it is the plain folder listing.",
+        schema(list_props, &["folder"]), true, false));
+    defs.push(tool("thundercraft_search_images",
+        "Search photos with the shared filter (the window's Search words plus structured fields). Source \"database\" (default) queries ThunderCraft's indexed photo database (photo_cache.db, or \"db\") — no folder needed; \"folder\" walks one folder on disk instead. Query words: plain description/name words, blurry, blurry:8, subjectless, has-description, deep-skin, ext:jpg, taken:2020, taken:>=2020-01-01, city:Toronto, person:Jane_Doe, near:43.65,-79.38 radius:10km, min-width:1920. Structured fields: taken_from/taken_to, modified_from/modified_to, min_size/max_size, min/max width/height, city/province/country/place, lat+lon+radius_km, min/max lat/lon, has_gps, people, blurry_min, subjectless_min, has_description, orientation. Sort by name/size/type/date/taken/width/height/dimensions/location; page with limit/offset (\"total\" counts every match). This is the tool CoraCortex can drive headlessly through the CLI (thundercraft --cli search … --json) without MCP running and without keeping its own copy of the data.",
+        schema({
+            let mut v = vec![
+                ("source", p_enum(&["database", "folder"], "Where to search (default database)")),
+                ("db", p_str("Photo cache database to query (default: ThunderCraft's configured photo_cache.db)")),
+                ("faces_db", p_str("Faces database for people/skin-tone filters (default: the usual faces.db)")),
+                ("folder", p_str("Folder to search on disk (source folder), or the branch to scope a database search to")),
+            ];
+            v.extend(search_filter_props());
+            v
+        }, &[]), true, false));
     defs.push(tool("thundercraft_get_info",
         "Describe files or folders: size, dimensions, modified/taken dates, EXIF GPS and orientation.",
         schema(vec![
@@ -1512,6 +2287,23 @@ pub fn tool_defs() -> Vec<Json> {
     ]);
     defs.push(tool("thundercraft_resize_images", "Resize images by width, height or percent. Writes new files unless in_place is true.", {
         let mut v = rz.clone(); v.extend(p_common_out()); schema(v, &[])
+    }, false, false));
+    let mut sm = common.clone();
+    sm.extend(vec![
+        ("target_mb", p_num("Target finished file size in MB (1 MB = 1024*1024 bytes), default 1.3; \"target_bytes\" or \"target_size\" like \"1.3MB\" also work")),
+        ("target_bytes", p_int("Target finished file size in bytes (alternative to target_mb)")),
+        ("target_size", p_str("Target finished file size like \"1.3MB\" (alternative to target_mb)")),
+        ("tolerance_percent", p_num("Percent over the target that still counts as fitting (default 2)")),
+        ("quality", p_int("JPEG quality for re-encoding (default 85)")),
+        ("max_passes", p_int("Safety brake: most 90%/80% shrink passes before flagging for review (default 4)")),
+        ("keep_original", p_bool("Rename each replaced original to <stem>-original.<ext> first (default false)")),
+        ("out_dir", p_str("Folder for the written files (default: replace each photo in place)")),
+        ("out", p_str("Output file (single input) or output folder (several inputs)")),
+        ("in_place", p_bool("Default true for this tool — the photos are replaced. false writes *_smart copies instead")),
+        ("dry_run", p_bool("Report the table row for each photo without changing any file (default false)")),
+    ]);
+    defs.push(tool("thundercraft_smart_resize_images", "Smart shrink JPEGs under a target file size: re-encode at quality 85 first; if still over, shrink dimensions in 90% steps (80% first when far over — over ~1.6x the target) until it fits (target + tolerance), flagging for review instead of writing when the re-encode would grow the file or max_passes (default 4) shrink steps are not enough. Already-fitting photos are left untouched; non-JPEGs are skipped. Replaces the originals by default (\"in_place\": false writes *_smart copies); \"keep_original\" renames each replaced original to <stem>-original.<ext>. Each item reports original/new size, dimensions and the action taken.", {
+        let mut v = sm.clone(); schema(v, &[])
     }, false, false));
     let mut cv = common.clone();
     cv.push(("format", p_enum(&["png", "jpg", "jpeg", "bmp", "gif", "webp", "tiff"], "Output format")));
@@ -1611,8 +2403,9 @@ pub fn tool_defs() -> Vec<Json> {
             ("dry_run", p_bool("Only report what would be deleted (default false)")),
         ], &["confirm"]), false, true));
     defs.push(tool("thundercraft_batch_actions",
-        "Apply a list of actions to every image in a folder, writing results to out_dir (originals kept). Each action is {\"cmd\": \"rotate\", \"params\": {…}} or the flat {\"cmd\": \"rotate\", \"degrees\": 90} form; cmd may be a short name like \"rotate\" or a full tool name.",
-        schema(vec![
+        "Apply a list of actions to every image in a folder, writing results to out_dir (originals kept). Each action is {\"cmd\": \"rotate\", \"params\": {…}} or the flat {\"cmd\": \"rotate\", \"degrees\": 90} form; cmd may be a short name like \"rotate\" or a full tool name. The shared search filters (query, dates, sizes, people, …) may be given too: only matching images in the folder are processed.",
+        schema({
+            let mut v = vec![
             ("folder", p_str("Input folder")),
             ("actions", jobj(vec![
                 ("type", jstr("array")),
@@ -1622,7 +2415,10 @@ pub fn tool_defs() -> Vec<Json> {
             ("out_dir", p_str("Folder for the results (default alongside each source)")),
             ("in_place", p_bool("Change the originals (default false)")),
             ("recursive", p_bool("Include subfolders (default false)")),
-        ], &["folder", "actions"]), false, false));
+            ];
+            v.extend(search_filter_props());
+            v
+        }, &["folder", "actions"]), false, false));
     defs.push(tool("thundercraft_server_info",
         "Server name, version and transports for this ThunderCraft automation endpoint. When the window's --control channel is connected, the live window status (folder, selection, basket) is included.",
         schema(vec![], &[]), true, false));
@@ -1709,7 +2505,7 @@ pub fn handle_rpc(req: &Json, state: &mut ProtoState, window_status: Option<&Jso
                     ("title", jstr("ThunderCraft Photo Manager")),
                     ("version", jstr(VERSION)),
                 ])),
-                ("instructions", jstr("ThunderCraft manages photo folders. Start with thundercraft_list_folder or thundercraft_get_info. Transforms write new files by default; set in_place only when the person asked to replace originals. thundercraft_delete_images requires confirm:true. All paths are ordinary host file paths.")),
+                ("instructions", jstr("ThunderCraft manages photo folders. To find photos, start with thundercraft_search_images (it queries ThunderCraft's indexed database by default — no folder needed) or thundercraft_list_folder to browse one folder; both take the same filters (query words, date ranges, place/radius, sizes, people, quality). Transforms write new files by default; set in_place only when the person asked to replace originals. thundercraft_delete_images requires confirm:true. All paths are ordinary host file paths.")),
             ])
         }
         "ping" => jobj(vec![]),
@@ -2080,7 +2876,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
             match eq {
                 "json" | "in-place" | "dry-run" | "yes" | "desc" | "descending" | "recursive"
                 | "all" | "include-all" | "overwrite" | "allow-remote" | "confirm"
-                | "no-crop" | "crop-image" => {
+                | "no-crop" | "crop-image" | "keep-original"
+                | "has-gps" | "no-gps" | "with-gps" | "without-gps"
+                | "has-description" | "no-description" | "described" | "undescribed" => {
                     out.switches.insert(eq.to_string());
                 }
                 "cmd" | "params" => {
@@ -2139,8 +2937,22 @@ fn params_from_flags(cli: &CliArgs, skip: &[&str]) -> Json {
             "degrees" | "angle" => put(&mut obj, "degrees", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
             "line-angle" | "line_angle" => put(&mut obj, "line_angle", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
             "crop-image" => put(&mut obj, "crop_image", Json::Bool(!matches!(value.to_lowercase().as_str(), "false" | "0" | "no"))),
+            "target-mb" => put(&mut obj, "target_mb", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
+            "target-bytes" => put(&mut obj, "target_bytes", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
+            "target-size" => put(&mut obj, "target_size", jstr(value.clone())),
+            "tolerance" => put(&mut obj, "tolerance_percent", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
+            "max-passes" => put(&mut obj, "max_passes", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
+            "quality" => put(&mut obj, "quality", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
             "width" | "height" | "percent" | "start" | "x" | "y"
-            | "left" | "top" | "right" | "bottom" => {
+            | "left" | "top" | "right" | "bottom"
+            // Search/list numeric flags (dates, sizes and places
+            // stay strings — the shared filter parses those, so
+            // "2020-06-15", "1MB" and "10km" all work as typed).
+            | "lat" | "lon" | "lng" | "radius-km" | "radius_km"
+            | "min-lat" | "max-lat" | "min-lon" | "max-lon"
+            | "min-width" | "max-width" | "min-height" | "max-height"
+            | "min-size" | "max-size" | "blurry-min" | "subjectless-min"
+            | "limit" | "offset" => {
                 put(&mut obj, key, value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone())));
             }
             other => put(&mut obj, other, jstr(value.clone())),
@@ -2156,7 +2968,12 @@ fn params_from_flags(cli: &CliArgs, skip: &[&str]) -> Json {
             "all" | "include-all" => put(&mut obj, "include_all", Json::Bool(true)),
             "overwrite" => put(&mut obj, "overwrite", Json::Bool(true)),
             "no-crop" => put(&mut obj, "crop_image", Json::Bool(false)),
+            "keep-original" => put(&mut obj, "keep_original", Json::Bool(true)),
             "crop-image" => put(&mut obj, "crop_image", Json::Bool(true)),
+            "has-gps" | "with-gps" => put(&mut obj, "has_gps", Json::Bool(true)),
+            "no-gps" | "without-gps" => put(&mut obj, "has_gps", Json::Bool(false)),
+            "has-description" | "described" => put(&mut obj, "has_description", Json::Bool(true)),
+            "no-description" | "undescribed" => put(&mut obj, "has_description", Json::Bool(false)),
             _ => {}
         }
     }
@@ -2169,7 +2986,8 @@ fn print_result(cli: &CliArgs, result: &Json) {
         return;
     }
     if let Some(items) = result.get("items").and_then(|v| v.as_arr()) {
-        if result.get("tool").and_then(|v| v.as_str()) == Some("thundercraft_list_folder") {
+        let tool_name = result.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        if tool_name == "thundercraft_list_folder" || tool_name == "thundercraft_search_images" {
             for item in items {
                 let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let size = item.get("size_bytes").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
@@ -2177,10 +2995,36 @@ fn print_result(cli: &CliArgs, result: &Json) {
                     (Some(w), Some(h)) if w > 0.0 && h > 0.0 => format!("  {}x{}", w as u64, h as u64),
                     _ => String::new(),
                 };
-                println!("{name}\t{size}\t{dims}");
+                if tool_name == "thundercraft_search_images" {
+                    let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    println!("{path}\t{name}\t{size}\t{dims}");
+                } else {
+                    println!("{name}\t{size}\t{dims}");
+                }
             }
-            if let Some(count) = result.get("count") {
+            if let Some(total) = result.get("total") {
+                eprintln!("{} match(es), {} shown", total.to_compact(),
+                    result.get("count").map(|c| c.to_compact()).unwrap_or_default());
+            } else if let Some(count) = result.get("count") {
                 eprintln!("{} item(s)", count.to_compact());
+            }
+            return;
+        }
+        if tool_name == "thundercraft_smart_resize_images" {
+            println!("Filename\tOriginal Size\tNew Size\tOriginal Dim.\tNew Dim.\tAction Taken");
+            for item in items {
+                let num = |k: &str| item.get(k).and_then(|v| v.as_f64()).map(|n| n as u64);
+                let dims = |wk: &str, hk: &str| match (num(wk), num(hk)) {
+                    (Some(w), Some(h)) if w > 0 && h > 0 => format!("{w}x{h}"),
+                    _ => "—".to_string(),
+                };
+                println!("{}\t{}\t{}\t{}\t{}\t{}",
+                    item.get("filename").and_then(|v| v.as_str()).unwrap_or(""),
+                    num("original_size_bytes").map(|n| n.to_string()).unwrap_or_default(),
+                    num("new_size_bytes").map(|n| n.to_string()).unwrap_or_else(|| "—".to_string()),
+                    dims("original_width", "original_height"),
+                    dims("new_width", "new_height"),
+                    item.get("action").and_then(|v| v.as_str()).unwrap_or(""));
             }
             return;
         }
@@ -2204,6 +3048,44 @@ fn print_result(cli: &CliArgs, result: &Json) {
 fn cli_error(message: &str) -> i32 {
     eprintln!("thundercraft: {message}");
     2
+}
+
+/// `thundercraft --cli search …`: positionals are forgiving —
+/// a positional that is an existing folder scopes the search to
+/// it (a database search branch, or the folder to walk with
+/// --source folder), and any other words become the query, so
+/// `search church taken:2020` and `search C:\Photos church`
+/// both do the obvious thing.
+fn cli_search(cli: &CliArgs) -> i32 {
+    let mut params = params_from_flags(cli, &["json", "transport", "bind", "allow-remote"]);
+    let mut words: Vec<String> = Vec::new();
+    for (i, pos) in cli.positionals.iter().enumerate() {
+        let is_folder_word = i == 0 && params.get("folder").is_none()
+            && !params.get("source").and_then(|v| v.as_str()).map_or(false, |s| s.eq_ignore_ascii_case("folder"))
+            && Path::new(pos).is_dir();
+        if is_folder_word {
+            params.set("folder", jstr(pos.clone()));
+        } else if i == 0 && params.get("folder").is_none()
+            && params.get("source").and_then(|v| v.as_str()).map_or(false, |s| s.eq_ignore_ascii_case("folder"))
+        {
+            // --source folder with no --folder yet: the first
+            // positional is the folder to walk, even before it
+            // is checked (a missing folder errors clearly).
+            params.set("folder", jstr(pos.clone()));
+        } else {
+            words.push(pos.clone());
+        }
+    }
+    if !words.is_empty() {
+        let extra = words.join(" ");
+        let existing = params.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        params.set("query", jstr(if existing.is_empty() { extra } else { format!("{existing} {extra}") }));
+    }
+    // --ext jpg,png arrives as one string; the filter splits it.
+    match execute_tool("thundercraft_search_images", &params) {
+        Ok(result) => { print_result(cli, &result); 0 }
+        Err(e) => cli_error(&e),
+    }
 }
 
 fn run_one_tool_cli(cli: &CliArgs, tool: &str) -> i32 {
@@ -2343,7 +3225,7 @@ pub fn cli_entry(args: &[String]) -> Option<i32> {
     let prog_is_cli = prog.ends_with("-cli") || prog == "thundercraft-cli";
     let first = args[1].clone();
     const SUBCOMMANDS: &[&str] = &[
-        "list", "info", "rotate", "flip", "mirror", "resize", "convert", "crop", "straighten", "rename",
+        "list", "search", "info", "rotate", "flip", "mirror", "resize", "smart-resize", "smart-shrink", "convert", "crop", "straighten", "rename",
         "copy", "move", "duplicate", "delete", "batch", "run", "tools", "status",
         "mcp", "help", "version",
     ];
@@ -2400,6 +3282,7 @@ fn run_cli(args: &[String]) -> i32 {
         "run" => cli_run_chain(&cli),
         "batch" => cli_batch(&cli),
         "list" => run_one_tool_cli(&cli, "thundercraft_list_folder"),
+        "search" => cli_search(&cli),
         "info" => run_one_tool_cli(&cli, "thundercraft_get_info"),
         "rotate" => run_one_tool_cli(&cli, "thundercraft_rotate_images"),
         "flip" => run_one_tool_cli(&cli, "thundercraft_flip_images"),
@@ -2409,6 +3292,7 @@ fn run_cli(args: &[String]) -> i32 {
             run_one_tool_cli(&cli, "thundercraft_flip_images")
         }
         "resize" => run_one_tool_cli(&cli, "thundercraft_resize_images"),
+        "smart-resize" | "smart-shrink" => run_one_tool_cli(&cli, "thundercraft_smart_resize_images"),
         "convert" => run_one_tool_cli(&cli, "thundercraft_convert_images"),
         "crop" => run_one_tool_cli(&cli, "thundercraft_crop_images"),
         "straighten" => run_one_tool_cli(&cli, "thundercraft_straighten_images"),
@@ -2486,6 +3370,170 @@ mod tests {
     }
 
     #[test]
+    fn search_database_folder_and_list_share_one_filter() {
+        let dir = temp_dir("search");
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let church = dir.join("church.png");
+        let snow = sub.join("snow.png");
+        write_png(&church, 40, 20, 30);
+        write_png(&snow, 10, 10, 90);
+        fs::write(dir.join("church.txt"), "**Blurry Photo**-9\n\nA church interior with pews.").unwrap();
+        fs::write(sub.join("snow.txt"), "Snowbirds jets over the lake.").unwrap();
+
+        // The indexed database the CLI search asks (instead of
+        // re-reading files): two stored rows with everything the
+        // filters test.
+        let db_path = dir.join("photos.db");
+        let taken_church = crate::search::parse_date_period("2020-06-15").unwrap().0 + 43200;
+        let taken_snow = crate::search::parse_date_period("2024-02-01").unwrap().0;
+        {
+            let cache = crate::cache_db::PhotoCache::open_at(db_path.clone()).unwrap();
+            let mk = |p: &Path, w: i64, h: i64, taken: i64, size: i64,
+                      lat: f64, lon: f64, city: &str, desc: &str,
+                      blurry: Option<i64>, people: &str| {
+                crate::cache_db::CachedPhoto {
+                    path: p.display().to_string(),
+                    filename: p.file_name().unwrap().to_string_lossy().to_string(),
+                    folder: p.parent().unwrap().display().to_string(),
+                    width: w, height: h,
+                    taken_secs: taken, modified_secs: taken + 3600,
+                    modified_nanos: (taken + 3600) * 1_000_000_000,
+                    file_size: size,
+                    iso: Some(200), orientation: 1,
+                    lat: Some(lat), lon: Some(lon), alt: None,
+                    city: city.to_string(), province: "Ontario".to_string(),
+                    country: "Canada".to_string(),
+                    description: desc.to_string(),
+                    description_path: String::new(), description_nanos: 0, description_size: 0,
+                    blurry, subjectless: None,
+                    people: people.to_string(),
+                    file_hash: String::new(), meta_kv: String::new(),
+                    ..Default::default()
+                }
+            };
+            cache.put_metadata(&mk(&church, 40, 20, taken_church, 2_000_000,
+                43.6532, -79.3832, "Toronto", "**Blurry Photo**-9\n\nA church interior with pews.", Some(9), "Jane Doe")).unwrap();
+            cache.put_metadata(&mk(&snow, 10, 10, taken_snow, 1000,
+                45.4215, -75.6972, "Ottawa", "Snowbirds jets over the lake.", None, "")).unwrap();
+        }
+        let names = |res: &Json| -> Vec<String> {
+            res.get("items").and_then(|v| v.as_arr()).unwrap()
+                .iter().filter_map(|i| i.get("name").and_then(|v| v.as_str()).map(|s| s.to_string())).collect()
+        };
+        let db = db_path.display().to_string();
+        let search = |pairs: Vec<(&str, Json)>| execute_tool("search_images", &jobj(pairs)).unwrap();
+
+        // Database source (the CoraCortex mode): plain words,
+        // quality words and structured fields all answer from
+        // the stored rows.
+        let res = search(vec![("db", jstr(db.clone())), ("query", jstr("church"))]);
+        assert_eq!(res.get("source").and_then(|v| v.as_str()), Some("database"));
+        assert_eq!(names(&res), vec!["church.png".to_string()]);
+        let item = &res.get("items").and_then(|v| v.as_arr()).unwrap()[0];
+        assert_eq!(item.get("blurry").and_then(|v| v.as_f64()), Some(9.0));
+        assert_eq!(item.get("city").and_then(|v| v.as_str()), Some("Toronto"));
+        assert_eq!(item.get("people").and_then(|v| v.as_arr()).map(|a| a.len()), Some(1));
+
+        let res = search(vec![("db", jstr(db.clone())), ("taken_from", jstr("2020")), ("taken_to", jstr("2020"))]);
+        assert_eq!(names(&res), vec!["church.png".to_string()], "2020 date range");
+        let res = search(vec![("db", jstr(db.clone())), ("city", jstr("ottawa"))]);
+        assert_eq!(names(&res), vec!["snow.png".to_string()], "place filter");
+        let res = search(vec![("db", jstr(db.clone())), ("lat", jnum(43.65)), ("lon", jnum(-79.38)), ("radius_km", jnum(10.0))]);
+        assert_eq!(names(&res), vec!["church.png".to_string()], "radius filter");
+        let res = search(vec![("db", jstr(db.clone())), ("query", jstr("person:jane"))]);
+        assert_eq!(names(&res), vec!["church.png".to_string()], "people filter (query word)");
+        let res = search(vec![("db", jstr(db.clone())), ("people", jarr_str(&["Jane Doe".to_string()]))]);
+        assert_eq!(names(&res), vec!["church.png".to_string()], "people filter (structured)");
+        let res = search(vec![("db", jstr(db.clone())), ("query", jstr("blurry:8"))]);
+        assert_eq!(names(&res), vec!["church.png".to_string()], "quality word");
+
+        // Folder scope on the database: exact folder vs recursive.
+        let res = search(vec![("db", jstr(db.clone())), ("folder", jstr(dir.display().to_string()))]);
+        assert_eq!(res.get("total").and_then(|v| v.as_f64()), Some(1.0), "exact folder scope");
+        let res = search(vec![("db", jstr(db.clone())), ("folder", jstr(dir.display().to_string())), ("recursive", Json::Bool(true))]);
+        assert_eq!(res.get("total").and_then(|v| v.as_f64()), Some(2.0), "recursive scope");
+
+        // Sorting + paging: total counts every match.
+        let res = search(vec![("db", jstr(db.clone())), ("sort", jstr("size")), ("descending", Json::Bool(true)), ("limit", jnum(1.0)), ("offset", jnum(1.0))]);
+        assert_eq!(res.get("total").and_then(|v| v.as_f64()), Some(2.0));
+        assert_eq!(names(&res), vec!["snow.png".to_string()], "second largest first after paging");
+
+        // Folder source: the same filter over the files on disk.
+        let res = search(vec![("source", jstr("folder")), ("folder", jstr(dir.display().to_string())),
+            ("recursive", Json::Bool(true)), ("min_width", jnum(20.0))]);
+        assert_eq!(res.get("source").and_then(|v| v.as_str()), Some("folder"));
+        assert_eq!(names(&res), vec!["church.png".to_string()], "folder source min-width");
+        let res = search(vec![("source", jstr("folder")), ("folder", jstr(dir.display().to_string())),
+            ("recursive", Json::Bool(true)), ("query", jstr("snowbirds"))]);
+        assert_eq!(names(&res), vec!["snow.png".to_string()], "folder source description word");
+
+        // Bad filters are refused, not silently ignored.
+        let err = execute_tool("search_images", &jobj(vec![("db", jstr(db.clone())), ("lat", jnum(43.0))]))
+            .unwrap_err();
+        assert!(err.contains("\"lat\" and \"lon\""), "half a centre must refuse: {err}");
+        let err = execute_tool("search_images", &jobj(vec![("db", jstr(db.clone())), ("taken_from", jstr("soon"))]))
+            .unwrap_err();
+        assert!(err.contains("taken_from"), "bad date must refuse: {err}");
+
+        // `list` with a filter narrows; plain `list` is unchanged.
+        let plain = execute_tool("thundercraft_list_folder",
+            &jobj(vec![("folder", jstr(dir.display().to_string()))])).unwrap();
+        assert_eq!(plain.get("count").and_then(|v| v.as_f64()), Some(2.0), "church.png + the sub folder");
+        assert!(plain.get("filtered").is_none(), "plain listing has no filtered marker");
+        let narrowed = execute_tool("thundercraft_list_folder",
+            &jobj(vec![("folder", jstr(dir.display().to_string())), ("query", jstr("church"))])).unwrap();
+        assert_eq!(narrowed.get("filtered").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(names(&narrowed), vec!["church.png".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_and_cli_expose_search() {
+        // MCP: the tool is listed with the shared filter fields,
+        // and server_info advertises the search surface.
+        let mut state = ProtoState::default();
+        let list = parse_json(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+        let resp = handle_rpc(&list, &mut state, None).unwrap();
+        let tools = resp.get("result").and_then(|r| r.get("tools")).and_then(|v| v.as_arr()).unwrap();
+        let search_tool = tools.iter().find(|t| t.get("name").and_then(|v| v.as_str()) == Some("thundercraft_search_images"))
+            .expect("search tool listed");
+        let props = search_tool.get("inputSchema").and_then(|s| s.get("properties")).unwrap();
+        for key in ["source", "db", "query", "taken_from", "taken_to", "city", "radius_km",
+                    "min_width", "people", "blurry_min", "limit", "offset", "sort"] {
+            assert!(props.get(key).is_some(), "search schema missing {key}");
+        }
+        let info = server_info();
+        assert!(info.get("search").is_some(), "server_info describes search");
+        assert_eq!(info.get("tools").and_then(|v| v.as_arr()).map(|ts| ts.iter().any(|t| t.as_str() == Some("thundercraft_search_images"))), Some(true));
+
+        // CLI flags land on the same parameter names, numbers as
+        // numbers, dates/sizes as the strings the filter parses.
+        let cli = parse_cli_args(&[
+            "--query".to_string(), "church taken:2020".to_string(),
+            "--taken-from".to_string(), "2019-01-01".to_string(),
+            "--lat".to_string(), "43.65".to_string(), "--lon".to_string(), "-79.38".to_string(),
+            "--radius-km".to_string(), "10".to_string(),
+            "--min-width".to_string(), "1920".to_string(),
+            "--min-size".to_string(), "1MB".to_string(),
+            "--limit".to_string(), "50".to_string(),
+            "--has-gps".to_string(), "--people".to_string(), "Jane Doe".to_string(),
+        ]).unwrap();
+        let params = params_from_flags(&cli, &[]);
+        let filter = filter_from_params(&params).unwrap();
+        assert_eq!(filter.query, "church");
+        assert_eq!(filter.taken_from, crate::search::parse_date_period("2019-01-01").map(|p| p.0),
+            "structured taken_from wins over the taken: word's own range start");
+        assert_eq!(filter.centre_lat, Some(43.65));
+        assert_eq!(filter.radius_km, Some(10.0));
+        assert_eq!(filter.min_width, Some(1920));
+        assert_eq!(filter.min_size, Some(1024 * 1024));
+        assert_eq!(filter.limit, Some(50));
+        assert_eq!(filter.has_gps, Some(true));
+        assert_eq!(filter.people, vec!["Jane Doe".to_string()]);
+    }
+
+    #[test]
     fn rotate_flip_resize_convert_roundtrip() {
         let dir = temp_dir("ops");
         let src = dir.join("photo.png");
@@ -2528,6 +3576,82 @@ mod tests {
 
         // Default output keeps the original untouched.
         assert!(src.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_resize_roundtrip_dry_run_keep_original_and_flags() {
+        let dir = temp_dir("smart");
+        let src = dir.join("IMG_9.jpg");
+        // Noisy quality-95 JPEG: far over a 60 KB target, and a
+        // quality-85 re-encode is well under this size.
+        let mut seed: u32 = 0x8765_4321;
+        let img = image::RgbImage::from_fn(400, 300, |_, _| {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            image::Rgb([(seed % 251) as u8, (seed >> 8 % 251) as u8, (seed >> 16 % 251) as u8])
+        });
+        {
+            let f = fs::File::create(&src).unwrap();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(f, 95);
+            enc.encode_image(&img).unwrap();
+        }
+        let before = fs::read(&src).unwrap();
+        let base = vec![
+            ("paths", jarr_str(&[src.display().to_string()])),
+            ("target_bytes", jnum(60_000.0)),
+            ("tolerance_percent", jnum(0.0)),
+        ];
+
+        // Dry run: full table row, file untouched.
+        let mut p = base.clone();
+        p.push(("dry_run", Json::Bool(true)));
+        let res = execute_tool("smart-shrink", &jobj(p)).unwrap();
+        assert_eq!(res.get("tool").and_then(|v| v.as_str()), Some("thundercraft_smart_resize_images"));
+        assert_eq!(res.get("dry_run").and_then(|v| v.as_bool()), Some(true));
+        let item = &res.get("items").and_then(|v| v.as_arr()).unwrap()[0];
+        assert!(matches!(item.get("action_code").and_then(|v| v.as_str()), Some("reencoded" | "resized")), "dry-run action: {:?}", item.get("action"));
+        let planned = item.get("new_size_bytes").and_then(|v| v.as_f64()).unwrap();
+        assert!(planned <= 60_000.0, "planned size fits the target: {planned}");
+        assert_eq!(item.get("original_width").and_then(|v| v.as_f64()), Some(400.0));
+        assert_eq!(fs::read(&src).unwrap(), before, "dry run writes nothing");
+
+        // Real run, keep-original: shrunk photo at the old name, the
+        // original beside it byte-for-byte, written size == planned.
+        let mut p = base.clone();
+        p.push(("keep_original", Json::Bool(true)));
+        let res = execute_tool("thundercraft_smart_resize_images", &jobj(p)).unwrap();
+        assert_eq!(res.get("written").and_then(|v| v.as_f64()), Some(1.0));
+        assert_eq!(fs::read(dir.join("IMG_9-original.jpg")).unwrap(), before);
+        assert_eq!(fs::metadata(&src).unwrap().len() as f64, planned);
+
+        // Second run: already fits, left alone, no new -original.
+        let res = execute_tool("smart_resize", &jobj(base)).unwrap();
+        let item = &res.get("items").and_then(|v| v.as_arr()).unwrap()[0];
+        assert_eq!(item.get("action_code").and_then(|v| v.as_str()), Some("already_fits"));
+        assert_eq!(res.get("already_fits").and_then(|v| v.as_f64()), Some(1.0));
+
+        // CLI flags land on the same parameter names.
+        let cli = parse_cli_args(&[
+            "--target-size".to_string(), "1.3MB".to_string(),
+            "--tolerance".to_string(), "5".to_string(),
+            "--max-passes".to_string(), "2".to_string(),
+            "--keep-original".to_string(), "--dry-run".to_string(),
+        ]).unwrap();
+        let params = params_from_flags(&cli, &[]);
+        let opts = smart_options_from_params(&params).unwrap();
+        assert_eq!(opts.target_bytes, (1.3f64 * 1024.0 * 1024.0).round() as u64);
+        assert_eq!(opts.tolerance_percent, 5.0);
+        assert_eq!(opts.max_passes, 2);
+        assert!(opts.keep_original && opts.dry_run);
+
+        // The tool is listed for MCP with its fields.
+        let defs = tool_defs();
+        let smart_tool = defs.iter().find(|t| t.get("name").and_then(|v| v.as_str()) == Some("thundercraft_smart_resize_images"))
+            .expect("smart resize tool listed");
+        let props = smart_tool.get("inputSchema").and_then(|s| s.get("properties")).unwrap();
+        for key in ["target_mb", "tolerance_percent", "max_passes", "keep_original", "dry_run", "recursive"] {
+            assert!(props.get(key).is_some(), "smart schema missing {key}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2637,9 +3761,12 @@ mod tests {
         let input = dir.join("in");
         fs::create_dir_all(&input).unwrap();
         write_png(&input.join("one.png"), 300, 200, 5);
+        write_png(&input.join("two.png"), 10, 10, 5);
         let out = dir.join("out");
         let params = jobj(vec![
             ("folder", jstr(input.display().to_string())),
+            // Only wide-enough images are batched (shared filter).
+            ("query", jstr("min-width:100")),
             ("out_dir", jstr(out.display().to_string())),
             ("actions", Json::Arr(vec![
                 jobj(vec![("cmd", jstr("crop")), ("params", jobj(vec![
@@ -2655,6 +3782,7 @@ mod tests {
         assert!(produced.exists(), "batch crop output missing");
         assert_eq!(image_dims(&produced), (300, 100), "crop then a zero straighten keeps the cropped size");
         assert_eq!(image_dims(&input.join("one.png")), (300, 200), "original untouched");
+        assert!(!out.join("two_cropped.png").exists(), "the filtered-out photo was not batched");
         let _ = fs::remove_dir_all(&dir);
     }
 

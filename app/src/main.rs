@@ -9,6 +9,7 @@ mod automation;
 mod cache_db;
 mod descriptions;
 mod faces;
+mod search;
 mod thumbnails;
 
 use eframe::{egui, NativeOptions};
@@ -595,13 +596,20 @@ fn fetch_osm_tile_bytes(key: (i32, i64, i64)) -> Result<Vec<u8>, String> {
 enum Mode { Manage, View, Map, Timeline, People }
 
 #[derive(Clone, Copy, PartialEq)]
-enum SortKind { Name, Size, Type, DateTaken, Modified, Dimensions }
+enum SortKind { Name, Size, Type, DateTaken, Modified, Dimensions, Location }
 impl SortKind {
     fn label(self) -> &'static str {
         match self { SortKind::Name => "Filename", SortKind::Size => "Size (KB)", SortKind::Type => "Image Type",
-            SortKind::DateTaken => "Date Taken", SortKind::Modified => "Modified Date", SortKind::Dimensions => "Image Dimensions" }
+            SortKind::DateTaken => "Date Taken", SortKind::Modified => "Modified Date", SortKind::Dimensions => "Image Dimensions",
+            SortKind::Location => "Location" }
     }
-    fn all() -> [SortKind; 6] { [SortKind::Name, SortKind::Size, SortKind::Type, SortKind::DateTaken, SortKind::Modified, SortKind::Dimensions] }
+    /// The shared search/automation sort word for this kind.
+    fn search_key(self) -> &'static str {
+        match self { SortKind::Name => "name", SortKind::Size => "size", SortKind::Type => "type",
+            SortKind::DateTaken => "taken", SortKind::Modified => "date",
+            SortKind::Dimensions => "dimensions", SortKind::Location => "location" }
+    }
+    fn all() -> [SortKind; 7] { [SortKind::Name, SortKind::Size, SortKind::Type, SortKind::DateTaken, SortKind::Modified, SortKind::Dimensions, SortKind::Location] }
 }
 
 // ---------- Crop tool (single-image View) ----------
@@ -2969,6 +2977,14 @@ struct Photo {
     /// (descriptions.rs): None = not tagged / not known.
     blurry: Option<i64>,
     subjectless: Option<i64>,
+    /// Place names from the file's own EXIF/IPTC metadata only
+    /// (never worked out from GPS — the cache's rule), empty when
+    /// the file carries none. Filled by the enrichment pass (and
+    /// from the cache row); the cheap first listing leaves them
+    /// empty until then, like dimensions/GPS.
+    city: String,
+    province: String,
+    country: String,
 }
 
 /// True for the built-in stand-in sample photos (screenshot/first-run
@@ -3041,7 +3057,14 @@ impl Photo {
                 (embedded, parsed.blurry, parsed.subjectless)
             }
         };
-        Some(Self { path, name, modified, taken, size: meta.len(), width: dims.0, height: dims.1, ext, orientation: if (1..=8).contains(&ex.orientation) { ex.orientation } else { 1 }, gps, meta: photo_meta, description, blurry, subjectless })
+        // Place names: IPTC first, then EXIF (the cache's rule).
+        let place_first = |keys: &[&str]| -> String {
+            keys.iter().filter_map(|k| photo_meta.get(*k)).find(|v| !v.trim().is_empty()).cloned().unwrap_or_default()
+        };
+        let city = place_first(&["iptc:city", "exif:city"]);
+        let province = place_first(&["iptc:state/province", "iptc:province", "exif:state/province", "exif:province"]);
+        let country = place_first(&["iptc:country", "exif:country"]);
+        Some(Self { path, name, modified, taken, size: meta.len(), width: dims.0, height: dims.1, ext, orientation: if (1..=8).contains(&ex.orientation) { ex.orientation } else { 1 }, gps, meta: photo_meta, description, blurry, subjectless, city, province, country })
     }
     /// Build the listing entry from a fresh cache row — the fast
     /// path when a folder is re-entered: no EXIF/IPTC reads and no
@@ -3080,10 +3103,39 @@ impl Photo {
             description: e.description.clone(),
             blurry: e.blurry,
             subjectless: e.subjectless,
+            city: e.city.clone(),
+            province: e.province.clone(),
+            country: e.country.clone(),
         })
     }
     fn type_label(&self) -> String { self.ext.to_uppercase() }
     fn folder(&self) -> PathBuf { self.path.parent().map(|p| p.to_path_buf()).unwrap_or_default() }
+    /// This photo as the shared search record (see search.rs):
+    /// the window's Search box tests exactly the conditions the
+    /// CLI/MCP search tests. `people` comes from the face
+    /// database (confirmed names), filled by the caller.
+    fn search_record(&self, people: Vec<String>) -> search::SearchRecord {
+        search::SearchRecord {
+            path: self.path.clone(),
+            name: self.name.clone(),
+            ext: self.ext.clone(),
+            folder: self.folder().display().to_string(),
+            description: self.description.clone(),
+            blurry: self.blurry,
+            subjectless: self.subjectless,
+            taken_secs: self.taken as i64,
+            modified_secs: self.modified as i64,
+            size_bytes: self.size as i64,
+            width: self.width as i64,
+            height: self.height as i64,
+            lat: self.gps.map(|g| g.0),
+            lon: self.gps.map(|g| g.1),
+            city: self.city.clone(),
+            province: self.province.clone(),
+            country: self.country.clone(),
+            people,
+        }
+    }
 }
 
 // ---------- background folder loading ----------
@@ -3175,6 +3227,9 @@ fn cheap_photo(path: PathBuf, size: u64, modified: u64) -> Photo {
         description: sidecar.as_ref().map(|s| s.text.clone()).unwrap_or_default(),
         blurry: sidecar.as_ref().and_then(|s| s.blurry),
         subjectless: sidecar.as_ref().and_then(|s| s.subjectless),
+        city: String::new(),
+        province: String::new(),
+        country: String::new(),
     }
 }
 
@@ -4171,6 +4226,11 @@ enum ConvertEvent {
     Finished { made: Vec<PathBuf>, removed: Vec<(PathBuf, PathBuf)>, skipped: usize },
 }
 
+enum SmartEvent {
+    Progress { done: usize, current: String, file_frac: f32, stage: String },
+    Finished { rows: Vec<SmartRow>, written: usize },
+}
+
 /// Outcome of converting one planned file on the worker thread.
 enum ConvertOne {
     /// Written to this destination; the pair is (source, destination)
@@ -4271,6 +4331,31 @@ fn convert_worker_main(plan: Vec<(PathBuf, PathBuf)>, settings: ConvertSettings,
         }
     }
     let _ = tx.send(ConvertEvent::Finished { made, removed, skipped });
+}
+
+fn smart_worker_main(targets: Vec<PathBuf>, opts: SmartOptions, start_rx: mpsc::Receiver<()>, tx: mpsc::Sender<SmartEvent>) {
+    if start_rx.recv().is_err() { return; }
+    let mut rows: Vec<SmartRow> = Vec::new();
+    let mut written = 0usize;
+    for (i, src) in targets.iter().enumerate() {
+        let current = op_file_name(src);
+        let _ = tx.send(SmartEvent::Progress { done: i, current: current.clone(), file_frac: FILE_STAGE_OPENING, stage: "Opening photo".to_string() });
+        let mut row = smart_process_file(src, &opts);
+        let _ = tx.send(SmartEvent::Progress { done: i, current: current.clone(), file_frac: FILE_STAGE_OPENED, stage: "Photo processed".to_string() });
+        if !opts.dry_run && row.candidate.is_some() {
+            let _ = tx.send(SmartEvent::Progress { done: i, current: current.clone(), file_frac: 0.70, stage: "Writing photo".to_string() });
+            match smart_write_row(&row, src, opts.keep_original) {
+                Ok(_) => {
+                    written += 1;
+                    let _ = tx.send(SmartEvent::Progress { done: i + 1, current: current.clone(), file_frac: FILE_STAGE_WRITTEN, stage: "Written".to_string() });
+                }
+                Err(e) => row.action = SmartAction::Error(e),
+            }
+        }
+        row.candidate = None;
+        rows.push(row);
+    }
+    let _ = tx.send(SmartEvent::Finished { rows, written });
 }
 
 /// What the person chose for one name clash (a file/folder with the
@@ -4953,6 +5038,29 @@ struct ImageApp {
     /// Set when Overwrite=Ask meets an existing destination: the
     /// (targets, spec) waiting for the Yes/No overwrite question.
     resize_pending: Option<(Vec<PathBuf>, ResizeSpec, usize)>,
+    /// Smart shrink to a target file size: the dialog's settings,
+    /// which scope it acts on (0 selected, 1 basket, 2 current photo,
+    /// 3 this folder), and the per-file table from the last run
+    /// (dry run included — candidates are dropped once written, or
+    /// immediately after a dry-run plan, so the table costs no memory).
+    show_smart: bool,
+    smart_opts: SmartOptions,
+    smart_scope: u8,
+    smart_folder: Option<PathBuf>,
+    smart_recurse: bool,
+    smart_rows: Vec<SmartRow>,
+    smart_done_msg: String,
+    smart_rx: Option<mpsc::Receiver<SmartEvent>>,
+    smart_start_tx: Option<mpsc::Sender<()>>,
+    smart_handle: Option<std::thread::JoinHandle<()>>,
+    smart_running: Option<(SmartOptions, usize)>,
+    /// Photo count for the dialog's chosen scope, refreshed when the
+    /// dialog opens and whenever the scope changes (not per frame —
+    /// a folder walk every frame would be wasteful).
+    smart_count: usize,
+    /// Screenshot staging only (--smart-demo): open the dialog with a
+    /// filled preview table so it can be photographed.
+    smart_demo: bool,
     /// Convert File Format dialog (attachments 43-47): the settings
     /// shown in it, the files it will act on (captured when opened,
     /// from the selection or from the basket), the JPEG/PNG Options
@@ -5272,6 +5380,303 @@ fn preserve_mtime(path: &Path, secs: u64) {
     { let _ = (path, secs); }
 }
 
+// ---------- Smart shrink to a target file size ----------
+//
+// The person's process for camera JPEGs that are "nice to keep but way
+// too large": bring each photo under a mental size limit (about
+// 1.3 MB) with the least damage possible.
+//   Phase 1 (re-encode): re-save at JPEG quality 85. If that alone
+//     lands under the target, done — full resolution kept. If the
+//     re-save would be LARGER than the original (it was already
+//     heavily compressed), skip it and flag it for review.
+//   Phase 2 (smart resize): shrink dimensions in steps instead of
+//     dropping quality into the mud. The first step is 80% when the
+//     Phase-1 result is way over target (over ~1.6x the target —
+//     2.1 MB at the 1.3 MB default), otherwise 90%; later steps are
+//     90% of the size so far. Every step re-encodes at quality 85
+//     and stops as soon as the file fits (target + tolerance).
+//   Safety brake: more than `max_passes` (default 4) shrink steps
+//     without fitting flags the photo for review and writes nothing,
+//     so a 24 MP photo is never silently turned into a thumbnail.
+//
+// Trial encodes are measured in memory (with the preserved EXIF/IPTC
+// segments already inserted, so the measured size is the size that
+// would be written) and every resize is taken from the ORIGINAL
+// pixels at the cumulative scale — never from the previous trial —
+// so there is no generational quality loss across passes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SmartOptions {
+    /// Where each finished JPEG should land, in bytes.
+    pub target_bytes: u64,
+    /// A result within this many percent OVER the target still counts
+    /// as fitting (default 2%: a 1.3 MB target accepts 1.326 MB).
+    pub tolerance_percent: f64,
+    /// JPEG quality for every trial (and the written file).
+    pub quality: u32,
+    /// Safety brake: maximum shrink passes after Phase 1.
+    pub max_passes: u32,
+    /// Rename each replaced original to `<stem>-original.<ext>` first.
+    pub keep_original: bool,
+    /// Compute the table but write nothing.
+    pub dry_run: bool,
+}
+impl Default for SmartOptions {
+    fn default() -> Self {
+        Self {
+            target_bytes: (1.3f64 * 1024.0 * 1024.0).round() as u64,
+            tolerance_percent: 2.0,
+            quality: 85,
+            max_passes: 4,
+            keep_original: false,
+            dry_run: false,
+        }
+    }
+}
+impl SmartOptions {
+    /// Largest finished size that counts as "fits".
+    fn limit_bytes(&self) -> u64 {
+        let tol = if self.tolerance_percent.is_finite() && self.tolerance_percent > 0.0 { self.tolerance_percent } else { 0.0 };
+        ((self.target_bytes as f64 * (1.0 + tol / 100.0)).round() as u64).max(self.target_bytes)
+    }
+    /// Phase-1 results over this get the aggressive 80% first step:
+    /// 2.1 MB at the 1.3 MB default target, scaled with the target.
+    fn aggressive_bytes(&self) -> u64 {
+        ((self.target_bytes as f64 * 21.0 / 13.0).round() as u64).max(self.target_bytes)
+    }
+    /// These settings as the dialog's editable fields (target in MB).
+    fn target_mb(&self) -> f64 { self.target_bytes as f64 / (1024.0 * 1024.0) }
+    fn set_target_mb(&mut self, mb: f64) {
+        if mb.is_finite() && mb > 0.0 { self.target_bytes = (mb * 1024.0 * 1024.0).round() as u64; }
+    }
+}
+
+/// What the smart process decided for one photo.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SmartAction {
+    /// Already at/under the target: left completely untouched.
+    AlreadyFits,
+    /// Phase 1 alone fit: re-encoded at quality 85, same dimensions.
+    Reencoded,
+    /// Phase 2 fit after `passes` shrink steps (an 80% first step
+    /// when the Phase-1 result was far over target).
+    Resized { passes: u32, aggressive_first: bool },
+    /// The quality-85 re-save would be larger than the original:
+    /// the photo was already heavily compressed. Left unchanged.
+    GrewNeedsReview,
+    /// Still over target after every allowed shrink pass. Nothing
+    /// written — flagged for a human instead of a thumbnail.
+    TooManyPassesNeedsReview,
+    /// Not a JPEG: this process works on JPEG photos.
+    NotJpeg,
+    /// The file could not be read/decoded at all.
+    Error(String),
+}
+impl SmartAction {
+    /// The "Action Taken" column wording.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            SmartAction::AlreadyFits => "Already within target — unchanged".to_string(),
+            SmartAction::Reencoded => "Re-encoded (quality 85)".to_string(),
+            SmartAction::Resized { passes, aggressive_first } => {
+                if *aggressive_first {
+                    format!("Resized {}× (80% then 90% steps)", passes)
+                } else {
+                    format!("Resized {}× (90% steps)", passes)
+                }
+            }
+            SmartAction::GrewNeedsReview => "Re-encode would grow — skipped, needs review".to_string(),
+            SmartAction::TooManyPassesNeedsReview => "Still over target after max passes — needs review".to_string(),
+            SmartAction::NotJpeg => "Skipped — not a JPEG".to_string(),
+            SmartAction::Error(e) => format!("Error: {e}"),
+        }
+    }
+    /// True when a written candidate exists for this action.
+    fn writes(&self) -> bool {
+        matches!(self, SmartAction::Reencoded | SmartAction::Resized { .. })
+    }
+}
+
+/// The result of running the smart process on one photo (or planning
+/// it, for a dry run): the table row plus, when the process accepts
+/// the result, the exact encoded bytes that would be written.
+pub(crate) struct SmartRow {
+    pub source: PathBuf,
+    pub original_size: u64,
+    /// Size of the accepted result — or, when nothing is accepted,
+    /// the last trial size measured (so the table can show how close
+    /// it got). None when no trial was even encoded.
+    pub new_size: Option<u64>,
+    pub original_dims: (u32, u32),
+    pub new_dims: (u32, u32),
+    pub action: SmartAction,
+    /// The encoded JPEG (preserved metadata segments inserted),
+    /// present only when `action.writes()`.
+    pub candidate: Option<Vec<u8>>,
+}
+impl SmartRow {
+    fn empty(source: PathBuf, original_size: u64, dims: (u32, u32), action: SmartAction) -> Self {
+        Self { source, original_size, new_size: None, original_dims: dims, new_dims: dims, action, candidate: None }
+    }
+    /// The filename for the table's first column.
+    pub(crate) fn file_name(&self) -> String {
+        self.source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| self.source.display().to_string())
+    }
+}
+
+/// Pure Phase 1 + Phase 2 decision logic, with the encoder injected
+/// (`encode_at(w, h)` returns the bytes a JPEG of those dimensions
+/// would have). Split out so every branch is unit-testable without
+/// real photos: the caller measures and produces the trial bytes.
+fn smart_plan<F: FnMut(u32, u32) -> Vec<u8>>(
+    original_size: u64,
+    ow: u32,
+    oh: u32,
+    opts: &SmartOptions,
+    mut encode_at: F,
+) -> (SmartAction, Option<u64>, (u32, u32), Option<Vec<u8>>) {
+    let limit = opts.limit_bytes();
+    if original_size <= limit {
+        return (SmartAction::AlreadyFits, Some(original_size), (ow, oh), None);
+    }
+    // Phase 1: re-encode at the original dimensions.
+    let first = encode_at(ow, oh);
+    let first_size = first.len() as u64;
+    if first_size > original_size {
+        return (SmartAction::GrewNeedsReview, Some(first_size), (ow, oh), None);
+    }
+    if first_size <= limit {
+        return (SmartAction::Reencoded, Some(first_size), (ow, oh), Some(first));
+    }
+    // Phase 2: cumulative shrink steps from the original pixels.
+    let aggressive_first = first_size > opts.aggressive_bytes();
+    let mut scale: f64 = 1.0;
+    let mut last_size = first_size;
+    let mut last_dims = (ow, oh);
+    for pass in 1..=opts.max_passes {
+        scale *= if pass == 1 && aggressive_first { 0.80 } else { 0.90 };
+        let nw = (((ow as f64) * scale).round() as u32).max(1);
+        let nh = (((oh as f64) * scale).round() as u32).max(1);
+        let bytes = encode_at(nw, nh);
+        last_size = bytes.len() as u64;
+        last_dims = (nw, nh);
+        if last_size <= limit {
+            return (SmartAction::Resized { passes: pass, aggressive_first }, Some(last_size), last_dims, Some(bytes));
+        }
+        if (nw, nh) == (ow, oh) { break; }
+    }
+    (SmartAction::TooManyPassesNeedsReview, Some(last_size), last_dims, None)
+}
+
+/// Encode one JPEG trial in memory at the given quality (RGB, like
+/// every other JPEG write in the app).
+fn encode_jpeg_bytes(img: &image::DynamicImage, quality: u32) -> Vec<u8> {
+    let rgb = img.to_rgb8();
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality.clamp(1, 100) as u8);
+    if enc.encode_image(&rgb).is_err() { return Vec::new(); }
+    cursor.into_inner()
+}
+
+/// Insert preserved JPEG APP segments into already-encoded bytes
+/// (the in-memory twin of `insert_jpeg_segments`).
+fn insert_jpeg_segments_into(bytes: &mut Vec<u8>, segs: &[Vec<u8>]) {
+    if segs.is_empty() || bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xD8 { return; }
+    let mut rebuilt: Vec<u8> = Vec::with_capacity(bytes.len() + segs.iter().map(|s| s.len()).sum::<usize>());
+    rebuilt.extend_from_slice(&bytes[0..2]);
+    for s in segs {
+        if !bytes.windows(s.len()).any(|w| w == s.as_slice()) { rebuilt.extend_from_slice(s); }
+    }
+    rebuilt.extend_from_slice(&bytes[2..]);
+    *bytes = rebuilt;
+}
+
+/// `-original` name for a kept-aside original (`IMG_1-original.jpg`),
+/// or the plain name when the extension is missing.
+pub(crate) fn original_backup_path(src: &Path) -> PathBuf {
+    let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = src.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    let name = if ext.is_empty() { format!("{stem}-original") } else { format!("{stem}-original.{ext}") };
+    match src.parent() {
+        Some(par) if !par.as_os_str().is_empty() => par.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+/// Run the smart process on one JPEG file: decode it as displayed,
+/// measure quality-85 trials in memory, and return the table row
+/// (with the accepted bytes, when it fits). Writes nothing itself —
+/// the caller decides where the candidate goes (`smart_write_row`).
+pub(crate) fn smart_process_file(src: &Path, opts: &SmartOptions) -> SmartRow {
+    let original_size = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    let ext = src.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    if ext != "jpg" && ext != "jpeg" {
+        let dims = image::ImageReader::open(src).ok()
+            .and_then(|r| r.into_dimensions().ok()).unwrap_or((0, 0));
+        return SmartRow::empty(src.to_path_buf(), original_size, dims, SmartAction::NotJpeg);
+    }
+    let img = match thumbnails::open_image_displayed(src) {
+        Ok(i) => i,
+        Err(e) => return SmartRow::empty(src.to_path_buf(), original_size, (0, 0), SmartAction::Error(e)),
+    };
+    let (ow, oh) = (img.width(), img.height());
+    if ow == 0 || oh == 0 {
+        return SmartRow::empty(src.to_path_buf(), original_size, (ow, oh), SmartAction::Error("empty image".to_string()));
+    }
+    // Preserved metadata travels with the result (orientation reset:
+    // the pixels are already as displayed). It is inserted into every
+    // trial BEFORE measuring, so the size in the table is the size
+    // that would actually be written.
+    let segs = segments_with_orientation_reset(&jpeg_app_segments(src));
+    let quality = opts.quality;
+    let (action, new_size, new_dims, candidate) = smart_plan(original_size, ow, oh, opts, |w, h| {
+        let variant = if (w, h) == (ow, oh) { img.clone() } else { img.resize_exact(w, h, image::imageops::FilterType::Lanczos3) };
+        let mut bytes = encode_jpeg_bytes(&variant, quality);
+        insert_jpeg_segments_into(&mut bytes, &segs);
+        bytes
+    });
+    SmartRow {
+        source: src.to_path_buf(),
+        original_size,
+        new_size,
+        original_dims: (ow, oh),
+        new_dims,
+        action,
+        candidate,
+    }
+}
+
+/// Write an accepted smart result to `dst`. When `dst` is the source
+/// itself and `keep_original` is set, the original is first renamed
+/// to `<stem>-original.<ext>` (a free variant when that name is taken)
+/// and put back if the write then fails. Returns the path written to.
+pub(crate) fn smart_write_row(row: &SmartRow, dst: &Path, keep_original: bool) -> Result<PathBuf, String> {
+    let Some(bytes) = &row.candidate else {
+        return Err(format!("{}: {} — nothing to write", row.source.display(), row.action.label()));
+    };
+    if let Some(par) = dst.parent() {
+        if !par.as_os_str().is_empty() {
+            fs::create_dir_all(par).map_err(|e| format!("cannot create {}: {e}", par.display()))?;
+        }
+    }
+    let src = &row.source;
+    if keep_original && dst == src.as_path() {
+        let backup = {
+            let plain = original_backup_path(src);
+            if plain.exists() { unique_dest(&plain) } else { plain }
+        };
+        fs::rename(src, &backup).map_err(|e| format!("cannot rename {} to {}: {e}", src.display(), backup.display()))?;
+        match fs::write(dst, bytes) {
+            Ok(()) => return Ok(dst.to_path_buf()),
+            Err(e) => {
+                let _ = fs::rename(&backup, src);
+                return Err(format!("cannot write {}: {e}", dst.display()));
+            }
+        }
+    }
+    fs::write(dst, bytes).map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
+    Ok(dst.to_path_buf())
+}
+
 impl ImageApp {
     fn new(folder: Option<PathBuf>, initial_file: Option<PathBuf>, screenshot_path: Option<PathBuf>, initial_mode: Option<Mode>) -> Self {
         Self::new_inner(folder, initial_file, screenshot_path, initial_mode, None)
@@ -5295,7 +5700,7 @@ impl ImageApp {
         let sort_name = match self.sort_by {
             SortKind::Name => "Name", SortKind::Size => "Size", SortKind::Type => "Type",
             SortKind::DateTaken => "DateTaken", SortKind::Modified => "Modified",
-            SortKind::Dimensions => "Dimensions",
+            SortKind::Dimensions => "Dimensions", SortKind::Location => "Location",
         };
         let selected: Vec<String> = self.selected.iter()
             .filter_map(|&i| self.photos.get(i))
@@ -5391,6 +5796,9 @@ impl ImageApp {
             show_resize_png_options: false, show_resize_format_generic: false,
             resize_spec: ResizeSpec::default(), resize_targets: Vec::new(),
             resize_help_open: false, resize_done_msg: String::new(), resize_pending: None,
+            show_smart: false, smart_opts: SmartOptions::default(), smart_scope: 0, smart_folder: None,
+            smart_recurse: false, smart_rx: None, smart_start_tx: None, smart_handle: None, smart_running: None,
+            smart_rows: Vec::new(), smart_done_msg: String::new(), smart_count: 0, smart_demo: false,
             convert: load_convert_settings(), convert_before: ConvertSettings::default(),
             convert_targets: Vec::new(), show_convert_jpeg: false, show_convert_png: false,
             show_convert_generic: false, convert_help_open: false, convert_done_msg: String::new(),
@@ -5700,6 +6108,12 @@ impl ImageApp {
                 SortKind::DateTaken => a.taken.cmp(&b.taken),
                 SortKind::Modified => a.modified.cmp(&b.modified),
                 SortKind::Dimensions => (a.width as u64 * a.height as u64).cmp(&(b.width as u64 * b.height as u64)),
+                SortKind::Location => a.country.to_lowercase().cmp(&b.country.to_lowercase())
+                    .then(a.province.to_lowercase().cmp(&b.province.to_lowercase()))
+                    .then(a.city.to_lowercase().cmp(&b.city.to_lowercase()))
+                    .then(a.gps.map(|g| g.0).partial_cmp(&b.gps.map(|g| g.0)).unwrap_or(std::cmp::Ordering::Equal))
+                    .then(a.gps.map(|g| g.1).partial_cmp(&b.gps.map(|g| g.1)).unwrap_or(std::cmp::Ordering::Equal))
+                    .then(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
                 SortKind::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             };
             if desc { ord.reverse() } else { ord }
@@ -5860,22 +6274,68 @@ impl ImageApp {
                     Some(arc) => arc.lock().map(|s| s.paths_with_skin_tones(bands)).unwrap_or_default(),
                     None => std::collections::HashSet::new(),
                 });
+        // The shared search filter (search.rs) — the same words
+        // the CLI/MCP search understands: plain words and the
+        // quality words (`blurry`, `blurry:8`, `subjectless`,
+        // `has-description`) as before, plus structured words
+        // (ext:, taken:, modified:, before:/after:, city:/
+        // province:/country:/place:, has-gps, near:/radius:,
+        // min-/max-width/height/size:, person:, orientation:).
+        // People words (`person:Jane_Doe`) test confirmed face
+        // names, loaded once here like the skin tones above.
+        let parsed = search::SearchFilter::from_query(&self.filter);
+        let structured = !parsed.extensions.is_empty()
+            || parsed.taken_from.is_some() || parsed.taken_to.is_some()
+            || parsed.modified_from.is_some() || parsed.modified_to.is_some()
+            || parsed.min_size.is_some() || parsed.max_size.is_some()
+            || parsed.min_width.is_some() || parsed.max_width.is_some()
+            || parsed.min_height.is_some() || parsed.max_height.is_some()
+            || parsed.city.is_some() || parsed.province.is_some()
+            || parsed.country.is_some() || parsed.place.is_some()
+            || parsed.has_gps.is_some() || parsed.centre_lat.is_some() || parsed.bbox.is_some()
+            || !parsed.people.is_empty()
+            || parsed.blurry_min.is_some() || parsed.subjectless_min.is_some()
+            || parsed.has_description.is_some() || parsed.orientation.is_some();
+        let people_map: HashMap<PathBuf, Vec<String>> = if parsed.people.is_empty() {
+            HashMap::new()
+        } else {
+            match &self.face_store {
+                Some(arc) => arc.lock().map(|s| {
+                    s.photo_people().into_iter()
+                        .map(|(p, joined)| (p, joined.split(", ").filter(|x| !x.is_empty()).map(|x| x.to_string()).collect()))
+                        .collect()
+                }).unwrap_or_default(),
+                None => HashMap::new(),
+            }
+        };
         self.photos.iter().enumerate().filter(|(_, p)| {
-            // Search: file name, the description text (sidecar or
-            // embedded), and the quality words — `blurry`,
-            // `blurry:8`, `subjectless`, `has-description` (see
-            // descriptions::matches_query).
-            descriptions::matches_query(&p.name, &p.description, p.blurry, p.subjectless, &self.filter)
-                && tone_paths.as_ref().map_or(true, |paths| paths.contains(&p.path))
-                && (self.ext_filter.is_empty() || p.ext == self.ext_filter)
-                // Face filter (design 11.6): only photos containing
-                // the chosen person, set from the People page.
-                && (self.face_ui.filter_paths.is_empty() || self.face_ui.filter_paths.contains(&p.path))
+            // Cheap first pass (the original behaviour): plain
+            // words against name/description/scores.
+            let plain_ok = descriptions::matches_query(&p.name, &p.description, p.blurry, p.subjectless,
+                if structured { &parsed.query } else { &self.filter });
+            if !plain_ok { return false; }
+            if tone_paths.as_ref().map_or(false, |paths| !paths.contains(&p.path)) { return false; }
+            if !self.ext_filter.is_empty() && p.ext != self.ext_filter { return false; }
+            // Face filter (design 11.6): only photos containing
+            // the chosen person, set from the People page.
+            if !self.face_ui.filter_paths.is_empty() && !self.face_ui.filter_paths.contains(&p.path) { return false; }
+            // Structured words: the full shared matcher, only for
+            // the photos that passed the cheap pass above.
+            if structured {
+                let people = people_map.get(&p.path).cloned().unwrap_or_default();
+                return parsed.matches(&p.search_record(people));
+            }
+            true
         }).map(|(i, _)| i).collect()
     }
     fn visible_folders(&self) -> Vec<PathBuf> {
+        // Folder tiles follow the plain words of the search (the
+        // structured words describe photos, not folders — with
+        // only structured words, every folder stays visible).
+        let parsed = search::SearchFilter::from_query(&self.filter);
+        let plain = parsed.query.trim().to_lowercase();
         self.folders.iter().filter(|p| {
-            self.filter.is_empty() || p.file_name().unwrap_or_default().to_string_lossy().to_lowercase().contains(&self.filter.to_lowercase())
+            plain.is_empty() || p.file_name().unwrap_or_default().to_string_lossy().to_lowercase().contains(&plain)
         }).cloned().collect()
     }
 
@@ -6497,6 +6957,76 @@ impl ImageApp {
             }
         }
     }
+    fn release_smart_worker(&mut self) {
+        if let Some(tx) = self.smart_start_tx.take() { let _ = tx.send(()); }
+    }
+    fn apply_smart_event(&mut self, ev: SmartEvent) -> bool {
+        match ev {
+            SmartEvent::Progress { done, current, file_frac, stage } => {
+                if let Some(p) = &mut self.op_progress {
+                    p.done = done;
+                    p.current = current;
+                    p.set_file_progress_live(file_frac, &stage, Instant::now());
+                }
+                false
+            }
+            SmartEvent::Finished { rows, written } => {
+                if let Some(h) = self.smart_handle.take() { let _ = h.join(); }
+                let opts = self.smart_running.take().map(|(opts, _)| opts).unwrap_or(self.smart_opts);
+                for p in rows.iter().map(|r| &r.source) {
+                    if !p.exists() { self.cache_remove_path(p); }
+                }
+                self.basket.retain(|p| p.exists());
+                let already = rows.iter().filter(|r| r.action == SmartAction::AlreadyFits).count();
+                let flagged = rows.iter().filter(|r| matches!(r.action,
+                    SmartAction::GrewNeedsReview | SmartAction::TooManyPassesNeedsReview | SmartAction::Error(_))).count();
+                let not_jpeg = rows.iter().filter(|r| r.action == SmartAction::NotJpeg).count();
+                let (count, verb) = if opts.dry_run {
+                    (rows.iter().filter(|r| r.action.writes()).count(), "would be written")
+                } else {
+                    (written, "written")
+                };
+                let mut msg = format!("Smart shrink: {} {} — {} already within target", count, verb, already);
+                if flagged > 0 { msg.push_str(&format!("; {} need review (left unchanged)", flagged)); }
+                if not_jpeg > 0 { msg.push_str(&format!("; {} skipped (not JPEG)", not_jpeg)); }
+                self.smart_rows = rows;
+                self.smart_done_msg = msg.clone();
+                self.set_status(msg.clone());
+                if written > 0 {
+                    let keep: Vec<PathBuf> = self.smart_rows.iter()
+                        .filter(|r| r.source.exists())
+                        .map(|r| r.source.clone())
+                        .collect();
+                    self.reload_keep_selection(keep);
+                }
+                self.op_mark_finished(msg);
+                true
+            }
+        }
+    }
+    fn poll_smart_worker(&mut self) {
+        let Some(rx) = self.smart_rx.take() else { return };
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    if self.apply_smart_event(ev) { finished = true; break; }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let msg = "Smart Shrink stopped — the worker ended unexpectedly".to_string();
+                    self.smart_running = None;
+                    self.smart_start_tx = None;
+                    if let Some(h) = self.smart_handle.take() { let _ = h.join(); }
+                    self.set_status(msg.clone());
+                    self.op_mark_finished(msg);
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if !finished { self.smart_rx = Some(rx); }
+    }
     /// Advance the running job — only ever called at the END of
     /// `update`, after everything (menus included) has been drawn,
     /// and never on the very first frame after the job started: that
@@ -6512,6 +7042,7 @@ impl ImageApp {
             // with the progress box up has now been drawn, so the
             // encode may start while the box is on screen.
             self.release_convert_worker();
+            self.release_smart_worker();
             return;
         }
         self.step_op_job();
@@ -6599,6 +7130,15 @@ impl ImageApp {
     fn drain_op_job(&mut self) {
         self.op_job_fresh = false;
         self.drain_convert_worker();
+        self.release_smart_worker();
+        if let Some(rx) = self.smart_rx.take() {
+            loop {
+                match rx.recv() {
+                    Ok(ev) => { if self.apply_smart_event(ev) { break; } }
+                    Err(_) => break,
+                }
+            }
+        }
         while self.op_job.is_some() && self.paste_conflict.is_none() { self.step_op_job(); }
     }
     fn op_mark_finished(&mut self, msg: String) {
@@ -7510,6 +8050,112 @@ impl ImageApp {
         // many) files are resized one by one, then dismisses itself.
         let _ = self.start_op_job(OpJob::Resize { plan, targets, spec, opts, overwrite, idx: 0, done: Vec::new(), removed: Vec::new(), skipped: 0 }, "Resize images");
     }
+    /// Open the Smart Shrink dialog. `from_basket` (the basket strip's
+    /// menu) starts on the Basket scope; in the big View the scope
+    /// starts on the current photo; elsewhere on the selection.
+    fn open_smart(&mut self, from_basket: bool) {
+        self.smart_scope = if from_basket {
+            1
+        } else if self.mode == Mode::View {
+            2
+        } else {
+            0
+        };
+        self.smart_folder = None;
+        self.smart_rows.clear();
+        self.smart_done_msg.clear();
+        self.smart_count = self.smart_targets().len();
+        self.show_smart = true;
+    }
+    fn open_smart_folder(&mut self, folder: PathBuf) {
+        self.smart_scope = 3;
+        self.smart_folder = Some(folder);
+        self.smart_rows.clear();
+        self.smart_done_msg.clear();
+        self.smart_count = self.smart_targets().len();
+        self.show_smart = true;
+    }
+    /// The files the dialog's current scope acts on: the Manage
+    /// selection (else the focused/last photo, as Resize does), the
+    /// basket, the photo in the big View, or every photo in this
+    /// folder — recursing into subfolders when asked.
+    fn smart_targets(&self) -> Vec<PathBuf> {
+        match self.smart_scope {
+            1 => self.basket.iter().filter(|p| p.is_file()).cloned().collect(),
+            2 => self.current_photo().and_then(|i| self.photos.get(i)).map(|p| p.path.clone()).into_iter().collect(),
+            3 => {
+                let mut out: Vec<PathBuf> = Vec::new();
+                let mut stack = vec![self.smart_folder.clone().unwrap_or_else(|| self.folder.clone())];
+                while let Some(dir) = stack.pop() {
+                    if let Ok(rd) = fs::read_dir(&dir) {
+                        let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                        paths.sort();
+                        for p in paths {
+                            if p.is_dir() {
+                                if self.smart_recurse { stack.push(p); }
+                            } else if crate::is_image(&p) && !out.contains(&p) {
+                                out.push(p);
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            _ => {
+                let mut t = self.image_target_paths();
+                if t.is_empty() {
+                    let fallback = self.status_photo_index().or_else(|| self.current_photo()).or_else(|| self.focused.or(self.last_clicked));
+                    if let Some(i) = fallback {
+                        if let Some(p) = self.photos.get(i) { t = vec![p.path.clone()]; }
+                    }
+                }
+                t
+            }
+        }
+    }
+    /// Start the smart process on `targets` as a progress job: one
+    /// photo per step (plan in memory, then write unless dry-run),
+    /// rows kept for the dialog's table.
+    fn start_smart(&mut self, targets: Vec<PathBuf>) {
+        let mut uniq: Vec<PathBuf> = Vec::new();
+        for p in targets {
+            if p.is_file() && !uniq.contains(&p) { uniq.push(p); }
+        }
+        if uniq.is_empty() {
+            self.smart_done_msg = "No photos to work on for this choice — select a photo or basket, open one in the big view, or pick This folder".to_string();
+            self.set_status(self.smart_done_msg.clone());
+            return;
+        }
+        self.smart_rows.clear();
+        self.smart_done_msg.clear();
+        let opts = self.smart_opts;
+        if self.op_job.is_some() || self.convert_rx.is_some() || self.smart_rx.is_some() {
+            self.set_status("Please wait for the current operation to finish".to_string());
+            return;
+        }
+        let total = uniq.len().max(1);
+        let current = uniq.first().map(|p| op_file_name(p)).unwrap_or_default();
+        self.op_progress = Some(OpProgress::new("Smart shrink to target size".to_string(), current, total));
+        let (start_tx, start_rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel::<SmartEvent>();
+        let handle = std::thread::Builder::new()
+            .name("smart-shrink".into())
+            .spawn(move || smart_worker_main(uniq.clone(), opts, start_rx, tx));
+        match handle {
+            Ok(handle) => {
+                self.smart_rx = Some(rx);
+                self.smart_start_tx = Some(start_tx);
+                self.smart_handle = Some(handle);
+                self.smart_running = Some((opts, total));
+                self.op_job_fresh = true;
+            }
+            Err(_) => {
+                let msg = "Could not start the Smart Shrink worker".to_string();
+                self.set_status(msg.clone());
+                self.op_mark_finished(msg);
+            }
+        }
+    }
     /// Open the Convert File Format dialog on the current selection
     /// (or, with `from_basket`, on the whole basket — the basket
     /// strip's own Convert entries, picture-7's basket menu).
@@ -8273,11 +8919,12 @@ impl ImageApp {
                 ui.menu_button(RichText::new("Tools").color(TXT).size(12.5), |ui| {
                     if ui.button("Rotate Right    Ctrl+J").clicked() { self.rotate_selected(true); ui.close_menu(); }
                     if ui.button("Rotate Left").clicked() { self.rotate_selected(false); ui.close_menu(); }
-                    if ui.button("Flip Horizontally").clicked() { self.flip_selected(true); ui.close_menu(); }
-                    if ui.button("Flip Vertically").clicked() { self.flip_selected(false); ui.close_menu(); }
+                    if ui.button("Mirror Horizontally (Flip)").clicked() { self.flip_selected(true); ui.close_menu(); }
+                    if ui.button("Mirror Vertically (Flip)").clicked() { self.flip_selected(false); ui.close_menu(); }
                     if ui.button("Crop...").clicked() { self.open_crop_current(); ui.close_menu(); }
                     if ui.button("Straighten...").clicked() { self.open_straighten_current(); ui.close_menu(); }
                     if ui.button("Resize...").clicked() { self.open_resize(); ui.close_menu(); }
+                    if ui.button("Smart Shrink to Target Size...").clicked() { self.open_smart(false); ui.close_menu(); }
                     if ui.button("Convert File Format...").clicked() { self.open_convert(false); ui.close_menu(); }
                     ui.menu_button("Auto Describe", |ui| {
                         if ui.button("Describe Folder...").clicked() { self.start_auto_describe_folder(); ui.close_menu(); }
@@ -8829,6 +9476,10 @@ impl ImageApp {
                         let lab2 = label.clone();
                         resp.context_menu(|ui| {
                             if ui.button("Open Folder").clicked() { nav = Some(p2.clone()); ui.close_menu(); }
+                            if ui.button("Smart Shrink to Target Size...").clicked() {
+                                self.open_smart_folder(p2.clone());
+                                ui.close_menu();
+                            }
                             let has_clip_t = !self.clip_paths.is_empty()
                                 || matches!(read_clipboard_files(), Some((p, _)) if !p.is_empty());
                             if ui.add_enabled(has_clip_t, egui::Button::new("Paste")).clicked() { self.paste_into(Some(p2.clone())); ui.close_menu(); }
@@ -8957,6 +9608,7 @@ impl ImageApp {
                             if ui.button("Copy Basket Pictures...").clicked() { let t = self.basket_target_paths(); self.copy_to_folder(t); ui.close_menu(); }
                             if ui.button("Rename / Convert Basket Pictures...").clicked() { self.open_batch_rename_basket(); ui.close_menu(); }
                             if ui.button("Convert Basket Pictures...").clicked() { self.open_convert(true); ui.close_menu(); }
+                            if ui.button("Smart Shrink Basket Pictures...").clicked() { self.open_smart(true); ui.close_menu(); }
                         });
                     });
                 });
@@ -9017,6 +9669,7 @@ impl ImageApp {
                                     if ui.button("Copy Basket Pictures...").clicked() { let t = self.basket_target_paths(); self.copy_to_folder(t); ui.close_menu(); }
                                     if ui.button("Bulk Rename...").clicked() { self.open_batch_rename_basket(); ui.close_menu(); }
                                     if ui.button("Convert File Format...").clicked() { self.open_convert(true); ui.close_menu(); }
+                                    if ui.button("Smart Shrink to Target Size...").clicked() { self.open_smart(true); ui.close_menu(); }
                                 });
                             });
                         }
@@ -9359,7 +10012,7 @@ impl ImageApp {
             if flat_toolbar_chip(ui, Some(ToolbarIcon::Refresh), None, false, true, 0.0, 22.0, 12.5, false, false, TAB_SEL, false).on_hover_text("Refresh this folder").clicked() { self.load_folder(); }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(165.0).hint_text("Search"))
-                    .on_hover_text("Search file names and descriptions. Quality words: blurry, blurry:8, subjectless, subjectless:8, has-description. Skin-tone word: deep-skin (brown-or-deep skin tone on a detected face; scan the folder for faces first)");
+                    .on_hover_text("Search file names and descriptions. Quality words: blurry, blurry:8, subjectless, subjectless:8, has-description. Skin-tone word: deep-skin (brown-or-deep skin tone on a detected face; scan the folder for faces first). Structured words (same as the CLI/MCP search): ext:jpg, taken:2020, taken:>=2020-01-01, modified:2024-03, min-width:1920, min-size:1MB, city:Toronto, country:Canada, has-gps, near:43.65,-79.38 radius:10km, person:Jane_Doe, orientation:portrait");
             });
         });
         if let Some(p) = nav { self.navigate_to(p); }
@@ -9394,6 +10047,13 @@ impl ImageApp {
                     // never a race/nationality label (see
                     // faces::skin_tone_bands_for_query_word).
                     ("Brown/deep skin tone faces", "deep-skin"),
+                    // Structured search words (search.rs) — the
+                    // same conditions the CLI/MCP search takes.
+                    ("Has GPS", "has-gps"),
+                    ("No description", "no-description"),
+                    ("Portrait (taller than wide)", "orientation:portrait"),
+                    ("Landscape (wider than tall)", "orientation:landscape"),
+                    ("Wide 1920px+", "min-width:1920"),
                 ] {
                     if ui.selectable_label(self.filter == word, label).clicked() {
                         self.filter = word.to_string();
@@ -9702,6 +10362,7 @@ impl ImageApp {
             if ui.button(RichText::new("Flip Horizontal").color(TXT).size(12.0)).clicked() { self.flip_selected(true); }
             if ui.button(RichText::new("Flip Vertical").color(TXT).size(12.0)).clicked() { self.flip_selected(false); }
             if ui.button(RichText::new("Resize...").color(TXT).size(12.0)).clicked() { self.open_resize(); }
+            if ui.button(RichText::new("Smart Shrink...").color(TXT).size(12.0)).clicked() { self.open_smart(false); }
             if ui.button(RichText::new(if self.slideshow { "✓ Slideshow (on)" } else { "Slideshow" }).color(TXT).size(12.0))
                 .on_hover_text(format!("Slideshow: each photo stays for {} seconds (change in Tools > Settings... > Slideshow).", clamp_slideshow_secs(self.settings.slideshow_secs_per_slide)))
                 .clicked() {
@@ -10126,6 +10787,10 @@ impl ImageApp {
             ui.label(RichText::new(path.display().to_string()).color(MUTED).size(11.0));
             ui.separator();
             if ui.button("Open Folder    Enter").clicked() { self.request_navigation(path.clone()); ui.close_menu(); }
+            if ui.button("Smart Shrink to Target Size...").clicked() {
+                self.open_smart_folder(path.clone());
+                ui.close_menu();
+            }
             ui.separator();
             if ui.button("Cut    Ctrl+X").clicked() { self.set_file_clipboard(vec![path.clone()], true); ui.close_menu(); }
             if ui.button("Copy    Ctrl+C").clicked() { self.set_file_clipboard(vec![path.clone()], false); ui.close_menu(); }
@@ -10238,11 +10903,12 @@ impl ImageApp {
             ui.separator();
             if ui.button("Rotate Right").clicked() { self.rotate_selected(true); ui.close_menu(); }
             if ui.button("Rotate Left").clicked() { self.rotate_selected(false); ui.close_menu(); }
-            if ui.button("Flip Horizontally").clicked() { self.flip_selected(true); ui.close_menu(); }
-            if ui.button("Flip Vertically").clicked() { self.flip_selected(false); ui.close_menu(); }
+            if ui.button("Mirror Horizontally (Flip)").clicked() { self.flip_selected(true); ui.close_menu(); }
+            if ui.button("Mirror Vertically (Flip)").clicked() { self.flip_selected(false); ui.close_menu(); }
             if ui.button("Crop...").clicked() { let p = self.photos.get(idx).map(|ph| ph.path.clone()); ui.close_menu(); if let Some(p) = p { self.open_in_view(idx); self.start_crop(p); } }
             if ui.button("Straighten...").clicked() { let p = self.photos.get(idx).map(|ph| ph.path.clone()); ui.close_menu(); if let Some(p) = p { self.open_in_view(idx); self.start_straighten(p); } }
             if ui.button("Resize...").clicked() { self.open_resize(); ui.close_menu(); }
+            if ui.button("Smart Shrink to Target Size...").clicked() { self.open_smart(false); ui.close_menu(); }
             ui.menu_button("Convert File Format", |ui| {
                 // Pictured submenu (attachment 43): Convert... opens
                 // the dialog; Last Used Settings converts straight
@@ -10406,11 +11072,12 @@ impl ImageApp {
         ui.separator();
         if ui.button("Rotate Right").clicked() { self.rotate_selected(true); ui.close_menu(); }
         if ui.button("Rotate Left").clicked() { self.rotate_selected(false); ui.close_menu(); }
-        if ui.button("Flip Horizontally").clicked() { self.flip_selected(true); ui.close_menu(); }
-        if ui.button("Flip Vertically").clicked() { self.flip_selected(false); ui.close_menu(); }
+        if ui.button("Mirror Horizontally (Flip)").clicked() { self.flip_selected(true); ui.close_menu(); }
+        if ui.button("Mirror Vertically (Flip)").clicked() { self.flip_selected(false); ui.close_menu(); }
         if ui.button("Crop...").clicked() { let p = photo.path.clone(); ui.close_menu(); self.start_crop(p); }
         if ui.button("Straighten...").clicked() { let p = photo.path.clone(); ui.close_menu(); self.start_straighten(p); }
         if ui.button("Resize...").clicked() { self.open_resize(); ui.close_menu(); }
+        if ui.button("Smart Shrink to Target Size...").clicked() { self.open_smart(false); ui.close_menu(); }
         ui.menu_button("Convert File Format", |ui| {
             if ui.button("Convert...    Ctrl+Alt+F").clicked() { self.open_convert(false); ui.close_menu(); }
             if ui.button("Last Used Settings").clicked() { let t = self.image_target_paths(); let s = self.convert.clone(); self.do_convert(t, s, None); ui.close_menu(); }
@@ -11655,7 +12322,10 @@ impl ImageApp {
         let mut seen = HashSet::new();
         for &i in &self.selected { if seen.insert(i) { idxs.push(i); } }
         for p in &self.basket { if let Some(i) = self.photos.iter().position(|x| &x.path == p) { if seen.insert(i) { idxs.push(i); } } }
-        if idxs.len() < 3 { idxs = (0..self.photos.len()).collect(); }
+        // The time line follows the person's picks: selected and
+        // basket photos when any are picked (even just one), and
+        // only the whole folder when nothing is picked at all.
+        if idxs.is_empty() { idxs = (0..self.photos.len()).collect(); }
         idxs.sort_by_key(|i| self.photos[*i].taken);
         idxs
     }
@@ -11681,6 +12351,12 @@ impl ImageApp {
             if ui.button(RichText::new("Next ›").color(TXT).size(12.0)).clicked() { self.tl_index = (self.tl_index + 1).min(items.len() - 1); }
             ui.label(RichText::new("— drag on the timeline below, click a thumbnail to select, double-click to view").color(MUTED).size(11.5));
         });
+        let scope = if self.selected.is_empty() && self.basket.is_empty() {
+            "the whole folder (nothing is selected or in the basket — select photos, or press Ctrl+B, to narrow it)"
+        } else {
+            "your selected and basket photos"
+        };
+        ui.label(RichText::new(format!("Time line: {} — {} photo(s), oldest first", scope, items.len())).color(MUTED).size(11.5));
         let avail = ui.available_size();
         let area_h = (avail.y - 70.0).max(220.0);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail.x, area_h), Sense::click_and_drag());
@@ -12339,7 +13015,7 @@ impl ImageApp {
         }
     }
     fn describe_busy(&self) -> bool {
-        self.describe_rx.is_some() || self.op_job.is_some() || self.convert_rx.is_some()
+        self.describe_rx.is_some() || self.op_job.is_some() || self.convert_rx.is_some() || self.smart_rx.is_some()
     }
     fn spawn_auto_describe(&mut self, items: Vec<autodescribe::DescribeItem>, recognize_faces: bool, overwrite: bool) -> bool {
         if self.describe_busy() {
@@ -12693,6 +13369,8 @@ impl ImageApp {
                     ui.label(RichText::new("Command line examples").strong().color(TXT));
                     for line in [
                         "thundercraft --cli list \"C:\\Photos\" --json",
+                        "thundercraft --cli search --query church --taken-from 2024 --json",
+                        "thundercraft --cli search --lat 43.65 --lon -79.38 --radius-km 10 --json",
                         "thundercraft --cli rotate a.jpg --degrees 90 --out-dir .\\fixed",
                         "thundercraft --cli crop a.jpg --ratio 16:9 --out-dir .\\framed",
                         "thundercraft --cli straighten a.jpg --angle -4 --out-dir .\\level",
@@ -12710,6 +13388,7 @@ impl ImageApp {
                     }
                     ui.label(RichText::new("Optional HTTP server instead of stdio:  thundercraft --cli mcp --transport http --bind 127.0.0.1:8787").size(11.0).color(MUTED));
                     ui.label(RichText::new("Live window channel: relaunch with --control to let helpers read this window's folder, selection and basket.").size(11.0).color(MUTED));
+                    ui.label(RichText::new("Search by command line needs no MCP server running: `search` asks this app's photo database directly (the default), so tools like CoraCortex can query current sizes, dates, GPS, descriptions and confirmed people without keeping their own copy. Add --source folder to walk one folder on disk instead.").size(11.0).color(MUTED));
                     ui.add_space(4.0);
                     if ui.button("Close").clicked() { close_auto = true; }
                 });
@@ -12942,6 +13621,127 @@ impl ImageApp {
                 });
             if close_maint {
                 self.show_cache_maintenance = false;
+            }
+        }
+        if self.show_smart {
+            // Smart Shrink to Target Size: the person's process for
+            // oversized camera JPEGs — re-save at quality 85 first,
+            // then gentle 90% (or aggressive 80%) shrink steps until
+            // the file fits the target, with a safety brake. Works on
+            // the selected photos, the basket, the photo in the big
+            // View, or every photo in this folder (optionally
+            // recursing). The table under the controls is the dry-run
+            // preview / last run's result, one row per photo.
+            let mut apply = false;
+            let mut cancel = false;
+            let ink = TXT;
+            let ink_muted = MUTED;
+            let frame = egui::Frame::window(&ctx.style())
+                .fill(Color32::from_rgb(43, 43, 43))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(18, 18, 18)))
+                .inner_margin(egui::Margin::same(0.0));
+            let smart_h = 430.0
+                + if self.smart_done_msg.is_empty() { 0.0 } else { 24.0 }
+                + if self.smart_rows.is_empty() { 0.0 } else { 230.0 };
+            egui::Window::new("Smart Shrink to Target Size")
+                .frame(frame)
+                .title_bar(false).collapsible(false).resizable(false)
+                .fixed_size(Vec2::new(760.0, smart_h))
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
+                .show(ctx, |ui| {
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
+                        .inner_margin(egui::Margin::symmetric(12.0, 6.0)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Smart Shrink to Target Size").color(TXT).size(13.0).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let xbtn = egui::Button::new(RichText::new("×").color(TXT).size(15.0))
+                                    .fill(Color32::TRANSPARENT).min_size(Vec2::new(28.0, 20.0));
+                                if ui.add(xbtn).clicked() { cancel = true; }
+                            });
+                        });
+                    });
+                    egui::Frame::none().fill(Color32::from_rgb(43, 43, 43))
+                        .inner_margin(egui::Margin::same(12.0)).show(ui, |ui| {
+                        ui.set_width(716.0);
+                        ui.label(RichText::new("Bring large JPEGs under a target size with the least damage: re-save at quality 85 first, shrink gently (90% steps, 80% first only when far over) only if still needed.").color(ink).size(12.0));
+                        ui.add_space(6.0);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Output target file size:").color(ink).size(12.5));
+                            let mut mb = self.smart_opts.target_mb();
+                            ui.add(egui::DragValue::new(&mut mb).clamp_range(0.05..=500.0).speed(0.05));
+                            self.smart_opts.set_target_mb(mb);
+                            ui.label(RichText::new("MB").color(ink).size(12.5));
+                            ui.label(RichText::new(format!("(≈ {} with tolerance)", fmt_size(self.smart_opts.limit_bytes()))).color(ink_muted).size(12.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Tolerance:").color(ink).size(12.5));
+                            ui.add(egui::Slider::new(&mut self.smart_opts.tolerance_percent, 0.0..=20.0).text("% over target still counts as fitting"));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Max reduction passes:").color(ink).size(12.5));
+                            let mut passes = self.smart_opts.max_passes as i32;
+                            ui.add(egui::Slider::new(&mut passes, 0..=10));
+                            self.smart_opts.max_passes = passes.max(0) as u32;
+                            ui.label(RichText::new("(safety brake — still over target after these, the photo is flagged, not shrunk to a thumbnail)").color(ink_muted).size(11.5));
+                        });
+                        ui.label(RichText::new("JPEG quality: 85 (fixed, for every step)").color(ink).size(12.5));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let was = self.smart_recurse;
+                            let enabled = ui.add_enabled(self.smart_scope == 3, egui::Checkbox::new(&mut self.smart_recurse, RichText::new("Recurse into subfolders").color(ink).size(12.5)));
+                            let _ = enabled;
+                            if was != self.smart_recurse { self.smart_count = self.smart_targets().len(); }
+                            ui.checkbox(&mut self.smart_opts.keep_original, RichText::new("Keep original (rename original to *-original.*)").color(ink).size(12.5));
+                        });
+                        ui.checkbox(&mut self.smart_opts.dry_run, RichText::new("Dry run — show the summary table, write nothing").color(ink).size(12.5));
+                        if !self.smart_done_msg.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(self.smart_done_msg.clone()).color(ink).size(12.0));
+                        }
+                        if !self.smart_rows.is_empty() {
+                            ui.add_space(6.0);
+                            let rows = &self.smart_rows;
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                egui::ScrollArea::vertical().max_height(196.0).show(ui, |ui| {
+                                    egui::Grid::new("smart_table")
+                                        .num_columns(6)
+                                        .spacing([10.0, 3.0])
+                                        .striped(true)
+                                        .show(ui, |ui| {
+                                            for h in ["Filename", "Original Size", "New Size", "Original Dim.", "New Dim.", "Action Taken"] {
+                                                ui.label(RichText::new(h).color(ink).size(12.0).strong());
+                                            }
+                                            ui.end_row();
+                                            let dims = |d: (u32, u32)| if d.0 > 0 && d.1 > 0 { format!("{}×{}", d.0, d.1) } else { "—".to_string() };
+                                            for row in rows {
+                                                ui.label(RichText::new(row.file_name()).color(ink).size(11.5));
+                                                ui.label(RichText::new(fmt_size(row.original_size)).color(ink).size(11.5));
+                                                ui.label(RichText::new(match row.new_size { Some(n) => fmt_size(n), None => "—".to_string() }).color(ink).size(11.5));
+                                                ui.label(RichText::new(dims(row.original_dims)).color(ink).size(11.5));
+                                                ui.label(RichText::new(dims(row.new_dims)).color(ink).size(11.5));
+                                                ui.label(RichText::new(row.action.label()).color(ink).size(11.5));
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                            });
+                        }
+                        ui.separator();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("Close").color(ink).size(12.5)).min_size(Vec2::new(88.0, 26.0))).clicked() { cancel = true; }
+                            let label = if self.smart_opts.dry_run { "Show Preview" } else { "Start Smart Shrink" };
+                            if ui.add(egui::Button::new(RichText::new(label).color(ink).size(12.5).strong()).min_size(Vec2::new(150.0, 26.0))).clicked() {
+                                apply = true;
+                            }
+                        });
+                    });
+                });
+            if cancel { self.show_smart = false; }
+            if apply {
+                let targets = self.smart_targets();
+                self.smart_count = targets.len();
+                self.start_smart(targets);
             }
         }
         if self.show_resize {
@@ -14979,7 +15779,7 @@ impl ImageApp {
             }
         }
         if escape {
-            self.show_resize = false; self.show_convert = false; self.show_bulk_rename = false;
+            self.show_resize = false; self.show_convert = false; self.show_bulk_rename = false; self.show_smart = false;
             self.show_resize_options = false; self.show_jpeg_options = false; self.show_resize_png_options = false; self.show_resize_format_generic = false; self.show_choose_props = false; self.show_cache_maintenance = false;
             self.show_convert_jpeg = false; self.show_convert_png = false; self.show_convert_generic = false; self.convert_pending = None;
             self.show_rename = false; self.show_props = false; self.show_delete = false; self.show_zoom_to = false;
@@ -14993,7 +15793,7 @@ impl ImageApp {
     fn timeline_items_len(&self) -> usize { self.timeline_items().len() }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum MapKind { Selected, Basket, Folder }
 
 impl eframe::App for ImageApp {
@@ -15009,6 +15809,9 @@ impl eframe::App for ImageApp {
         // Background convert worker: fold in its progress/finish
         // events so the box paints while it encodes.
         self.poll_convert_worker();
+        // Smart Shrink has the same off-UI-thread guarantee: large
+        // JPEG decoding and trial encodes must not freeze the popup.
+        self.poll_smart_worker();
         // Auto Describe worker: fold in progress/finish (autodescribe.rs).
         self.poll_auto_describe(ctx);
         // Face indexing worker: fold in progress/finish (faces.rs).
@@ -15027,7 +15830,7 @@ impl eframe::App for ImageApp {
         // decoded the first file before the launching menu could be
         // seen dismissed or the progress box centred. Here we only
         // keep the frames coming while a job/box is alive.
-        if self.op_job.is_some() || self.op_progress.is_some() || self.convert_rx.is_some() || self.describe_rx.is_some() {
+        if self.op_job.is_some() || self.op_progress.is_some() || self.convert_rx.is_some() || self.smart_rx.is_some() || self.describe_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.handle_keys(ctx);
@@ -15114,7 +15917,7 @@ impl eframe::App for ImageApp {
         // progress box included) fully drawn — may a job touch its
         // first file, and only if it is not brand-new this frame.
         self.step_op_job_after_paint();
-        if self.op_job.is_some() || self.op_progress.is_some() || self.convert_rx.is_some() || self.describe_rx.is_some() {
+        if self.op_job.is_some() || self.op_progress.is_some() || self.convert_rx.is_some() || self.smart_rx.is_some() || self.describe_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
@@ -16344,6 +17147,9 @@ fn main() -> Result<(), eframe::Error> {
     // photo's shape, with its actual dimensions in the bottom bar
     // and a Selected Folder note after them.
     let mut start_resize_single_pixels = false;
+    // --smart-demo stages the Smart Shrink dialog open on the folder
+    // scope with a filled dry-run table, so it can be photographed.
+    let mut start_smart_demo = false;
     let mut start_choose_props = false;
     // --cache-maintenance stages the Cache Maintenance window open.
     let mut start_cache_maintenance = false;
@@ -16469,6 +17275,8 @@ fn main() -> Result<(), eframe::Error> {
             start_batch_rename = Some(RenameTab::Advanced);
         } else if args[i] == "--rename-one" {
             start_rename_one = true;
+        } else if args[i] == "--smart-demo" {
+            start_smart_demo = true;
         } else if args[i] == "--resize-options" {
             start_resize_options = true;
         } else if args[i] == "--resize" {
@@ -16989,6 +17797,33 @@ fn main() -> Result<(), eframe::Error> {
                 app.selected_folders = vec![f.clone()];
                 app.set_status(format!("Selected Folder \"{}\" — Delete, Move… and Rename act on this folder. Double-click to open it.", display_name_for_path(&f)));
             }
+        }
+        if start_smart_demo {
+            app.smart_demo = true;
+            if !app.photos.is_empty() { app.selected = vec![0]; app.focused = Some(0); app.last_clicked = Some(0); }
+            app.open_smart(false);
+            app.smart_scope = 3;
+            app.smart_recurse = true;
+            app.smart_opts.dry_run = true;
+            app.smart_count = app.smart_targets().len();
+            app.smart_done_msg = "Dry run: 2 would be written — 1 already within target".to_string();
+            let mk = |p: &Photo, new_size: u64, nd: (u32, u32), action: SmartAction| SmartRow {
+                source: p.path.clone(), original_size: p.size.max(1),
+                new_size: Some(new_size), original_dims: (p.width, p.height),
+                new_dims: nd, action, candidate: None,
+            };
+            let mut rows: Vec<SmartRow> = Vec::new();
+            if let Some(p0) = app.photos.get(0) {
+                rows.push(mk(p0, (p0.size as f64 * 0.62) as u64, (p0.width, p0.height), SmartAction::Reencoded));
+            }
+            if let Some(p1) = app.photos.get(1) {
+                let nd = (((p1.width as f64) * 0.81).round() as u32, ((p1.height as f64) * 0.81).round() as u32);
+                rows.push(mk(p1, (p1.size as f64 * 0.55) as u64, nd, SmartAction::Resized { passes: 2, aggressive_first: false }));
+            }
+            if let Some(p2) = app.photos.get(2) {
+                rows.push(mk(p2, p2.size.max(1), (p2.width, p2.height), SmartAction::AlreadyFits));
+            }
+            app.smart_rows = rows;
         }
         if let Some(which) = start_convert {
             // Photograph the Convert dialog as pictured (45): JPG
@@ -18607,6 +19442,36 @@ mod folder_selection_tests {
         assert!(visible_names(&app).is_empty());
         app.filter = "has-description".to_string();
         assert_eq!(visible_names(&app).len(), 2);
+        // Structured words (the shared search filter): extension,
+        // dimensions, orientation, GPS and place all narrow the
+        // same way from the Search box.
+        app.filter = "ext:png".to_string();
+        assert_eq!(visible_names(&app).len(), 3, "ext: keeps matching files");
+        app.filter = "ext:jpg".to_string();
+        assert!(visible_names(&app).is_empty(), "ext:jpg keeps none of these pngs");
+        app.filter = "min-width:80".to_string();
+        assert_eq!(visible_names(&app).len(), 3);
+        app.filter = "min-width:100".to_string();
+        assert!(visible_names(&app).is_empty());
+        app.filter = "orientation:landscape".to_string();
+        assert_eq!(visible_names(&app).len(), 3, "80x60 is landscape");
+        app.filter = "orientation:portrait".to_string();
+        assert!(visible_names(&app).is_empty());
+        app.filter = "has-gps".to_string();
+        assert!(visible_names(&app).is_empty(), "plain pngs carry no GPS");
+        app.filter = "city:nowhere".to_string();
+        assert!(visible_names(&app).is_empty(), "no place metadata matches");
+        app.filter = "person:nobody_named_here".to_string();
+        assert!(visible_names(&app).is_empty(), "an unknown person matches nothing");
+        {
+            use chrono::Datelike as _;
+            app.filter = format!("taken:{}", chrono::Utc::now().year());
+            assert_eq!(visible_names(&app).len(), 3, "taken:<this year> finds today's photos (modified fallback)");
+            app.filter = "taken:1900".to_string();
+            assert!(visible_names(&app).is_empty(), "taken:1900 finds none of them");
+        }
+        app.filter = "snowbirds ext:png".to_string();
+        assert_eq!(visible_names(&app), vec!["jets.png"], "plain words and structured words combine");
         app.filter.clear();
         assert_eq!(visible_names(&app).len(), 3);
 
@@ -19015,6 +19880,10 @@ mod folder_selection_tests {
         // still-mouse frame at the due time steps it and
         // schedules the next step.
         app.slideshow = false;
+        // Nothing picked: the time line shows the whole folder, so
+        // Play has both photos to step through.
+        app.selected.clear();
+        app.basket.clear();
         app.mode = Mode::Timeline;
         app.tl_play = true;
         app.tl_index = 0;
@@ -20173,6 +21042,40 @@ mod folder_selection_tests {
         app.photos = vec![mk("a.jpg"), mk("b.jpg")];
         app.selected = vec![0]; app.focused = Some(0); app.last_clicked = Some(0);
         app
+    }
+
+    #[test]
+    fn timeline_shows_selected_and_basket_photos_only_until_nothing_is_picked() {
+        // The person's map/time-line ask: selected photos, basket
+        // photos and the folder. The map always plots all three
+        // kinds (basket orange, selected blue, folder grey); the
+        // time line follows the picks — selected + basket when any
+        // are picked, even one — and only falls back to the whole
+        // folder when nothing is picked.
+        let root = temp_root("timeline-scope");
+        let mut app = two_photo_app(&root);
+        // b.jpg is the older photo, so chronological order differs
+        // from folder order.
+        app.photos[0].taken = 200;
+        app.photos[1].taken = 100;
+
+        // One selected photo: the time line is just that photo.
+        assert_eq!(app.timeline_items(), vec![0], "a single selection narrows the time line to it");
+
+        // Basket adds its photo too, oldest first.
+        app.basket = vec![app.photos[1].path.clone()];
+        assert_eq!(app.timeline_items(), vec![1, 0], "basket joins the time line, in time order");
+
+        // The map plots the same picks colour-coded over the folder.
+        assert_eq!(app.map_items(), vec![(1, MapKind::Basket), (0, MapKind::Selected)]);
+
+        // Nothing picked: both views fall back to the whole folder.
+        app.selected.clear();
+        app.basket.clear();
+        assert_eq!(app.timeline_items(), vec![1, 0], "no picks: the time line is the folder, oldest first");
+        assert_eq!(app.map_items(), vec![(0, MapKind::Folder), (1, MapKind::Folder)]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -22161,5 +23064,195 @@ mod folder_selection_tests {
         for p in jaw.iter().flatten().chain(shaft.iter()) {
             assert!(rect.contains(*p), "wrench point {p:?} escapes its button {rect:?}");
         }
+    }
+
+    // ---------- Smart shrink to a target file size ----------
+
+    fn smart_test_opts() -> SmartOptions {
+        // 1000-byte target, 10% tolerance (fits at <=1100), so the
+        // aggressive 80% first step starts over 1615 bytes.
+        SmartOptions { target_bytes: 1000, tolerance_percent: 10.0, quality: 85, max_passes: 4, keep_original: false, dry_run: false }
+    }
+    fn fake_smart(sizes: &[(u32, u32, usize)]) -> impl FnMut(u32, u32) -> Vec<u8> + '_ {
+        move |w, h| {
+            let n = sizes.iter().find(|(sw, sh, _)| *sw == w && *sh == h).map(|(_, _, n)| *n).unwrap_or(999_999);
+            vec![7u8; n]
+        }
+    }
+
+    #[test]
+    fn smart_already_fits_is_left_untouched_without_encoding() {
+        let opts = smart_test_opts();
+        let mut calls = 0;
+        let (action, size, dims, candidate) = smart_plan(1000, 100, 100, &opts, |_, _| { calls += 1; vec![0u8; 5] });
+        assert_eq!(action, SmartAction::AlreadyFits);
+        assert_eq!((size, dims), (Some(1000), (100, 100)));
+        assert!(candidate.is_none());
+        assert_eq!(calls, 0, "an already-fitting photo is never even trial-encoded");
+    }
+
+    #[test]
+    fn smart_reencode_only_when_phase1_fits() {
+        let opts = smart_test_opts();
+        let (action, size, dims, candidate) = smart_plan(5000, 100, 100, &opts, fake_smart(&[(100, 100, 900)]));
+        assert_eq!(action, SmartAction::Reencoded);
+        assert_eq!((size, dims), (Some(900), (100, 100)));
+        assert_eq!(candidate.map(|b| b.len()), Some(900));
+        assert_eq!(action.label(), "Re-encoded (quality 85)");
+    }
+
+    #[test]
+    fn smart_reencode_that_grows_is_flagged_and_not_written() {
+        let opts = smart_test_opts();
+        let (action, size, _, candidate) = smart_plan(2000, 100, 100, &opts, fake_smart(&[(100, 100, 3000)]));
+        assert_eq!(action, SmartAction::GrewNeedsReview);
+        assert_eq!(size, Some(3000), "the table shows the trial size that would have grown it");
+        assert!(candidate.is_none());
+    }
+
+    #[test]
+    fn smart_resize_steps_90_percent_until_it_fits() {
+        let opts = smart_test_opts();
+        // Phase 1: 1500 (smaller, still over, under the aggressive line).
+        // 90% -> 90x90 at 1300 (still over); 81% cumulative -> 81x81 at 1000.
+        let (action, size, dims, candidate) = smart_plan(5000, 100, 100, &opts,
+            fake_smart(&[(100, 100, 1500), (90, 90, 1300), (81, 81, 1000)]));
+        assert_eq!(action, SmartAction::Resized { passes: 2, aggressive_first: false });
+        assert_eq!((size, dims), (Some(1000), (81, 81)));
+        assert!(candidate.is_some());
+    }
+
+    #[test]
+    fn smart_first_step_is_80_percent_when_way_over_target() {
+        let opts = smart_test_opts();
+        // Phase 1: 3000 (over the 1615 aggressive line, under the 5000 original).
+        let (action, size, dims, _) = smart_plan(5000, 100, 100, &opts,
+            fake_smart(&[(100, 100, 3000), (80, 80, 1500), (72, 72, 1000)]));
+        assert_eq!(action, SmartAction::Resized { passes: 2, aggressive_first: true });
+        assert_eq!((size, dims), (Some(1000), (72, 72)), "80% first, then a further 90% of that");
+    }
+
+    #[test]
+    fn smart_safety_brake_flags_after_max_passes_and_writes_nothing() {
+        let mut opts = smart_test_opts();
+        opts.max_passes = 4;
+        let (action, size, dims, candidate) = smart_plan(5000, 100, 100, &opts, |_, _| vec![0u8; 1400]);
+        assert_eq!(action, SmartAction::TooManyPassesNeedsReview);
+        assert_eq!(size, Some(1400));
+        assert_eq!(dims, (66, 66), "four 90% steps: 100 * 0.9^4 rounds to 66");
+        assert!(candidate.is_none(), "never silently turn a photo into a thumbnail");
+
+        // Zero passes allowed: Phase 1 alone, then flagged.
+        opts.max_passes = 0;
+        let (action, size, dims, candidate) = smart_plan(5000, 100, 100, &opts, |_, _| vec![0u8; 1400]);
+        assert_eq!(action, SmartAction::TooManyPassesNeedsReview);
+        assert_eq!((size, dims), (Some(1400), (100, 100)));
+        assert!(candidate.is_none());
+    }
+
+    #[test]
+    fn smart_defaults_match_the_process() {
+        let opts = SmartOptions::default();
+        assert_eq!(opts.target_bytes, (1.3f64 * 1024.0 * 1024.0).round() as u64);
+        assert_eq!(opts.limit_bytes(), (1.3f64 * 1024.0 * 1024.0 * 1.02).round() as u64);
+        assert_eq!(opts.aggressive_bytes(), (2.1f64 * 1024.0 * 1024.0).round() as u64, "2.1 MB aggressive line at the default target");
+        assert_eq!((opts.tolerance_percent, opts.quality, opts.max_passes), (2.0, 85, 4));
+    }
+
+    #[test]
+    fn smart_keep_original_writes_beside_and_dry_run_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!("thundercraft-smart-test-{}-{}", std::process::id(), 9182));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // A noisy photo saved at quality 95: big on disk, and a
+        // quality-85 re-encode of it lands well under the original.
+        let src = dir.join("IMG_1.jpg");
+        let mut seed: u32 = 0x1234_5678;
+        let img = image::RgbImage::from_fn(400, 300, |_, _| {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            image::Rgb([(seed % 251) as u8, (seed >> 8 % 251) as u8, (seed >> 16 % 251) as u8])
+        });
+        {
+            let f = fs::File::create(&src).unwrap();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(f, 95);
+            enc.encode_image(&img).unwrap();
+        }
+        let before = fs::read(&src).unwrap();
+        let opts = SmartOptions { target_bytes: 60_000, tolerance_percent: 0.0, ..SmartOptions::default() };
+
+        // Dry run: a plan with bytes, but the file untouched.
+        let row = smart_process_file(&src, &opts);
+        assert!(row.action.writes(), "noisy quality-95 photo should shrink: {}", row.action.label());
+        assert_eq!(fs::read(&src).unwrap(), before, "planning never writes");
+
+        // Keep-original write in place: new photo at the old name,
+        // original renamed to IMG_1-original.jpg, size == plan size.
+        let written = smart_write_row(&row, &src, true).unwrap();
+        assert_eq!(written, src);
+        let backup = dir.join("IMG_1-original.jpg");
+        assert_eq!(fs::read(&backup).unwrap(), before, "the original is kept byte-for-byte beside it");
+        let after = fs::metadata(&src).unwrap().len();
+        assert_eq!(Some(after), row.new_size, "written size is the measured trial size");
+        assert!(after <= opts.limit_bytes(), "written photo fits the target");
+        let dims = image::ImageReader::open(&src).unwrap().into_dimensions().unwrap();
+        assert_eq!(dims, row.new_dims);
+        assert_eq!(original_backup_path(&src), backup);
+
+        // A second keep-original run picks a free -original_1 name.
+        let row2 = smart_process_file(&src, &opts);
+        assert_eq!(row2.action, SmartAction::AlreadyFits, "the shrunk photo now fits and is left alone");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_dialog_job_dry_run_then_keep_original_run() {
+        let root = temp_root("smart_gui");
+        let src = root.join("photo.jpg");
+        let mut seed: u32 = 0x2468_1357;
+        let img = image::RgbImage::from_fn(400, 300, |_, _| {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            image::Rgb([(seed % 251) as u8, (seed >> 8 % 251) as u8, (seed >> 16 % 251) as u8])
+        });
+        {
+            let f = fs::File::create(&src).unwrap();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(f, 95);
+            enc.encode_image(&img).unwrap();
+        }
+        let before = fs::read(&src).unwrap();
+        let db = root.join("cache.db");
+        let mut app = ImageApp::new_with_cache_path(Some(root.clone()), None, None, None, db);
+        let idx = app.photos.iter().position(|p| p.path == src).expect("photo listed");
+        app.selected = vec![idx]; app.focused = Some(idx); app.last_clicked = Some(idx);
+
+        // Opening the dialog on a Manage selection starts on the
+        // Selected scope with the photo counted.
+        app.open_smart(false);
+        assert!(app.show_smart);
+        assert_eq!(app.smart_scope, 0);
+        assert_eq!(app.smart_count, 1);
+        app.smart_opts.target_bytes = 60_000;
+        app.smart_opts.tolerance_percent = 0.0;
+
+        // Dry run through the job: table filled, file untouched.
+        app.smart_opts.dry_run = true;
+        app.start_smart(app.smart_targets());
+        app.drain_op_job();
+        assert_eq!(app.smart_rows.len(), 1);
+        assert!(app.smart_rows[0].action.writes(), "{}", app.smart_rows[0].action.label());
+        assert!(app.smart_done_msg.contains("would be written"), "{}", app.smart_done_msg);
+        assert_eq!(fs::read(&src).unwrap(), before, "dry run writes nothing");
+
+        // Real run with keep-original: written in place, original
+        // renamed to photo-original.jpg, table kept.
+        app.smart_opts.dry_run = false;
+        app.smart_opts.keep_original = true;
+        app.start_smart(app.smart_targets());
+        app.drain_op_job();
+        assert_eq!(fs::read(root.join("photo-original.jpg")).unwrap(), before);
+        let after = fs::metadata(&src).unwrap().len();
+        assert!(after <= 60_000, "written photo fits: {after}");
+        assert!(app.smart_done_msg.contains("1 written"), "{}", app.smart_done_msg);
+        assert!(app.smart_rows[0].candidate.is_none(), "encoded bytes are dropped once written");
+        let _ = fs::remove_dir_all(&root);
     }
 }

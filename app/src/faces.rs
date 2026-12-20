@@ -3054,6 +3054,25 @@ impl FaceStore {
         }
         out
     }
+    /// Photos (paths) with a confirmed face of any person whose
+    /// name matches one of `names` (case-insensitive substring, so
+    /// `jane` finds "Jane Doe") — the person filter shared by the
+    /// window search box (`person:Jane_Doe`), the CLI and MCP.
+    pub fn paths_with_people(&self, names: &[String]) -> HashSet<PathBuf> {
+        let wants: Vec<String> = names.iter().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect();
+        if wants.is_empty() { return HashSet::new(); }
+        let mut out = HashSet::new();
+        for (path, joined) in self.photo_people() {
+            if joined.split(", ").any(|name| {
+                let n = name.trim().to_lowercase();
+                wants.iter().any(|w| n == *w || n.contains(w.as_str()))
+            }) {
+                out.insert(path);
+            }
+        }
+        out
+    }
+
     /// Photo path -> confirmed person names (tile badges, 11.6).
     pub fn photo_people(&self) -> HashMap<PathBuf, String> {
         let mut m: HashMap<PathBuf, Vec<String>> = HashMap::new();
@@ -5691,6 +5710,48 @@ mod tests {
         assert!(store.paths_with_skin_tones(&["fair"]).contains(&fair));
         let _ = std::fs::remove_file(&deep);
         let _ = std::fs::remove_file(&fair);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn paths_with_people_finds_confirmed_names_only() {
+        // The `person:` search word: a confirmed face names its
+        // photo for that person (substring, case-insensitive);
+        // unconfirmed faces and other people do not match.
+        let db = tmp_db("people-paths");
+        let store = FaceStore::open_at(db.clone()).unwrap();
+        let dir = std::env::temp_dir().join(format!("thundercraft-people-imgs-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mk = |name: &str, shade: u8| {
+            let p = dir.join(name);
+            let img = utf_image(400, 400, |x, y| {
+                let dx = (x as f32 - 200.0) / 70.0;
+                let dy = (y as f32 - 180.0) / 90.0;
+                if dx * dx + dy * dy <= 1.0 && y > 90 { image::Rgb([226, 182, 140]) } else { image::Rgb([120 + shade, 120, 120]) }
+            });
+            img.save(&p).unwrap();
+            p
+        };
+        // Different backgrounds: identical files would be deduped
+        // to one image row by content hash.
+        let jane_photo = mk("jane.jpg", 0);
+        let other_photo = mk("other.jpg", 10);
+        let jane = store.add_person("Jane Doe", None).unwrap();
+        // Draw the face box by hand (the app's own missed-face
+        // tool) — detector output on a synthetic oval is not the
+        // thing under test here.
+        let face = store.add_manual_face(&jane_photo, (0.32, 0.22, 0.36, 0.45), None, false).unwrap();
+        let _other_face = store.add_manual_face(&other_photo, (0.32, 0.22, 0.36, 0.45), None, false).unwrap();
+        store.confirm_face(face, jane, None).unwrap();
+        assert!(store.paths_with_people(&["jane".to_string()]).contains(&jane_photo),
+            "photo_people says: {:?}", store.photo_people());
+        assert!(store.paths_with_people(&["JANE DOE".to_string()]).contains(&jane_photo));
+        assert!(!store.paths_with_people(&["jane".to_string()]).contains(&other_photo),
+            "the unconfirmed photo is not Jane's");
+        assert!(store.paths_with_people(&["Nobody".to_string()]).is_empty());
+        assert!(store.paths_with_people(&[]).is_empty(), "no names asked = no paths");
+        let _ = std::fs::remove_file(&jane_photo);
+        let _ = std::fs::remove_file(&other_photo);
         let _ = std::fs::remove_file(&db);
     }
 

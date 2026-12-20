@@ -940,6 +940,116 @@ impl PhotoCache {
             .collect()
     }
 
+    /// Query the database itself for photos matching the
+    /// structured parts of a [`crate::search::SearchFilter`]:
+    /// dates, sizes, dimensions, extensions, place names, GPS
+    /// box/radius prefilter, quality scores and description
+    /// presence all become SQL `WHERE` clauses here, so a caller
+    /// (the CLI/MCP search that CoraCortex drives) asks the
+    /// stored rows instead of re-reading every file. The full
+    /// filter — plain search words, exact radius, people, folder
+    /// scope — is then applied in Rust by the caller via
+    /// `SearchRecord::from_cached`, which is the single matcher
+    /// every interface shares. Returns rows in no particular
+    /// order; callers sort with `search::compare_records`.
+    pub fn query_photos(&self, filter: &crate::search::SearchFilter) -> Result<Vec<CachedPhoto>, String> {
+        let mut clauses: Vec<String> = Vec::new();
+        // Bound `rusqlite::types::Value`s, pushed in clause order.
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        macro_rules! push_clause {
+            ($clause:expr, $v:expr) => {{
+                clauses.push(($clause).to_string());
+                values.push($v);
+            }};
+        }
+        if !filter.extensions.is_empty() {
+            let mut ors = Vec::new();
+            for ext in &filter.extensions {
+                let ext = ext.trim().trim_start_matches('.').to_lowercase();
+                if ext.is_empty() || !ext.chars().all(|c| c.is_ascii_alphanumeric()) { continue; }
+                ors.push("LOWER(filename) LIKE ?".to_string());
+                values.push(rusqlite::types::Value::Text(format!("%.{}", ext)));
+            }
+            if !ors.is_empty() {
+                clauses.push(format!("({})", ors.join(" OR ")));
+            }
+        }
+        if let Some(v) = filter.taken_from { push_clause!("taken_secs > 0 AND taken_secs >= ?", v.into()); }
+        if let Some(v) = filter.taken_to {
+            if filter.taken_from.is_none() { clauses.push("taken_secs > 0".to_string()); }
+            push_clause!("taken_secs <= ?", v.into());
+        }
+        if let Some(v) = filter.modified_from { push_clause!("modified_secs >= ?", v.into()); }
+        if let Some(v) = filter.modified_to { push_clause!("modified_secs <= ?", v.into()); }
+        if let Some(v) = filter.min_size { push_clause!("file_size >= ?", v.into()); }
+        if let Some(v) = filter.max_size { push_clause!("file_size <= ?", v.into()); }
+        if let Some(v) = filter.min_width { push_clause!("width >= ?", v.into()); }
+        if let Some(v) = filter.max_width { push_clause!("width <= ?", v.into()); }
+        if let Some(v) = filter.min_height { push_clause!("height >= ?", v.into()); }
+        if let Some(v) = filter.max_height { push_clause!("height <= ?", v.into()); }
+        let like = |col: &str, want: &str, clauses: &mut Vec<String>, values: &mut Vec<rusqlite::types::Value>| {
+            let esc = want.trim().to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            clauses.push(format!("LOWER(COALESCE({},'')) LIKE ? ESCAPE '\\'", col));
+            values.push(rusqlite::types::Value::Text(format!("%{}%", esc)));
+        };
+        if let Some(w) = &filter.city { like("city", w, &mut clauses, &mut values); }
+        if let Some(w) = &filter.province { like("province", w, &mut clauses, &mut values); }
+        if let Some(w) = &filter.country { like("country", w, &mut clauses, &mut values); }
+        if let Some(w) = &filter.place {
+            let esc = w.trim().to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            clauses.push("(LOWER(COALESCE(city,'')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(province,'')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(country,'')) LIKE ? ESCAPE '\\')".to_string());
+            for _ in 0..3 { values.push(rusqlite::types::Value::Text(format!("%{}%", esc))); }
+        }
+        if filter.has_gps == Some(true) {
+            clauses.push("lat IS NOT NULL AND lon IS NOT NULL".to_string());
+        } else if filter.has_gps == Some(false) {
+            clauses.push("(lat IS NULL OR lon IS NULL)".to_string());
+        }
+        // GPS box, or an approximate box around a radius centre
+        // (the exact haversine test runs in Rust afterwards).
+        let (mut min_lat, mut min_lon, mut max_lat, mut max_lon) =
+            filter.bbox.unwrap_or((f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY));
+        if let (Some(cla), Some(clo), Some(radius)) = (filter.centre_lat, filter.centre_lon, filter.radius_km) {
+            let d_lat = radius / 111.32;
+            let cos = cla.to_radians().cos().abs().max(0.01);
+            let d_lon = radius / (111.32 * cos);
+            min_lat = min_lat.max(cla - d_lat);
+            max_lat = max_lat.min(cla + d_lat);
+            min_lon = min_lon.max(clo - d_lon);
+            max_lon = max_lon.min(clo + d_lon);
+        }
+        if min_lat.is_finite() || max_lat.is_finite() || min_lon.is_finite() || max_lon.is_finite() {
+            if min_lat.is_finite() { push_clause!("lat >= ?", min_lat.into()); }
+            if max_lat.is_finite() { push_clause!("lat <= ?", max_lat.into()); }
+            if min_lon.is_finite() { push_clause!("lon >= ?", min_lon.into()); }
+            if max_lon.is_finite() { push_clause!("lon <= ?", max_lon.into()); }
+        }
+        if let Some(v) = filter.blurry_min { push_clause!("blurry IS NOT NULL AND blurry >= ?", v.into()); }
+        if let Some(v) = filter.subjectless_min { push_clause!("subjectless IS NOT NULL AND subjectless >= ?", v.into()); }
+        match filter.has_description {
+            Some(true) => clauses.push("TRIM(COALESCE(description,'')) <> ''".to_string()),
+            Some(false) => clauses.push("TRIM(COALESCE(description,'')) = ''".to_string()),
+            None => {}
+        }
+        match filter.orientation.as_deref() {
+            Some("portrait") => clauses.push("height > width".to_string()),
+            Some("landscape") => clauses.push("width > height".to_string()),
+            Some("square") => clauses.push("width = height AND width > 0".to_string()),
+            _ => {}
+        }
+        let where_sql = if clauses.is_empty() { String::new() } else { format!(" WHERE {}", clauses.join(" AND ")) };
+        let sql = format!("SELECT {} FROM photos{}", Self::SELECT_COLS, where_sql);
+        let mut stmt = self.conn.prepare(&sql).map_err(|e| format!("search query: {e}"))?;
+        let refs: Vec<&dyn rusqlite::ToSql> = values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(refs.as_slice(), Self::row_to_cached)
+            .map_err(|e| format!("search query: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
     /// Compact the database file (SQLite VACUUM): reclaims the space
     /// of removed rows/thumbnails. Returns (bytes before, after).
     pub fn compact(&self) -> Result<(u64, u64), String> {

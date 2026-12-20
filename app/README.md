@@ -12,8 +12,12 @@ not placeholders:
   needs an internet connection; tiles are then cached. Drag to
   pan, scroll to zoom, and click a pin then press Enter to view
   that photo.
-- **Timeline** lays the same photos out in chronological order;
-  drag the slider or press Play to move through them.
+- **Timeline** is the time progression line: your selected and
+  basket photos in chronological order (oldest first) — even a
+  single selected photo narrows it to that photo. With nothing
+  selected and an empty basket it shows the whole folder instead,
+  and the heading says which it is. Drag the slider or press
+  Play to move through them.
 - Right-clicking a photo, a folder, or a basket picture in
   **Manage** offers **Copy As Path** (as in the big view): the
   full quoted path(s) go to the clipboard as plain text, ready
@@ -21,6 +25,99 @@ not placeholders:
 - In **Manage**, opening a different folder always starts at the
   top of that folder's list; reloading the same folder (after a
   rename, delete or edit) keeps your scroll place.
+
+## Searching and filtering — one filter everywhere
+
+The window's **Search** box, the **Filter** menu, the command
+line (`search`, and `list` with filters), the MCP
+`thundercraft_search_images` tool (and the `--control` window
+channel, which serves the same tools), and `batch` all take the
+**same filter**. What you can ask in one place you can ask in
+every place, with the same answers.
+
+**Words.** Plain words match file names and descriptions (every
+word must match). The existing quality words still work:
+`blurry`, `blurry:8`, `subjectless`, `subjectless:8`,
+`has-description`, and the skin-tone word `deep-skin`
+(brown-or-deep measured face tone; see Faces). Structured words
+narrow by everything else:
+
+| Word | Meaning |
+| --- | --- |
+| `ext:jpg,png` | file extension(s) |
+| `taken:2020` / `taken:2020-06` / `taken:2020-06-15` | taken in that year / month / day |
+| `taken:>=2020-01-01`, `taken:<2021` | operators `>= > <= < =` |
+| `taken:2020-01-01..2020-12-31` | explicit range (`..` spans; either side may be empty) |
+| `modified:2024-03` | modified (edited) in that period, same forms |
+| `before:2020-01-01` / `after:2020-01-01` | taken-date bounds |
+| `min-width:1920`, `width:>=1920`, `max-height:1000` | pixel dimensions |
+| `min-size:1MB`, `max-size:10MB`, `size:1MB..3MB` | file size (`KB` = 1024) |
+| `city:Toronto`, `province:Ontario`, `country:Canada`, `place:Toronto` | place names from the photo's own metadata |
+| `has-gps` / `no-gps` | GPS present / absent |
+| `near:43.65,-79.38` + `radius:10km` | within a radius of a point (`within:10km@43.65,-79.38` in one word) |
+| `person:Jane_Doe` | confirmed face name (`_` stands for a space) |
+| `orientation:portrait` / `landscape` / `square` | photo shape |
+
+Dates also accept `YYYY-MM-DDTHH:MM:SS` and Unix timestamps.
+Sort keys are `name`, `size`, `type`, `date` (modified),
+`taken`, `width`, `height`, `dimensions` and `location`
+(country → province → city → GPS), plus `--desc`. Results page
+with `limit`/`offset`; `total` always counts every match.
+
+**Structured parameters** mean the same thing without word
+syntax, and win over the words for the same condition:
+`query`, `extensions`, `taken_from`/`taken_to`,
+`modified_from`/`modified_to`, `min_size`/`max_size`,
+`min_width`/`max_width`, `min_height`/`max_height`, `city`,
+`province`, `country`, `place`, `lat`+`lon`+`radius_km`,
+`min_lat`/`max_lat`/`min_lon`/`max_lon`, `has_gps`, `people`,
+`blurry_min`, `subjectless_min`, `has_description`,
+`orientation`, `sort`, `descending`, `limit`, `offset` — on
+`search`, on `list`, on `batch` (only matching images are
+processed), and in the MCP schemas. Bad values (half a radius
+centre, an unparseable date) are refused with a message rather
+than silently ignored.
+
+### Command line: `search` (no MCP needed)
+
+```text
+thundercraft --cli search --query church --taken-from 2024 --json
+thundercraft --cli search --source folder --folder "C:\Photos" --min-width 1920 --has-gps --json
+thundercraft --cli search --lat 43.65 --lon -79.38 --radius-km 10 --limit 50 --json
+thundercraft --cli list "C:\Photos" --query "blurry:8" --sort taken --json
+```
+
+Two sources:
+
+- **Database (default)** — asks ThunderCraft's own indexed
+  photo database (`photo_cache.db` at its configured location,
+  or `--db <path>` / `THUNDERCRAFT_CACHE_DB`) with SQL. No
+  folder is needed: the whole indexed library is searched.
+  `--folder DIR` scopes the answer to that branch (`--recursive`
+  includes subfolders). Answers come from the stored rows —
+  sizes, dimensions, taken/modified dates, GPS, place names,
+  descriptions, quality scores, confirmed people — without
+  re-reading the photo files.
+- **Folder** (`--source folder --folder DIR`) — walks one
+  folder on disk and filters what is really there, for photos
+  that have never been indexed.
+
+This is the mode **CoraCortex** (or any other tool) drives
+through the CLI: call `thundercraft --cli search … --json`
+whenever it needs photos — MCP does not need to be running —
+and query ThunderCraft's database live instead of ingesting a
+copy of the metadata into its own database and keeping it in
+sync. Feed the returned `path`s straight back into the other
+commands/tools (`rotate`, `copy`, `batch`, …) as needed. A
+folder given as a bare positional scopes a database search to
+that branch; other bare words become the query:
+`thundercraft --cli search church taken:2020`.
+
+Through MCP the same operation is `thundercraft_search_images`
+(read-only). Through the window, type the same words in Search
+(or pick from the Filter menu: Has GPS, No description,
+Portrait/Landscape, Wide 1920px+, plus the quality and
+skin-tone entries) — and **Sort → Location** orders by place.
 
 ## Crop (in the big view)
 
@@ -67,6 +164,65 @@ other transforms it writes a new `*_cropped.*` file by default
 (add `--in-place` to replace the original, `--dry-run` to preview),
 and it works inside `run` chains and batch action files
 (`{"cmd":"crop","params":{"ratio":"16:9"}}`).
+
+## Smart Shrink to size (re-encode first, shrink only if needed)
+
+**Tools ▸ Smart Shrink to Target Size…** (also in the photo menus,
+the big view's menu, the bottom toolbar and the basket menu as
+**Smart Shrink Basket Pictures…**) brings oversized camera JPEGs
+under a size limit with the least damage:
+
+1. **Phase 1 — re-encode.** Each photo is re-saved at JPEG quality
+   85 and measured. If it fits the target, that is the result —
+   full resolution kept. If the re-save would be *larger* than the
+   original (already heavily compressed), the photo is left alone
+   and flagged for review.
+2. **Phase 2 — smart resize.** Still over? Dimensions step down
+   instead of quality dropping into the mud: **90%** steps, except
+   the first step is **80%** when the Phase-1 result is far over
+   the target (over ~1.6× it — 2.1 MB at the 1.3 MB default).
+   Every step re-encodes at quality 85 from the original pixels
+   (no generational loss) and stops as soon as the file fits.
+3. **Safety brake.** Still over after the maximum passes
+   (default 4) flags the photo for review and writes nothing —
+   a 24 MP photo is never silently turned into a thumbnail.
+
+Photos already within the target are left completely untouched,
+and non-JPEGs are skipped. Preserved EXIF/IPTC metadata travels
+with the result (and is counted in the measured size).
+
+The dialog works on the **selected images**, the **basket**, the
+photo in the **big view**, or **every photo in this folder**
+(tick **Recurse into subfolders** for subfolders), with:
+
+- **Output target file size** (MB; default 1.3 MB = 1024×1024 bytes)
+  and a **Tolerance** slider (default 2% over the target still
+  counts as fitting),
+- **Max reduction passes** slider (the safety brake),
+- **Keep original** — the original is renamed to
+  `stem-original.ext` beside the new file instead of being
+  replaced outright,
+- **Dry run** — shows the summary table and writes nothing:
+  Filename | Original Size | New Size | Original Dim. | New Dim. |
+  Action Taken (e.g. “Re-encoded (quality 85)”, “Resized 2× (90%
+  steps)”, “…needs review”). The same table stays after a real run.
+
+**Headless (CLI / MCP / run chains):**
+
+```text
+thundercraft --cli smart-resize C:\Photos --target-size 1.3MB --tolerance 2 --max-passes 4 --recursive --dry-run
+thundercraft --cli smart-resize a.jpg b.jpg --target-mb 1.2 --keep-original
+```
+
+`thundercraft_smart_resize_images` takes `target_mb` (default 1.3),
+`target_bytes` or `target_size`, `tolerance_percent` (2), `quality`
+(85), `max_passes` (4), `keep_original`, `recursive`, `out_dir`/`out`
+and `dry_run`. Unlike the other transforms it replaces the
+originals by default (that is the point of the process); pass
+`"in_place": false` to write `*_smart` copies instead. Each item
+reports `original_size_bytes`, `new_size_bytes`, the four
+dimensions, `action`/`action_code` and `needs_review`, and the
+result totals `written`, `already_fits` and `needs_review`.
 
 ## Straighten (in the big view)
 
@@ -234,7 +390,10 @@ file of its own — never read, hidden, or carried along:
 - Search finds the words: type any description word (`church`,
   `Snowbirds`, `KEEPER`) in the Search box, or the quality
   words `blurry`, `blurry:8`, `subjectless`, `subjectless:8`,
-  `has-description` (the Filter menu has them too).
+  `has-description` (the Filter menu has them too). The same
+  words — and the date/place/size/people words — work in the
+  CLI `search`/`list` and the MCP search tool; see
+  [Searching and filtering](#searching-and-filtering--one-filter-everywhere).
 - Copy, move, rename, duplicate, delete, resize and convert
   keep the sidecar with its photo (renamed to the new stem,
   deleted with it). In the batch rename two-phase swap the
@@ -425,6 +584,7 @@ Run `thundercraft --cli help` for the full list. The short version:
 
 ```text
 thundercraft --cli list "C:\Photos\Camera Roll" --json
+thundercraft --cli search --query church --taken-to 2024 --json
 thundercraft --cli info IMG_001.jpg
 thundercraft --cli rotate a.jpg b.jpg --degrees 90 --out-dir .\fixed
 thundercraft --cli flip a.jpg --axis horizontal
@@ -460,6 +620,13 @@ Notes:
   (pixels, fractions, `rect`, or `ratio`) and `straighten`
   (`angle`, or a line with `mode`) are batch/run actions too.
 - Add `--json` anywhere for machine-readable output.
+- `search` (and filters on `list`/`batch`) share the window's
+  Search language — see
+  [Searching and filtering](#searching-and-filtering--one-filter-everywhere).
+  The default database source answers from `photo_cache.db`
+  (override with `--db` or `THUNDERCRAFT_CACHE_DB`), which is
+  how CoraCortex queries live through the CLI without MCP
+  running and without ingesting a copy into its own database.
 
 ## MCP server
 
@@ -483,7 +650,7 @@ Windsurf, …) — use the full path to your `thundercraft.exe`:
 }
 ```
 
-Tools exposed: `thundercraft_list_folder`, `thundercraft_get_info`,
+Tools exposed: `thundercraft_list_folder`, `thundercraft_search_images`, `thundercraft_get_info`,
 `thundercraft_rotate_images`, `thundercraft_flip_images`,
 `thundercraft_resize_images`, `thundercraft_crop_images`,
 `thundercraft_straighten_images`, `thundercraft_convert_images`,
