@@ -277,6 +277,14 @@ enum ToolbarIcon {
     ChevronRight,
     ChevronDown,
     Refresh,
+    /// A tick: "correct / yes, this one".
+    CheckMark,
+    /// An eye with a slash: "ignore / stranger".
+    EyeOff,
+    /// Two opposing arrows: "someone else".
+    Swap,
+    /// A magnifier: "discover / look for unknowns".
+    Search,
 }
 
 /// Paint one small monochrome line icon centred at `c` in a box of
@@ -402,6 +410,39 @@ fn paint_toolbar_icon(painter: &egui::Painter, icon: ToolbarIcon, c: egui::Pos2,
         ToolbarIcon::Refresh => {
             // The familiar circular-arrow glyph (drawn, not a font box).
             painter.text(c, Align2::CENTER_CENTER, "↻", FontId::proportional(15.0), color);
+        }
+        ToolbarIcon::CheckMark => {
+            // A bold tick.
+            painter.add(egui::Shape::closed_line(
+                vec![at(-h * 0.75, 0.0), at(-h * 0.2, h * 0.6), at(h * 0.8, -h * 0.7)],
+                Stroke::new(2.0_f32, color),
+            ));
+        }
+        ToolbarIcon::EyeOff => {
+            // An eye with a diagonal slash through it.
+            let mut pts: Vec<egui::Pos2> = Vec::new();
+            for i in 0..=10 {
+                let a = std::f32::consts::PI * (1.0 - i as f32 / 10.0);
+                pts.push(egui::pos2(c.x + h * a.cos(), c.y - h * 0.58 * a.sin()));
+            }
+            for i in 1..10 {
+                let a = std::f32::consts::PI * (i as f32 / 10.0);
+                pts.push(egui::pos2(c.x + h * a.cos(), c.y + h * 0.58 * a.sin()));
+            }
+            painter.add(egui::Shape::closed_line(pts, stroke));
+            painter.line_segment([at(-h * 0.85, h * 0.85), at(h * 0.85, -h * 0.85)], Stroke::new(1.8_f32, color));
+        }
+        ToolbarIcon::Swap => {
+            // Two horizontal arrows pointing opposite ways.
+            painter.line_segment([at(-h * 0.8, -2.5), at(h * 0.55, -2.5)], stroke);
+            painter.add(egui::Shape::closed_line(vec![at(h * 0.25, -4.8), at(h * 0.85, -2.5), at(h * 0.25, -0.2)], stroke));
+            painter.line_segment([at(h * 0.8, 2.5), at(-h * 0.55, 2.5)], stroke);
+            painter.add(egui::Shape::closed_line(vec![at(-h * 0.25, 0.2), at(-h * 0.85, 2.5), at(-h * 0.25, 4.8)], stroke));
+        }
+        ToolbarIcon::Search => {
+            // A magnifier: lens circle plus a handle.
+            painter.circle_stroke(at(-1.5, -1.5), 4.6, stroke);
+            painter.line_segment([at(1.8, 1.8), at(h * 0.85, h * 0.85)], Stroke::new(2.0_f32, color));
         }
     }
 }
@@ -10379,6 +10420,19 @@ impl ImageApp {
 
     fn gallery(&mut self, ui: &mut egui::Ui) {
         self.breadcrumb_bar(ui);
+        // Person filter banner: arriving here via "Photos in
+        // Manage" from the People tab filters this folder to one
+        // person's photos. Say so (and offer the way back) right
+        // at the top, instead of the folder just looking emptier.
+        if let Some((_, filter_name)) = self.face_ui.person_filter.clone() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Showing only photos containing {filter_name}")).color(Color32::from_rgb(240, 180, 80)).size(12.5).strong());
+                if ui.button("Show all photos").clicked() {
+                    self.face_ui.person_filter = None;
+                    self.face_ui.filter_paths.clear();
+                }
+            });
+        }
         // Reserve the bottom strip's fixed height up front: the
         // grid area above gets everything else, in the flat grid,
         // the grouped view and an empty folder alike, so the
@@ -17261,6 +17315,18 @@ fn main() -> Result<(), eframe::Error> {
     // recognition settings window open, so the threshold sliders
     // and the era-combining explanation can be photographed.
     let mut start_faces_settings_demo = false;
+    // --faces-review-demo / --faces-review-else-demo land on a
+    // person's Review suggestions tab with the Stranger (ignore)
+    // resp. Someone-else commit mode showing, two faces ticked,
+    // so the three obvious commit modes can be photographed.
+    let mut start_faces_review_demo = false;
+    let mut start_faces_review_else_demo = false;
+    // --faces-discover-demo is the People demo in Discover mode:
+    // Known people hidden, only recurring unknowns shown.
+    let mut start_faces_discover_demo = false;
+    // --faces-ignored-demo is the big View with an ignored face
+    // selected (Unrecognised on), so its Unignore panel shows.
+    let mut start_faces_ignored_demo = false;
     let mut control_requested = false;
     let mut control_port: u16 = 8791;
     let mut i = 1;
@@ -17419,6 +17485,21 @@ fn main() -> Result<(), eframe::Error> {
             start_faces_demo = true;
             start_faces_settings_demo = true;
             initial_mode = Some(Mode::People);
+        } else if args[i] == "--faces-review-demo" {
+            start_faces_demo = true;
+            start_faces_review_demo = true;
+            initial_mode = Some(Mode::People);
+        } else if args[i] == "--faces-review-else-demo" {
+            start_faces_demo = true;
+            start_faces_review_else_demo = true;
+            initial_mode = Some(Mode::People);
+        } else if args[i] == "--faces-discover-demo" {
+            start_faces_demo = true;
+            start_faces_discover_demo = true;
+            initial_mode = Some(Mode::People);
+        } else if args[i] == "--faces-ignored-demo" {
+            start_faces_ignored_demo = true;
+            initial_mode = Some(Mode::View);
         } else if args[i] == "--descriptions-demo-nudges-off" {
             start_descriptions_demo = true;
             start_nudges_off = true;
@@ -17489,6 +17570,12 @@ fn main() -> Result<(), eframe::Error> {
             app.navigate_to(demo.clone());
             app.mode = Mode::People;
             app.face_demo_seed(&demo);
+            // Every faces demo starts from Known people (the
+            // shared demo database keeps the last demo's mode
+            // otherwise — --faces-discover-demo below turns it on).
+            if !start_faces_discover_demo {
+                app.face_set_discover(false);
+            }
             if start_faces_person_demo {
                 // Land on the Maya who actually holds faces (the
                 // real database may also contain empty namesakes),
@@ -17520,6 +17607,47 @@ fn main() -> Result<(), eframe::Error> {
                     app.face_ui.search = "Maya".to_string();
                     app.face_ui.sort_mode = 1; // most confirmed first
                 }
+            }
+            if start_faces_review_demo || start_faces_review_else_demo {
+                // Land on the demo person with the most pending
+                // suggestions, Review tab open, in Stranger resp.
+                // Someone-else mode with the first suggestions
+                // ticked, so the three commit modes and their
+                // explanation can be photographed.
+                let picked = app.face_ui.summaries.iter()
+                    .max_by_key(|s| (s.pending, s.confirmed))
+                    .map(|s| s.person.id);
+                if let Some(pid) = picked {
+                    app.face_ui.selected_person = Some(pid);
+                    // Pre-fill the edit fields and mark them as
+                    // loaded, so the detail view's first draw does
+                    // not reset the Review mode staged below.
+                    app.face_ui.edit_for = Some(pid);
+                    if let Some(s) = app.face_ui.summaries.iter().find(|s| s.person.id == pid) {
+                        app.face_ui.person_name_edit = s.person.name.clone();
+                        app.face_ui.person_birth_edit = faces::year_of_date_str(s.person.birth_date.as_deref());
+                        app.face_ui.person_from_edit = faces::year_of_date_str(s.person.active_from.as_deref());
+                        app.face_ui.person_to_edit = faces::year_of_date_str(s.person.active_to.as_deref());
+                    }
+                    app.face_ui.review_tab = true;
+                    app.face_ui.review_action = if start_faces_review_demo {
+                        faces::ReviewAction::Stranger
+                    } else {
+                        faces::ReviewAction::SomeoneElse
+                    };
+                    app.face_ui.review_target = app.face_ui.summaries.iter()
+                        .find(|s| s.person.id != pid)
+                        .map(|s| s.person.id);
+                    let first_ids: Vec<i64> = app.face_store.as_ref()
+                        .and_then(|sa| sa.lock().ok().map(|st| st.suggestions_for_person(pid).iter().take(2).map(|f| f.id).collect()))
+                        .unwrap_or_default();
+                    app.face_ui.review_picks = first_ids.into_iter().collect();
+                    app.face_ui.review_inited_for = Some(pid);
+                }
+            }
+            if start_faces_discover_demo {
+                app.face_set_discover(true);
+                app.face_ui.selected_person = None;
             }
         }
         if start_faces_picker_demo {
@@ -17573,6 +17701,34 @@ fn main() -> Result<(), eframe::Error> {
                 for id in recents.into_iter().rev() { app.face_ui.note_recent_person(id); }
             } else {
                 app.face_ui.name_entry = "ma".to_string();
+            }
+        }
+        if start_faces_ignored_demo {
+            // Big View, Faces on + Unrecognised on, with the demo
+            // portrait's face ignored and selected: its box is
+            // dotted grey ("Ignored") and the panel below the
+            // photo offers Unignore — the way back from a
+            // Stranger commit, in the original photo.
+            let demo = faces::stage_faces_demo();
+            app.navigate_to(demo.clone());
+            app.face_demo_seed(&demo);
+            app.set_faces_on(true);
+            app.face_ui.show_unrecognised = true;
+            if let Some(i) = app.photos.iter().position(|p| p.name.contains("maya_age8")) {
+                app.open_in_view(i);
+            } else if !app.photos.is_empty() {
+                app.open_in_view(0);
+            }
+            if let Some(path) = app.current_photo().and_then(|i| app.photos.get(i)).map(|p| p.path.clone()) {
+                let ignored_id = app.face_store.as_ref().and_then(|sa| sa.lock().ok().and_then(|st| {
+                    let first = st.faces_for_image_path(&path).into_iter().next()?;
+                    let _ = st.ignore_face(first.id);
+                    Some(first.id)
+                }));
+                if let Some(fid) = ignored_id {
+                    app.face_ui.selected_face = Some(fid);
+                }
+                app.face_refresh();
             }
         }
         if start_settings_demo {

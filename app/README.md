@@ -440,9 +440,20 @@ a person's page — each lands at the top of the list.
 - **Suggestions, never auto-confirmations.** Once a person has a
   few confirmed photos, matching proposes who is who across the
   archive. Strong matches appear in the viewer; the rest wait in
-  that person's **Review suggestions** tab, where you untick the
-  wrong ones and commit. Rejecting a suggestion teaches it
-  “never this person for this face”.
+  that person's **Review suggestions** tab. There, three obvious
+  filled tabs say what ticking a face means — **Correct** (confirm
+  as this person), **Stranger — ignore** (ignore the ticked faces
+  for *everyone*, so background strangers stop bouncing from
+  person to person as you review each one), or **Someone else**
+  (assign the ticked faces to a person you choose) — then Commit
+  acts only on the ticked faces. Unticked faces simply stay
+  suggested for this person, here and if you switch away and come
+  back. An ignored stranger is hidden by default, but turn
+  **Unrecognised** on in its original photo's Faces bar to find it
+  again there: **Unignore (show again)** — or naming it — learns
+  it later, exactly the “company photo, learn a teammate months
+  later” case. (In the big View, rejecting a single suggestion
+  still teaches it “never this person for this face”.)
 - **Children growing up.** Photo dates sharpen matching (a 2014
   face is compared mostly with 2014 faces), a birth year helps
   more, and each person may have **eras** (Infant, Child, Teen…)
@@ -456,9 +467,17 @@ a person's page — each lands at the top of the list.
   with the era you file it under, you'll be asked whether to fix
   the photo date instead. The coverage timeline on a person's
   page shows which years still need a few labels.
-- **Discover mode** groups recurring unnamed faces (“Who are
-  these?”) so a new family member can be named across dozens of
-  photos at once. Known-people mode (the default) hides unknowns.
+- **Modes you can see at a glance.** The People page's
+  **Known people / Discover unknowns** and a person's **Gallery /
+  Review suggestions** are filled icon tabs like Manage/View/Map
+  (the current one filled and underlined), and only one body
+  shows at a time: Discover hides Known people entirely while it
+  groups recurring unnamed faces (“Who are these?”) so a new
+  family member can be named across dozens of photos at once.
+  Clicking a known person's thumbnail opens their page (the Open
+  button does the same); **Photos in Manage** goes to the folder
+  view showing only that person's photos, with a banner there
+  naming the filter and a way to clear it.
 - **Your old hand-sorted folders** can be imported (Face
   settings → *Import people from folders*): each subfolder
   becomes a person and its crops become starting examples.

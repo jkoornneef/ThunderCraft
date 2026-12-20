@@ -2465,6 +2465,30 @@ impl FaceStore {
         self.conn.execute("UPDATE faces SET status=?1,suggested_person_id=NULL,suggested_score=NULL WHERE id=?2", params![status, face_id]).map_err(|e| e.to_string())?;
         self.conn.execute("DELETE FROM face_suggestions WHERE face_id=?1", params![face_id]).map(|_| ()).map_err(|e| e.to_string())
     }
+    /// Ignore a face for *everyone* (the Review "Stranger" commit):
+    /// it keeps its box and fingerprint, but matching never
+    /// suggests it for any person again and clustering leaves it
+    /// alone, so it cannot bounce from person to person. It is
+    /// hidden by default; in its original photo it reappears
+    /// behind "Unrecognised" (see `face_visible_list`), where it
+    /// can be unignored or learned — e.g. a company-photo face
+    /// ignored as a stranger who later joins the team.
+    pub fn ignore_face(&self, face_id: i64) -> Result<(), String> {
+        self.set_face_status(face_id, "ignored")
+    }
+    /// Undo an ignore: the face goes back to plain unassigned, so
+    /// the next matching run may suggest it again (and it can be
+    /// named straight away in the photo). Only a face that is
+    /// currently ignored is touched.
+    pub fn unignore_face(&self, face_id: i64) -> Result<(), String> {
+        self.conn.execute("UPDATE faces SET status='unassigned',suggested_person_id=NULL,suggested_score=NULL WHERE id=?1 AND status='ignored'", params![face_id]).map(|_| ()).map_err(|e| e.to_string())
+    }
+    pub fn ignored_count(&self) -> i64 {
+        self.conn.query_row("SELECT COUNT(*) FROM faces WHERE status='ignored'", [], |r| r.get(0)).unwrap_or(0)
+    }
+    pub fn ignored_faces_for_image(&self, path: &Path) -> Vec<Face> {
+        self.query_faces("i.path=?1 AND f.status='ignored'", &[&path.to_string_lossy().to_string()]).unwrap_or_default()
+    }
     pub fn set_face_quality(&self, face_id: i64, quality: f64) -> Result<(), String> {
         self.conn.execute("UPDATE faces SET quality=?1 WHERE id=?2", params![quality, face_id]).map(|_| ()).map_err(|e| e.to_string())
     }
@@ -3293,6 +3317,21 @@ pub enum ConfirmOutcome {
     Failed,
 }
 
+/// What ticking a face in Review suggestions means right now.
+/// Shown as three obvious filled tabs above the grid, so the
+/// person always knows what Commit will do with the ticked
+/// faces: confirm them as this person, ignore them as strangers
+/// (for everyone, so they stop bouncing to the next person), or
+/// assign them to someone else. Only ticked faces are ever
+/// committed — unticked faces stay suggested for this person.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ReviewAction {
+    #[default]
+    Correct,
+    Stranger,
+    SomeoneElse,
+}
+
 pub struct FaceUiState {
     pub db_path: PathBuf,
     pub summaries: Vec<PersonSummary>,
@@ -3315,6 +3354,12 @@ pub struct FaceUiState {
     pub review_sort_date: bool,
     pub review_picks: HashSet<i64>,
     pub review_inited_for: Option<i64>,
+    /// What the ticked Review faces will become on Commit
+    /// (Correct / Stranger / SomeoneElse); see `ReviewAction`.
+    pub review_action: ReviewAction,
+    /// For the SomeoneElse commit: the person ticked faces are
+    /// assigned to instead of the person whose page is open.
+    pub review_target: Option<i64>,
     pub show_add_person: bool,
     pub new_name: String,
     pub new_birth: String,
@@ -3369,6 +3414,7 @@ impl FaceUiState {
             filter_paths: HashSet::new(), person_filter: None, selected_person: None, people_scroll_seen: None, edit_for: None,
             review_tab: false, era_filter: None, search: String::new(), sort_mode: 0,
             review_sort_date: false, review_picks: HashSet::new(), review_inited_for: None,
+            review_action: ReviewAction::Correct, review_target: None,
             show_add_person: false, new_name: String::new(), new_birth: String::new(),
             new_active_from: String::new(), new_active_to: String::new(),
             faces_on: false, picker_dismissed: false, show_unrecognised: false, add_face_mode: false, add_drag_start: None,
@@ -3393,10 +3439,33 @@ impl FaceUiState {
         self.edit_for = Some(person_id);
         self.review_picks.clear();
         self.review_inited_for = None;
+        self.review_action = ReviewAction::Correct;
+        self.review_target = None;
         self.proposed_eras.clear();
         self.era_filter = None;
         self.delete_person_confirm_for = None;
         self.merge_target = None;
+    }
+    /// The tick selection a Review mode starts with: Correct
+    /// starts with every suggestion ticked (the long-standing
+    /// behaviour — untick the wrong ones); Stranger and
+    /// SomeoneElse start with nothing ticked, so ignoring a face
+    /// for everyone, or handing it to another person, is always
+    /// a deliberate tick, never a leftover from another mode.
+    /// "Select all" / "Select none" then work as before in
+    /// whichever mode is showing.
+    pub fn review_starting_picks(action: ReviewAction, suggestion_ids: &[i64]) -> HashSet<i64> {
+        match action {
+            ReviewAction::Correct => suggestion_ids.iter().copied().collect(),
+            ReviewAction::Stranger | ReviewAction::SomeoneElse => HashSet::new(),
+        }
+    }
+    /// Switch the Review commit mode and start that mode's tick
+    /// selection fresh (see `review_starting_picks`), so ticks
+    /// meant for one job can never be committed as another.
+    pub fn set_review_action(&mut self, action: ReviewAction, suggestion_ids: &[i64]) {
+        self.review_action = action;
+        self.review_picks = Self::review_starting_picks(action, suggestion_ids);
     }
     /// Close the selected-face panel (the strip at the bottom of
     /// the photo) without changing anything about the face: no
@@ -3986,7 +4055,10 @@ impl crate::ImageApp {
     }
     /// Faces the viewer overlay shows for a photo (design 10/11.1):
     /// confirmed and high-confidence suggestions; unknown faces
-    /// only behind "show unrecognised".
+    /// only behind "show unrecognised". Ignored faces appear
+    /// there too (behind the same switch) — that is the way back:
+    /// find the ignored face in its original photo, click it,
+    /// and Unignore it (or name it) in the panel below.
     pub fn face_visible_list(&self, path: &Path) -> Vec<Face> {
         let Some(store_arc) = &self.face_store else { return Vec::new() };
         let Ok(store) = store_arc.lock() else { return Vec::new() };
@@ -4000,6 +4072,7 @@ impl crate::ImageApp {
                     high || self.face_ui.show_unrecognised
                 }
                 "unassigned" => self.face_ui.show_unrecognised,
+                "ignored" => self.face_ui.show_unrecognised,
                 _ => false,
             };
             if show { out.push(f); }
@@ -4077,13 +4150,26 @@ impl crate::ImageApp {
 
 // ---------------- People page (design 11.2–11.6) ----------------
 
+/// One obvious mode switch in the People pages: a filled,
+/// underlined icon tab while it is the current mode (the same
+/// look as the Manage / View / Map / Timeline / People tabs at
+/// the top of the window) and plain while it is not — so modes
+/// like Known people vs Discover unknowns, or Gallery vs Review
+/// suggestions, read as switches at a glance instead of looking
+/// like ordinary labels. Returns true when clicked.
+fn people_mode_chip(ui: &mut egui::Ui, selected: bool, icon: crate::ToolbarIcon, label: &str, hover: &str) -> egui::Response {
+    crate::flat_toolbar_chip(ui, Some(icon), Some(label), selected, true, 0.0, 30.0, 13.0, true, true, crate::TAB_SEL, false)
+        .on_hover_text(hover)
+}
+
 fn face_initials(name: &str) -> String {
     name.split_whitespace().take(2).map(|w| w.chars().next().unwrap_or('?')).collect::<String>().to_uppercase()
 }
 
 impl crate::ImageApp {
-    fn paint_face_tile(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, face: &Face, w: f32, h: f32) {
-        let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(w, h), egui::Sense::hover());
+    fn paint_face_tile(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, face: &Face, w: f32, h: f32, clickable: bool) -> bool {
+        let sense = if clickable { egui::Sense::click() } else { egui::Sense::hover() };
+        let (rect, resp) = ui.allocate_exact_size(egui::Vec2::new(w, h), sense);
         let tex = self.face_texture(ctx, face);
         match &tex {
             Some(t) => crate::paint_fitted_thumbnail(ui, t, rect, crate::CELL_BG),
@@ -4092,6 +4178,10 @@ impl crate::ImageApp {
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "face", egui::FontId::proportional(12.0), crate::MUTED);
             }
         }
+        if clickable && resp.hovered() {
+            resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        clickable && resp.clicked()
     }
 
     /// Go to People the way clicking the People tab does: always
@@ -4138,10 +4228,12 @@ impl crate::ImageApp {
                 ui.heading(egui::RichText::new("People").color(crate::TXT).size(18.0));
             }
             if settings.enabled {
-                let (np, nc, npend, nunk, nimg) = self.face_store.as_ref()
-                    .and_then(|s| s.lock().ok().map(|g| { let st = g.stats(); (st.0, st.1, st.2, st.3, st.4) }))
-                    .unwrap_or((0, 0, 0, 0, 0));
-                ui.label(egui::RichText::new(format!("{np} people · {nc} confirmed · {npend} to review · {nunk} unknown stored · {nimg} photos indexed")).color(crate::MUTED).size(12.0));
+                let (np, nc, npend, nunk, nimg, nign) = self.face_store.as_ref()
+                    .and_then(|s| s.lock().ok().map(|g| { let st = g.stats(); (st.0, st.1, st.2, st.3, st.4, g.ignored_count()) }))
+                    .unwrap_or((0, 0, 0, 0, 0, 0));
+                let mut stats_line = format!("{np} people · {nc} confirmed · {npend} to review · {nunk} unknown stored · {nimg} photos indexed");
+                if nign > 0 { stats_line.push_str(&format!(" · {nign} ignored")); }
+                ui.label(egui::RichText::new(stats_line).color(crate::MUTED).size(12.0));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(egui::RichText::new("Face settings…").color(crate::TXT)).clicked() { self.face_ui.show_settings = true; }
@@ -4191,16 +4283,26 @@ impl crate::ImageApp {
                 }
             });
         }
-        // Mode segmented control (known-people vs discover, section 10).
+        // Mode switches (section 10): obvious filled icon tabs,
+        // like Manage/View/Map at the top — the current one is
+        // filled and underlined, the other plain. Only ONE of the
+        // two bodies below is drawn (see the scroll area): while
+        // Discovering, Known people is hidden entirely instead of
+        // still filling the page above the groups.
         ui.horizontal(|ui| {
-            if ui.selectable_label(!settings.discover, "Known people").clicked() {
+            ui.label(egui::RichText::new("Show:").color(crate::MUTED).size(12.0));
+            if people_mode_chip(ui, !settings.discover, crate::ToolbarIcon::People, "Known people", "Show the people you have named. Click a person's thumbnail (or Open) to open their page.").clicked() {
                 self.face_set_discover(false);
             }
-            if ui.selectable_label(settings.discover, "Discover unknowns").clicked() {
+            if people_mode_chip(ui, settings.discover, crate::ToolbarIcon::Search, "Discover unknowns", "Show only groups of still-unnamed faces that keep recurring, so you can name them in bulk. Known people are hidden while this is on.").clicked() {
                 self.face_set_discover(true);
             }
-            ui.label(egui::RichText::new("Known-people is the calm default; Discover groups recurring strangers so you can name them in bulk.").color(crate::MUTED).size(11.5));
         });
+        ui.label(egui::RichText::new(if settings.discover {
+            "Discovering unknowns: Known people are hidden below — only recurring unnamed faces are shown, so you can name (or ignore) a whole group at once."
+        } else {
+            "Known people: everyone you have named. Click a thumbnail to open that person."
+        }).color(crate::MUTED).size(11.5));
         if self.face_ui.show_add_person {
             self.face_add_person_form(ui);
         }
@@ -4210,16 +4312,18 @@ impl crate::ImageApp {
         people_sa.show(ui, |ui| {
             if let Some(pid) = self.face_ui.selected_person {
                 self.face_person_detail(ui, ctx, pid);
+            } else if settings.discover {
+                // Discovering hides Known people entirely (one
+                // mode at a time) — naming a group still opens
+                // that new person's page, above.
+                self.face_discover_section(ui, ctx);
             } else {
                 self.face_people_grid(ui, ctx);
-                if settings.discover {
-                    self.face_discover_section(ui, ctx);
-                }
             }
         });
         self.face_settings_window(ctx);
     }
-    fn face_set_discover(&mut self, on: bool) {
+    pub fn face_set_discover(&mut self, on: bool) {
         let Some(store_arc) = &self.face_store else { return };
         let Ok(store) = store_arc.lock() else { return };
         let mut s = store.settings();
@@ -4272,6 +4376,28 @@ impl crate::ImageApp {
         });
     }
 
+    /// "Photos in Manage": go to the folder view (Manage) with
+    /// the person filter on, so only photos containing this
+    /// person show. Manage carries a banner naming the filter
+    /// (and a way to clear it), so the jump is obvious. With no
+    /// indexed photos for the person there is nothing to filter
+    /// to — say so instead of landing on an unfiltered folder.
+    fn face_show_person_photos_in_manage(&mut self, person_id: i64, name: &str) -> bool {
+        let paths: HashSet<PathBuf> = self.face_store.as_ref()
+            .and_then(|sa| sa.lock().ok().map(|st| st.paths_for_person(person_id)))
+            .unwrap_or_default();
+        if paths.is_empty() {
+            self.face_ui.person_filter = None;
+            self.face_ui.filter_paths.clear();
+            self.set_status(format!("No indexed photos contain {name} yet — index the folder they are in first, then “Photos in Manage” will filter to them."));
+            return false;
+        }
+        self.face_ui.person_filter = Some((person_id, name.to_string()));
+        self.face_ui.filter_paths = paths;
+        self.mode = crate::Mode::Manage;
+        true
+    }
+
     fn face_people_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Search").color(crate::MUTED).size(12.0));
@@ -4311,13 +4437,16 @@ impl crate::ImageApp {
                         ui.set_width(160.0);
                         ui.group(|ui| {
                             ui.set_width(160.0);
+                            // The thumbnail itself opens the person
+                            // (same as the Open button below).
                             if let Some(rep) = &s.representative {
                                 let rep = rep.clone();
-                                self.paint_face_tile(ui, ctx, &rep, 148.0, 120.0);
+                                if self.paint_face_tile(ui, ctx, &rep, 148.0, 120.0, true) { open = true; }
                             } else {
-                                let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(148.0, 120.0), egui::Sense::hover());
+                                let (rect, resp) = ui.allocate_exact_size(egui::Vec2::new(148.0, 120.0), egui::Sense::click());
                                 ui.painter().rect_filled(rect, 3.0, crate::CELL_BG);
                                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, face_initials(&s.person.name), egui::FontId::proportional(28.0), crate::MUTED);
+                                if resp.clicked() { open = true; }
                             }
                             ui.label(egui::RichText::new(&s.person.name).color(crate::TXT).size(13.0).strong());
                             let mut line = format!("{} confirmed", s.confirmed);
@@ -4326,9 +4455,17 @@ impl crate::ImageApp {
                             if s.pending > 0 {
                                 ui.label(egui::RichText::new(format!("{} to review", s.pending)).color(AMBER_FACE).size(11.5).strong());
                             }
+                            // Open = this person's page (the
+                            // thumbnail above does the same).
+                            // "Photos in Manage" says where it goes:
+                            // the folder view filtered to this
+                            // person's photos — Manage shows a
+                            // filter banner naming the person, so
+                            // the jump is never a mystery.
                             ui.horizontal(|ui| {
-                                if ui.button(egui::RichText::new("Open").color(crate::TXT).size(11.5)).clicked() { open = true; }
-                                if ui.button(egui::RichText::new("Photos").color(crate::TXT).size(11.5)).clicked() { show_photos = true; }
+                                if ui.button(egui::RichText::new("Open").color(crate::TXT).size(11.5))
+                                    .on_hover_text(format!("Open {}'s page — same as clicking their thumbnail.", s.person.name))
+                                    .clicked() { open = true; }
                                 // Remove right in the list, so a
                                 // duplicate entry (the second Darlene
                                 // with 0 faces, a stray demo person)
@@ -4341,6 +4478,9 @@ impl crate::ImageApp {
                                     self.face_ui.delete_person_confirm_for = Some(s.person.id);
                                 }
                             });
+                            if ui.button(egui::RichText::new("Photos in Manage").color(crate::TXT).size(11.5))
+                                .on_hover_text(format!("Go to Manage (the folder view) showing only photos containing {}. Manage shows a filter banner you can clear to see everything again.", s.person.name))
+                                .clicked() { show_photos = true; }
                             if self.face_ui.delete_person_confirm_for == Some(s.person.id) {
                                 ui.label(egui::RichText::new(format!("Remove {}?", s.person.name)).color(crate::TXT).size(11.5).strong());
                                 if s.confirmed > 0 {
@@ -4363,11 +4503,7 @@ impl crate::ImageApp {
                         self.face_ui.edit_for = None;
                     }
                     if show_photos {
-                        self.face_ui.person_filter = Some((s.person.id, s.person.name.clone()));
-                        if let Some(store_arc) = &self.face_store {
-                            if let Ok(store) = store_arc.lock() { self.face_ui.filter_paths = store.paths_for_person(s.person.id); }
-                        }
-                        self.mode = crate::Mode::Manage;
+                        self.face_show_person_photos_in_manage(s.person.id, &s.person.name.clone());
                     }
                     if delete_erase {
                         self.face_delete_person(s.person.id, true);
@@ -4417,11 +4553,12 @@ impl crate::ImageApp {
                     self.set_status(format!("Renamed to {name}."));
                 }
             }
-            if ui.button(egui::RichText::new("Show photos").color(crate::TXT)).clicked() {
-                self.face_ui.person_filter = Some((person.id, person.name.clone()));
-                self.face_ui.filter_paths = self.face_store.as_ref().and_then(|sa| sa.lock().ok().map(|st| st.paths_for_person(person.id))).unwrap_or_default();
-                self.mode = crate::Mode::Manage;
-                back = true; // leave detail view below (mode change is enough; keep selection harmless)
+            if ui.button(egui::RichText::new("Photos in Manage").color(crate::TXT))
+                .on_hover_text(format!("Go to Manage (the folder view) showing only photos containing {}. Manage shows a filter banner you can clear to see everything again.", person.name))
+                .clicked() {
+                if self.face_show_person_photos_in_manage(person.id, &person.name.clone()) {
+                    back = true; // leave detail view below (mode change is enough; keep selection harmless)
+                }
             }
         });
         if back && self.mode == crate::Mode::People { self.face_ui.selected_person = None; }
@@ -4516,10 +4653,12 @@ impl crate::ImageApp {
         self.face_coverage_timeline(ui, &person, &coverage, &gallery);
         // Eras.
         self.face_eras_ui(ui, ctx, &person, &eras, &gallery);
-        // Tabs.
+        // Tabs: obvious filled icon switches (current one filled
+        // and underlined), like the window's Manage/View/Map tabs.
         ui.horizontal(|ui| {
-            if ui.selectable_label(!self.face_ui.review_tab, "Gallery").clicked() { self.face_ui.review_tab = false; }
-            if ui.selectable_label(self.face_ui.review_tab, format!("Review suggestions ({})", suggestions.len())).clicked() { self.face_ui.review_tab = true; }
+            ui.label(egui::RichText::new("Show:").color(crate::MUTED).size(12.0));
+            if people_mode_chip(ui, !self.face_ui.review_tab, crate::ToolbarIcon::Manage, "Gallery", "Confirmed faces of this person, earliest first.").clicked() { self.face_ui.review_tab = false; }
+            if people_mode_chip(ui, self.face_ui.review_tab, crate::ToolbarIcon::Faces, &format!("Review suggestions ({})", suggestions.len()), "Faces matching may have suggested for this person — tick, choose Correct / Stranger / Someone else, then Commit.").clicked() { self.face_ui.review_tab = true; }
         });
         if self.face_ui.review_tab {
             self.face_review_grid(ui, ctx, &person, &suggestions);
@@ -4581,10 +4720,10 @@ impl crate::ImageApp {
         // Chips.
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Eras (one person, soft boundaries):").color(crate::TXT).size(12.5));
-            if ui.selectable_label(self.face_ui.era_filter.is_none(), "All").clicked() { self.face_ui.era_filter = None; }
+            if people_mode_chip(ui, self.face_ui.era_filter.is_none(), crate::ToolbarIcon::Manage, "All", "Show confirmed faces from every era.").clicked() { self.face_ui.era_filter = None; }
             for e in eras {
                 let n = gallery.iter().filter(|f| f.era_id == Some(e.id)).count();
-                if ui.selectable_label(self.face_ui.era_filter == Some(e.id), format!("{} ({n})", e.label)).clicked() {
+                if people_mode_chip(ui, self.face_ui.era_filter == Some(e.id), crate::ToolbarIcon::People, &format!("{} ({n})", e.label), "Show confirmed faces from this era only.").clicked() {
                     self.face_ui.era_filter = Some(e.id);
                 }
             }
@@ -4698,7 +4837,7 @@ impl crate::ImageApp {
                     ui.vertical(|ui| {
                         ui.set_width(140.0);
                         let f = f.clone();
-                        self.paint_face_tile(ui, ctx, &f, 132.0, 108.0);
+                        if self.paint_face_tile(ui, ctx, &f, 132.0, 108.0, true) { jump_to = Some(f.clone()); }
                         let era_label = f.era_id.and_then(|eid| eras.iter().find(|e| e.id == eid)).map(|e| e.label.clone()).unwrap_or_default();
                         let mut meta = fmt_date_short(f.capture_secs);
                         if !era_label.is_empty() { meta.push_str(&format!(" · {era_label}")); }
@@ -4765,26 +4904,68 @@ impl crate::ImageApp {
     }
 
     fn face_review_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, person: &Person, suggestions_in: &[Face]) {
-        if self.face_ui.review_inited_for != Some(person.id) {
-            self.face_ui.review_picks = suggestions_in.iter().filter(|f| f.suggested_person_id == Some(person.id)).map(|f| f.id).collect();
-            self.face_ui.review_inited_for = Some(person.id);
-        }
         let mut suggestions: Vec<Face> = suggestions_in.to_vec();
         if self.face_ui.review_sort_date {
             suggestions.sort_by(|a, b| a.capture_secs.cmp(&b.capture_secs));
         } else {
             suggestions.sort_by(|a, b| b.suggested_score.partial_cmp(&a.suggested_score).unwrap_or(std::cmp::Ordering::Equal));
         }
+        let suggestion_ids: Vec<i64> = suggestions.iter().map(|f| f.id).collect();
+        if self.face_ui.review_inited_for != Some(person.id) {
+            self.face_ui.review_picks = FaceUiState::review_starting_picks(self.face_ui.review_action, &suggestion_ids);
+            self.face_ui.review_inited_for = Some(person.id);
+        }
+        // What ticking means right now — three obvious filled
+        // tabs. Commit (below) only ever acts on ticked faces:
+        //   Correct      -> confirm as this person
+        //   Stranger     -> ignore for EVERYONE, so the face
+        //                   stops bouncing to the next person
+        //                   (it can be found and unignored later
+        //                   in its original photo)
+        //   Someone else -> assign to a chosen other person
+        // Unticked faces simply stay suggested for this person,
+        // in this view and if you switch away and back.
+        let action = self.face_ui.review_action;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Ticked faces are:").color(crate::TXT).size(12.0).strong());
+            if people_mode_chip(ui, action == ReviewAction::Correct, crate::ToolbarIcon::CheckMark, &format!("Correct — is {}", crate::shorten(&person.name, 18)), "Commit ticked faces as this person.").clicked() {
+                self.face_ui.set_review_action(ReviewAction::Correct, &suggestion_ids);
+            }
+            if people_mode_chip(ui, action == ReviewAction::Stranger, crate::ToolbarIcon::EyeOff, "Stranger — ignore", "Commit ticked faces as ignored strangers: matching will never suggest them for any person again. You can find one again in its original photo (Faces on, Unrecognised) to unignore or learn it later.").clicked() {
+                self.face_ui.set_review_action(ReviewAction::Stranger, &suggestion_ids);
+            }
+            if people_mode_chip(ui, action == ReviewAction::SomeoneElse, crate::ToolbarIcon::Swap, "Someone else", "Commit ticked faces as a different person (chosen below).").clicked() {
+                self.face_ui.set_review_action(ReviewAction::SomeoneElse, &suggestion_ids);
+            }
+        });
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.face_ui.review_sort_date, egui::RichText::new("Work outward by date (oldest first)").color(crate::TXT).size(12.0));
             if ui.button(egui::RichText::new("Select all").color(crate::TXT).size(12.0)).clicked() {
-                self.face_ui.review_picks = suggestions.iter().map(|f| f.id).collect();
+                self.face_ui.review_picks = suggestion_ids.iter().copied().collect();
             }
             if ui.button(egui::RichText::new("Select none").color(crate::TXT).size(12.0)).clicked() {
                 self.face_ui.review_picks.clear();
             }
+            if action == ReviewAction::SomeoneElse {
+                ui.label(egui::RichText::new("Assign ticked faces to").color(crate::TXT).size(12.0));
+                let others: Vec<Person> = self.face_ui.summaries.iter().map(|s| s.person.clone()).filter(|p| p.id != person.id).collect();
+                let target_name = self.face_ui.review_target
+                    .and_then(|tid| others.iter().find(|p| p.id == tid))
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "choose who…".to_string());
+                egui::ComboBox::from_id_source("review_someone_else")
+                    .selected_text(target_name)
+                    .show_ui(ui, |ui| {
+                        for p in &others { ui.selectable_value(&mut self.face_ui.review_target, Some(p.id), p.name.clone()); }
+                    });
+            }
         });
-        ui.label(egui::RichText::new("Suggestions start ticked. Untick the wrong ones, then commit — unticked faces are recorded as “not this person”. Nothing here trains matching until you commit.").color(crate::MUTED).size(11.5));
+        let explanation = match action {
+            ReviewAction::Correct => format!("Tick the faces that really are {}. Suggestions start ticked — untick the wrong ones, then Commit. Unticked faces stay as suggestions for {} (they are not bounced to anyone else), and nothing trains matching until you commit.", person.name, person.name),
+            ReviewAction::Stranger => "Tick the faces of people you don't know and will probably never see again, then Commit: they are ignored for EVERYONE, so they will not reappear as suggestions for the next person. Nothing ticked means nothing ignored — use Select all / Select none to choose. An ignored face can be found again later in its original photo (big View, Faces on, Unrecognised) and unignored or learned there.".to_string(),
+            ReviewAction::SomeoneElse => format!("Tick faces that are somebody else, choose who below, then Commit to assign them there. Unticked faces stay as suggestions for {}.", person.name),
+        };
+        ui.label(egui::RichText::new(explanation).color(crate::MUTED).size(11.5));
         if suggestions.is_empty() {
             ui.label(egui::RichText::new("No suggestions for this person right now. Index more photos (or confirm a few more faces) and matching will propose more.").color(crate::MUTED).size(12.5));
             return;
@@ -4798,12 +4979,17 @@ impl crate::ImageApp {
                     ui.vertical(|ui| {
                         ui.set_width(140.0);
                         let f = f.clone();
-                        self.paint_face_tile(ui, ctx, &f, 132.0, 108.0);
+                        if self.paint_face_tile(ui, ctx, &f, 132.0, 108.0, true) { jump_to = Some(f.clone()); }
                         let score = f.suggested_score.unwrap_or(0.0);
                         ui.label(egui::RichText::new(format!("{score:.2} · {}", fmt_year(f.capture_secs))).color(crate::MUTED).size(10.5));
                         ui.label(egui::RichText::new(crate::shorten(&f.image_path.file_name().unwrap_or_default().to_string_lossy(), 22)).color(crate::MUTED).size(10.0));
                         let mut keep = self.face_ui.review_picks.contains(&f.id);
-                        if ui.checkbox(&mut keep, egui::RichText::new("Yes, this is me").color(crate::TXT).size(11.0)).changed() {
+                        let tick_label = match action {
+                            ReviewAction::Correct => "Correct",
+                            ReviewAction::Stranger => "Stranger",
+                            ReviewAction::SomeoneElse => "Someone else",
+                        };
+                        if ui.checkbox(&mut keep, egui::RichText::new(tick_label).color(crate::TXT).size(11.0)).changed() {
                             toggles.push((f.id, keep));
                         }
                         if ui.button(egui::RichText::new("Open photo").color(crate::TXT).size(11.0)).clicked() {
@@ -4817,27 +5003,77 @@ impl crate::ImageApp {
             if *keep { self.face_ui.review_picks.insert(*fid); } else { self.face_ui.review_picks.remove(fid); }
         }
         if let Some(f) = jump_to { self.face_jump_to(&f); return; }
+        // Commit acts ONLY on ticked faces, in the mode chosen
+        // above. Unticked faces are left exactly as they are —
+        // still suggested for this person here, and still there
+        // if you switch away and come back — instead of being
+        // recorded "not this person" and bouncing to the next
+        // person in line. The old per-person rejection is still
+        // available in the big View ("Reject (not this person)"
+        // on a single face).
+        let target_id = self.face_ui.review_target.filter(|tid| *tid != person.id);
+        let target_name = target_id
+            .and_then(|tid| self.face_ui.summaries.iter().find(|s| s.person.id == tid))
+            .map(|s| s.person.name.clone());
+        let commit_label = match action {
+            ReviewAction::Correct => format!("Commit ticked — confirm as {}", person.name),
+            ReviewAction::Stranger => "Commit ticked — ignore as strangers".to_string(),
+            ReviewAction::SomeoneElse => match &target_name {
+                Some(n) => format!("Commit ticked — assign to {n}"),
+                None => "Commit ticked — choose someone else first".to_string(),
+            },
+        };
         ui.horizontal(|ui| {
-            if ui.button(egui::RichText::new("Commit ticked faces").color(egui::Color32::WHITE)).clicked() {
+            if ui.button(egui::RichText::new(commit_label).color(egui::Color32::WHITE)).clicked() {
                 let picks: Vec<Face> = suggestions.iter().filter(|f| self.face_ui.review_picks.contains(&f.id)).cloned().collect();
-                let rejects: Vec<Face> = suggestions.iter().filter(|f| !self.face_ui.review_picks.contains(&f.id)).cloned().collect();
-                let mut done = 0usize;
-                let mut deferred = 0usize;
-                for f in &picks {
-                    if self.face_try_confirm(f.id, person.id, None) { deferred += 1; } else { done += 1; }
+                if picks.is_empty() {
+                    self.set_status("Nothing ticked — tick the faces this Commit should act on first (Select all ticks every suggestion here).".to_string());
+                    return;
                 }
-                if let Some(sa) = &self.face_store {
-                    if let Ok(st) = sa.lock() {
-                        for f in &rejects { let _ = st.reject_face_person(f.id, person.id); }
-                        let settings = st.settings();
-                        let _ = st.run_matching(&settings);
+                match action {
+                    ReviewAction::Stranger => {
+                        for f in &picks { self.face_push_undo(f.id, "ignore a stranger face"); }
+                        if let Some(sa) = &self.face_store {
+                            if let Ok(st) = sa.lock() {
+                                for f in &picks { let _ = st.ignore_face(f.id); }
+                                let settings = st.settings();
+                                let _ = st.run_matching(&settings);
+                            }
+                        }
+                        self.face_refresh();
+                        self.face_ui.review_inited_for = None;
+                        let remaining = suggestions.len() - picks.len();
+                        self.set_status(format!("Ignored {} face(s) for everyone — they will not bounce to another person. Find one again in its original photo (Faces on, Unrecognised) to unignore or learn it. {} suggestion(s) remain for {}.", picks.len(), remaining, person.name));
                     }
-                }
-                self.face_refresh();
-                self.face_ui.review_inited_for = None;
-                self.set_status(format!("Confirmed {done} face(s) for {} ({} unticked marked “not this person”)..", person.name, rejects.len()));
-                if deferred > 0 {
-                    self.set_status(format!("Confirmed {done}; {deferred} stopped at a date question — open the photo (Faces on) to fix the date or assign anyway."));
+                    ReviewAction::Correct | ReviewAction::SomeoneElse => {
+                        let (dest_id, dest_name) = match action {
+                            ReviewAction::Correct => (person.id, person.name.clone()),
+                            _ => match (target_id, &target_name) {
+                                (Some(tid), Some(n)) => (tid, n.clone()),
+                                _ => {
+                                    self.set_status("Choose who “someone else” is first (the list next to Select all), then Commit.".to_string());
+                                    return;
+                                }
+                            },
+                        };
+                        let mut done = 0usize;
+                        let mut deferred = 0usize;
+                        for f in &picks {
+                            match self.face_try_confirm_outcome(f.id, dest_id, None) {
+                                ConfirmOutcome::Confirmed => done += 1,
+                                ConfirmOutcome::DeferredMismatch => deferred += 1,
+                                ConfirmOutcome::Failed => {}
+                            }
+                        }
+                        self.face_refresh();
+                        self.face_ui.review_inited_for = None;
+                        let remaining = suggestions.len() - done;
+                        if deferred > 0 {
+                            self.set_status(format!("Assigned {done} face(s) to {dest_name}; {deferred} stopped at a date question — open the photo (Faces on) to fix the date or assign anyway. {} suggestion(s) remain for {}.", remaining, person.name));
+                        } else {
+                            self.set_status(format!("Assigned {done} face(s) to {dest_name}. {} suggestion(s) remain for {} — tick more here, or switch to Stranger / Someone else above.", remaining, person.name));
+                        }
+                    }
                 }
             }
         });
@@ -4870,7 +5106,7 @@ impl crate::ImageApp {
                 ui.horizontal(|ui| {
                     for f in members.iter().take(4) {
                         let f = f.clone();
-                        self.paint_face_tile(ui, ctx, &f, 72.0, 72.0);
+                        let _ = self.paint_face_tile(ui, ctx, &f, 72.0, 72.0, false);
                     }
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new(format!("{} faces in {} photos", cluster.size, cluster.image_count)).color(crate::TXT).size(13.0).strong());
@@ -4945,6 +5181,9 @@ impl crate::ImageApp {
         } else {
             format!("{total_count} face(s) in this photo")
         };
+        let ignored_count = self.face_store.as_ref()
+            .and_then(|sa| sa.lock().ok().map(|st| st.ignored_faces_for_image(&photo.path).len()))
+            .unwrap_or(0);
         let mut scan_photo = false;
         let mut scan_folder = false;
         let mut toggle_draw = false;
@@ -4983,13 +5222,16 @@ impl crate::ImageApp {
                     if ui.add(draw_btn).on_hover_text("Draw a rectangle around a face the scan missed, then name it.").clicked() {
                         toggle_draw = true;
                     }
-                    if ui.button(format!("{}Unrecognised", if unrec { "✓ " } else { "  " })).on_hover_text("Show faces that have not been named yet.").clicked() {
+                    if ui.button(format!("Unrecognised: {}", if unrec { "on" } else { "off" })).on_hover_text("Show faces that have not been named yet — including ignored faces, so you can click one and unignore or learn it later.").clicked() {
                         toggle_unrec = true;
                     }
                 });
                 if drawing {
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("Drag a rectangle around the missed face on the photo. Esc cancels.").color(AMBER_FACE).size(12.0));
+                } else if ignored_count > 0 && !unrec {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(format!("{ignored_count} ignored face(s) in this photo — turn Unrecognised on to find and unignore them.")).color(AMBER_FACE).size(12.0));
                 } else if total_count == 0 && !scanning {
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("Scan looks for faces automatically. Missed one? Draw a rect around it.").color(crate::MUTED).size(12.0));
@@ -5112,10 +5354,11 @@ impl crate::ImageApp {
                     let high = sc >= settings.t_high;
                     (format!("{name}{} {sc:.2}", if high { "" } else { "?" }), if high { AMBER_FACE } else { ORANGE_FACE })
                 }
+                "ignored" => ("Ignored".to_string(), crate::MUTED),
                 _ => ("Unknown".to_string(), crate::MUTED),
             };
             let selected = self.face_ui.selected_face == Some(f.id);
-            if f.status == "unassigned" {
+            if f.status == "unassigned" || f.status == "ignored" {
                 crate::paint_dotted_rect(&clip, fr, if selected { egui::Color32::WHITE } else { color });
             } else {
                 clip.rect_stroke(fr, 2.0, egui::Stroke::new(if selected { 2.5_f32 } else { 1.8_f32 }, color));
@@ -5168,6 +5411,7 @@ impl crate::ImageApp {
         let mut create_named = false;
         let mut remove_assign = false;
         let mut ignore = false;
+        let mut unignore = false;
         let mut not_face = false;
         let mut just_assign = false;
         let mut fix_and_assign = false;
@@ -5179,6 +5423,7 @@ impl crate::ImageApp {
                 let title = match face.status.as_str() {
                     "confirmed" => format!("Face: {}", face.person_id.and_then(|pid| self.face_ui.summaries.iter().find(|s| s.person.id == pid)).map(|s| s.person.name.clone()).unwrap_or_else(|| "?".into())),
                     "suggested" => format!("Suggested: {} ({:.2})", face.suggested_person_id.and_then(|pid| self.face_ui.summaries.iter().find(|s| s.person.id == pid)).map(|s| s.person.name.clone()).unwrap_or_else(|| "?".into()), face.suggested_score.unwrap_or(0.0)),
+                    "ignored" => "Ignored face".to_string(),
                     _ => "Unknown face".to_string(),
                 };
                 ui.horizontal(|ui| {
@@ -5202,6 +5447,9 @@ impl crate::ImageApp {
                         }
                     });
                 });
+                if face.status == "ignored" {
+                    ui.label(egui::RichText::new("Ignored as a stranger — suggested for nobody. Unignore it below, or name it here to learn it now.").color(AMBER_FACE).size(11.5));
+                }
                 if face.status == "suggested" {
                     ui.horizontal(|ui| {
                         if ui.button(egui::RichText::new("✓ Confirm suggestion").color(GREEN_FACE)).clicked() { confirm_suggestion = true; }
@@ -5254,7 +5502,13 @@ impl crate::ImageApp {
                 }
                 ui.horizontal(|ui| {
                     if face.status == "confirmed" && ui.button(egui::RichText::new("Remove assignment").color(crate::TXT).size(11.5)).clicked() { remove_assign = true; }
-                    if ui.button(egui::RichText::new("Ignore").color(crate::TXT).size(11.5)).clicked() { ignore = true; }
+                    if face.status == "ignored" {
+                        if ui.button(egui::RichText::new("Unignore (show again)").color(GREEN_FACE).size(11.5))
+                            .on_hover_text("This face becomes an ordinary unknown again: matching may suggest it, and you can name it below.")
+                            .clicked() { unignore = true; }
+                    } else if ui.button(egui::RichText::new("Ignore").color(crate::TXT).size(11.5))
+                        .on_hover_text("Ignore this face for everyone: never suggested again. Find it again in this photo behind Unrecognised to unignore it later.")
+                        .clicked() { ignore = true; }
                     if ui.button(egui::RichText::new("Not a face").color(crate::TXT).size(11.5)).clicked() { not_face = true; }
                     ui.label(egui::RichText::new("Tab cycles faces · Enter confirms · Esc / X closes").color(crate::MUTED).size(10.5));
                 });
@@ -5332,9 +5586,19 @@ impl crate::ImageApp {
         }
         if ignore {
             self.face_push_undo(face.id, "ignore a face");
-            if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.set_face_status(face.id, "ignored"); } }
+            if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.ignore_face(face.id); } }
             self.face_refresh();
-            self.set_status("Face ignored (hidden).".to_string());
+            self.set_status("Face ignored for everyone (hidden by default). Turn Unrecognised on in the Faces bar to find it again in this photo.".to_string());
+        }
+        if unignore {
+            self.face_push_undo(face.id, "unignore a face");
+            if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() {
+                let _ = st.unignore_face(face.id);
+                let settings = st.settings();
+                let _ = st.run_matching(&settings);
+            } }
+            self.face_refresh();
+            self.set_status("Unignored — this face can be suggested or named again. Matching re-ran.".to_string());
         }
         if not_face {
             self.face_push_undo(face.id, "mark not a face");
@@ -6289,6 +6553,101 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn ignored_stranger_face_never_bounces_and_unignore_restores_it() {
+        // The Review "Stranger" commit: a suggestion ticked as a
+        // stranger is ignored for EVERYONE. Re-running matching
+        // must not re-suggest it for the next person (the bounce
+        // the person reported), and unignoring it later — from
+        // its original photo — makes it suggestable again.
+        let db = tmp_db("ignore-stranger");
+        let store = FaceStore::open_at(db.clone()).unwrap();
+        let settings = FaceSettings { t_high: 0.6, t_low: 0.4, margin: 0.05, lambda: 0.0, ..Default::default() };
+        let alice = store.add_person("Alice", None).unwrap();
+        let bob = store.add_person("Bob", None).unwrap();
+        let basis = |idx: usize| { let mut v = vec![0f32; 128]; v[idx] = 1.0; v };
+        let dir = std::env::temp_dir().join(format!("thundercraft-faces-test-ignore-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut add_image = |name: &str| -> i64 {
+            let p = dir.join(name);
+            store.conn.execute("INSERT INTO images(path,content_hash) VALUES(?1,?2)",
+                params![p.to_string_lossy().to_string(), name]).unwrap();
+            store.conn.last_insert_rowid()
+        };
+        let mut add_face = |image_id: i64, emb: Vec<f32>, status: &str, person: Option<i64>, x: f64| -> i64 {
+            store.conn.execute("INSERT INTO faces(image_id,x,y,w,h,landmarks,det_score,quality,embedding,model_id,status,person_id,created_at) VALUES(?1,?2,0.2,0.2,0.2,'',0.9,1.0,?3,?4,?5,?6,1)",
+                params![image_id, x, FaceStore::emb_blob(&emb), MODEL_ID, status, person]).unwrap();
+            store.conn.last_insert_rowid()
+        };
+        let ga = add_image("alice.jpg");
+        add_face(ga, basis(0), "confirmed", Some(alice), 0.1);
+        let gb = add_image("bob.jpg");
+        add_face(gb, basis(1), "confirmed", Some(bob), 0.1);
+        // A stranger whose face is close to Alice (basis 0) — the
+        // kind of background face that used to bounce: rejected
+        // for Alice, Commit, then suggested for Bob, rejected,
+        // then suggested for the next person…
+        let gp = add_image("group.jpg");
+        let stranger = add_face(gp, basis(0), "unassigned", None, 0.1);
+        let group_path = dir.join("group.jpg");
+
+        store.run_matching(&settings).unwrap();
+        let f = store.face_by_id(stranger).unwrap().unwrap();
+        assert_eq!(f.status, "suggested");
+        assert_eq!(f.suggested_person_id, Some(alice));
+
+        // Commit as Stranger: ignored for everyone.
+        store.ignore_face(stranger).unwrap();
+        assert_eq!(store.ignored_count(), 1);
+        store.run_matching(&settings).unwrap();
+        store.run_matching(&settings).unwrap();
+        let f = store.face_by_id(stranger).unwrap().unwrap();
+        assert_eq!(f.status, "ignored", "an ignored stranger stays ignored across matching runs — no bounce to Bob");
+        assert_eq!(f.suggested_person_id, None);
+        assert!(store.suggestions_for_person(alice).iter().all(|s| s.id != stranger));
+        assert!(store.suggestions_for_person(bob).iter().all(|s| s.id != stranger));
+        assert_eq!(store.ignored_faces_for_image(&group_path).len(), 1, "findable again in its original photo");
+
+        // Unignore from the photo ("learn them now"): back to a
+        // plain unknown, and matching suggests it again.
+        store.unignore_face(stranger).unwrap();
+        let f = store.face_by_id(stranger).unwrap().unwrap();
+        assert_eq!(f.status, "unassigned");
+        store.run_matching(&settings).unwrap();
+        let f = store.face_by_id(stranger).unwrap().unwrap();
+        assert_eq!(f.status, "suggested");
+        assert_eq!(f.suggested_person_id, Some(alice), "after unignoring, the face is suggestable again");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
+    fn review_modes_start_with_safe_tick_selections() {
+        // Correct starts with every suggestion ticked (untick the
+        // wrong ones); Stranger / SomeoneElse start with nothing
+        // ticked, and switching modes resets the ticks — so a
+        // selection meant for one job can never be committed as
+        // another by accident.
+        let ids = vec![1, 2, 3];
+        assert_eq!(FaceUiState::review_starting_picks(ReviewAction::Correct, &ids), ids.iter().copied().collect::<HashSet<i64>>());
+        assert!(FaceUiState::review_starting_picks(ReviewAction::Stranger, &ids).is_empty());
+        assert!(FaceUiState::review_starting_picks(ReviewAction::SomeoneElse, &ids).is_empty());
+
+        let mut ui = FaceUiState::new(PathBuf::from("faces.db"));
+        ui.set_review_action(ReviewAction::Correct, &ids);
+        assert_eq!(ui.review_picks.len(), 3);
+        ui.review_picks.remove(&2);
+        ui.set_review_action(ReviewAction::Stranger, &ids);
+        assert_eq!(ui.review_action, ReviewAction::Stranger);
+        assert!(ui.review_picks.is_empty(), "switching to Stranger clears the Correct ticks");
+        ui.review_picks.insert(1);
+        ui.set_review_action(ReviewAction::SomeoneElse, &ids);
+        assert!(ui.review_picks.is_empty(), "switching to Someone else clears the Stranger ticks");
+        ui.set_review_action(ReviewAction::Correct, &ids);
+        assert_eq!(ui.review_picks.len(), 3, "back to Correct ticks every suggestion again");
     }
 
     #[test]
