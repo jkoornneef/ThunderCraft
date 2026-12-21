@@ -13459,10 +13459,9 @@ impl ImageApp {
             let mut close_maint = false;
             egui::Window::new("Cache Maintenance")
                 .collapsible(false)
-                .resizable(true)
                 .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
-                    ui.set_min_width(520.0);
+                    ui.set_min_width(760.0);
                     match &snapshot {
                         None => {
                             ui.label(RichText::new(format!(
