@@ -208,6 +208,10 @@ fn clamp_pan(pan: Vec2, viewport: Vec2, display: Vec2) -> Vec2 {
     )
 }
 
+fn manage_preview_height_for_drag(current: f32, drag_y: f32) -> f32 {
+    (current - drag_y).clamp(90.0, 420.0)
+}
+
 /// Paint a thumbnail at its correct ratio inside `space`: the whole box is
 /// first filled with `bg` (the empty area the photo does not cover), then
 /// the photo is centred in it at its own aspect ratio. (egui's
@@ -1997,7 +2001,7 @@ fn resize_target_size(spec: &ResizeSpec, ow: u32, oh: u32) -> Option<(u32, u32)>
             let (nw, nh) = fit_size(ow, oh, spec.pixel_width.max(1), spec.pixel_height.max(1), spec.fit_within, spec.preserve_aspect);
             // Resize: reduce only / enlarge only / either. The
             // geometric-mean scale says which way the picture goes.
-            let scale = (((nw as f64 / ow as f64) * (nh as f64 / oh as f64)).sqrt());
+            let scale = ((nw as f64 / ow as f64) * (nh as f64 / oh as f64)).sqrt();
             match spec.resize_kind {
                 0 if scale < 1.0 => return None, // enlarge only
                 1 if scale > 1.0 => return None, // reduce only
@@ -4932,6 +4936,8 @@ struct ImageApp {
     group_by: String,
     filter: String,
     ext_filter: String,
+    manage_preview_height: f32,
+    basket_panel_height: f32,
     cell_w: f32,
     status_msg: String,
     // view mode
@@ -5803,7 +5809,7 @@ impl ImageApp {
         control_snapshot: None,
             mode: if initial_file.is_some() { Mode::View } else { initial_mode.unwrap_or(Mode::Manage) },
             sort_by: SortKind::Name, sort_desc: false, group_by: "None".to_string(),
-            filter: String::new(), ext_filter: String::new(), cell_w: 215.0,
+            filter: String::new(), ext_filter: String::new(), cell_w: 215.0, manage_preview_height: 134.0, basket_panel_height: 188.0,
             status_msg: String::new(), view_zoom: None, view_zoom_mode: ZoomMode::FitImage,
             zoom_lock: false, pan_lock: false, view_effective_zoom: 0.0, view_wheel_acc: 0.0,
             view_pan: Vec2::ZERO,
@@ -8242,7 +8248,7 @@ impl ImageApp {
         let plan: Vec<(PathBuf, PathBuf)> = uniq.iter().map(|s| (s.clone(), convert_dest_for(s, &settings))).collect();
         // Converting a file onto itself (same folder, same format)
         // counts as a clash too: Ask must confirm the re-encode.
-        let conflicts = plan.iter().filter(|(s, d)| d.exists()).count();
+        let conflicts = plan.iter().filter(|(_s, d)| d.exists()).count();
         if overwrite == 0 && conflicts > 0 {
             self.convert_pending = Some((uniq, settings, conflicts));
             self.set_status(format!("{} destination file(s) already exist — choose Replace, Skip or Cancel", conflicts));
@@ -8422,7 +8428,7 @@ impl ImageApp {
     /// simply lands under the new name. Returns false —
     /// keeping the dialog open — for an unusable name.
     fn paste_conflict_rename_current(&mut self, new_name: &str) -> bool {
-        let Some(mut pending) = self.paste_conflict.clone() else { return false };
+        let Some(pending) = self.paste_conflict.clone() else { return false };
         let Some((i, _src, dst)) = pending.current() else { return false };
         let new_name = new_name.trim();
         let bad_chars = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
@@ -9046,7 +9052,7 @@ impl ImageApp {
                     self.set_view_description(!desc_on);
                 }
                 // center tabs
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |_ui| {
                     // spacer handled by allocate below
                 });
                 let avail = ui.available_width();
@@ -9328,8 +9334,9 @@ impl ImageApp {
 
     fn left_pane(&mut self, ctx: &Context) {
         if self.mode == Mode::View { return; }
-        egui::SidePanel::left("folders").exact_width(252.0).frame(egui::Frame::none().fill(PANEL_BG)).show(ctx, |ui| {
-            ui.set_width(252.0);
+        egui::SidePanel::left("folders").resizable(true).default_width(252.0).width_range(40.0..=500.0).frame(egui::Frame::none().fill(PANEL_BG)).show(ctx, |ui| {
+            let folder_width = ui.available_width();
+            ui.set_width(folder_width);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 for (label, active) in [("Folders", true), ("Catalog", false), ("Calendar", false)] {
@@ -9390,8 +9397,32 @@ impl ImageApp {
             let tree = build_rows(self);
             let any_exact = tree.iter().any(|r| r.path == self.folder);
             let mut nav: Option<PathBuf> = None;
-            egui::ScrollArea::vertical().id_source("tree_scroll").max_height(ui.available_height() - 185.0).show(ui, |ui| {
-                for row in &tree {
+
+            // Calculate the height available for the folder tree.
+            // The panel height at this point is ui.available_height() (after tab bar + separator).
+            // We must reserve space for the preview area that comes AFTER the tree:
+            //   separator (1px) + resize grip (6px) + preview header (18px + 8px spacing)
+            //   + preview content (manage_preview_height) + bottom padding (8px)
+            // Total preview reservation = manage_preview_height + 41px
+            let preview_reservation = self.manage_preview_height + 41.0;
+            let tree_max_height = (ui.available_height() - preview_reservation).max(120.0);
+
+            // Keep the tree scrollbars a few pixels inside the panel. Egui's
+            // resizable SidePanel resize band is at the right edge; placing
+            // the scrollbar thumb there makes it win pointer focus before
+            // the resize handle and prevents reliable folder-pane resizing.
+            // Retain a wider logical tree width than the viewport: at very
+            // narrow panel widths, the both-axis ScrollArea exposes horizontal
+            // scrolling instead of clipping folder names or blocking resizing.
+            let tree_viewport_width = (ui.available_width() - 10.0).max(30.0);
+            let tree_content_width = 252.0f32;
+            egui::ScrollArea::both()
+                .id_source("tree_scroll")
+                .max_height(tree_max_height)
+                .max_width(tree_viewport_width)
+                .show(ui, |ui| {
+                    ui.set_min_width(tree_content_width);
+                    for row in &tree {
                     let path = row.path.clone();
                     let label = row.label.clone();
                     let is_libraries = label == "Libraries";
@@ -9543,9 +9574,38 @@ impl ImageApp {
                 // tree root above instead.)
             });
             ui.separator();
+            // Drag this grip to resize the Preview height. The preview top edge
+            // follows the pointer: dragging down moves the splitter down and
+            // makes the preview shorter.
+            let (handle_rect, handle_resp) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), 6.0),
+                Sense::drag(),
+            );
+            if handle_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
+            if handle_resp.dragged() {
+                self.manage_preview_height = manage_preview_height_for_drag(
+                    self.manage_preview_height,
+                    handle_resp.drag_delta().y,
+                );
+            }
+            let painter = ui.painter();
+            painter.rect_filled(handle_rect, 0.0, Color32::from_rgb(45, 45, 45));
+            painter.line_segment(
+                [handle_rect.left_top(), handle_rect.right_top()],
+                Stroke::new(1.0_f32, LINE),
+            );
+            for dx in [-20.0, 0.0, 20.0] {
+                let c = handle_rect.center() + Vec2::new(dx, 0.0);
+                painter.circle_filled(c, 1.2, Color32::from_rgb(90, 90, 90));
+            }
             ui.horizontal(|ui| {
+                // Preview header — simplified per user feedback: just the label,
+                // no vertical resize grip (the "3 dots") and no close/pin icons.
+                // The folder view (gallery) now has its own horizontal scrollbar
+                // at the bottom when content is wider than the viewport.
                 ui.label(RichText::new("Preview").color(TXT).size(12.5).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(RichText::new("x  ⌖").color(MUTED)); });
             });
             // A folder selected by a single click previews its first photo
             // (or a yellow folder tile when it holds no images yet).
@@ -9557,7 +9617,7 @@ impl ImageApp {
                     Some(img) if first_img.is_some() => {
                         // Fixed preview box: photo at its own ratio, centred,
                         // with the empty remainder filled in the cell colour.
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(236.0, 134.0), Sense::hover());
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), self.manage_preview_height), Sense::hover());
                         if let Some(h) = self.thumbnails.texture(&img).cloned() {
                             paint_fitted_thumbnail(ui, &h, rect, CELL_BG);
                         } else {
@@ -9566,7 +9626,7 @@ impl ImageApp {
                         }
                     }
                     _ => {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(236.0, 134.0), Sense::hover());
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), self.manage_preview_height), Sense::hover());
                         let painter = ui.painter();
                         painter.rect_filled(rect.shrink(22.0).translate(Vec2::new(22.0, 14.0)), 3.0, YELLOW_BOT);
                         painter.rect_filled(rect.shrink(22.0).translate(Vec2::new(22.0, 14.0)).intersect(egui::Rect::from_min_max(rect.min + Vec2::new(22.0, 14.0), rect.min + Vec2::new(236.0, 52.0))), 2.0, YELLOW_TOP);
@@ -9581,8 +9641,8 @@ impl ImageApp {
                     // Give the description text under the picture
                     // room instead of running past the panel foot.
                     let has_desc = !p.description.trim().is_empty() || !self.visible_quality_badges(&p).is_empty();
-                    let preview_h = if has_desc { 104.0 } else { 134.0 };
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(236.0, preview_h), Sense::hover());
+                    let preview_h = if has_desc { (self.manage_preview_height - 30.0).max(90.0) } else { self.manage_preview_height };
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), preview_h), Sense::hover());
                     if let Some(h) = self.thumbnails.texture(&p.path).cloned() {
                         paint_fitted_thumbnail(ui, &h, rect, CELL_BG);
                     } else {
@@ -9625,8 +9685,28 @@ impl ImageApp {
     }
 
     fn bottom_bar(&mut self, ctx: &Context, show_basket: bool) {
-        egui::TopBottomPanel::bottom("bottombar").frame(egui::Frame::none().fill(PANEL_BG)).show(ctx, |ui| {
+        // Use a fixed-height panel controlled by basket_panel_height, with a drag handle at the top edge.
+        // This replaces the built-in resizable panel which had persistence issues.
+        let panel_height = self.basket_panel_height.clamp(32.0, 420.0);
+        egui::TopBottomPanel::bottom("bottombar").exact_height(panel_height).frame(egui::Frame::none().fill(PANEL_BG)).show(ctx, |ui| {
             if show_basket && self.basket_open {
+                // Drag handle at the top of the basket panel (drag UP = taller basket, drag DOWN = shorter)
+                let (handle_rect, handle_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::drag());
+                if handle_resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical); }
+                if handle_resp.dragged() {
+                    // Negative Y (drag up) = increase basket panel height
+                    self.basket_panel_height = (self.basket_panel_height - handle_resp.drag_delta().y).clamp(32.0, 420.0);
+                }
+                // Draw a subtle grip indicator on the handle
+                let painter = ui.painter();
+                painter.rect_filled(handle_rect, 0.0, Color32::from_rgb(45, 45, 45));
+                painter.line_segment([handle_rect.left_top(), handle_rect.right_top()], Stroke::new(1.0_f32, LINE));
+                for dx in [-20.0, 0.0, 20.0] {
+                    let c = handle_rect.center() + Vec2::new(dx, 0.0);
+                    painter.circle_filled(c, 1.2, Color32::from_rgb(90, 90, 90));
+                }
+                handle_resp.on_hover_text("Drag to resize the basket panel");
+
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
                     // As in the reference pictures the basket header is
@@ -9635,11 +9715,11 @@ impl ImageApp {
                     // right-click menu below).
                     // Just "Basket" in every state, as pictured: no
                     // count that appears at launch and changes as
-                    // pictures are added and removed.
+                    // pictures are added and removed. No close "×" button
+                    // per user feedback — basket is toggled via Ctrl+B.
                     let basket_label = ui.label(RichText::new("Basket").color(TXT).size(12.5));
                     basket_label.clone().on_hover_text("Image Basket — right-click a basket picture for Move, Copy, Rename and Convert");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(RichText::new("×").color(MUTED).size(13.0)).clicked() { self.basket_open = false; }
                         ui.menu_button(RichText::new("☰").color(MUTED).size(13.0), |ui| {
                             if ui.button("Add selection to Basket    Ctrl+B").clicked() { self.add_selected_to_basket(); ui.close_menu(); }
                             if ui.button("Remove selection from Basket    Alt+X").clicked() { self.remove_selected_from_basket(); ui.close_menu(); }
@@ -9653,7 +9733,8 @@ impl ImageApp {
                         });
                     });
                 });
-                egui::ScrollArea::horizontal().id_source("basket_scroll").max_height(144.0).show(ui, |ui| {
+                let basket_h = (ui.available_height() - 4.0).max(68.0);
+                egui::ScrollArea::horizontal().id_source("basket_scroll").max_height(basket_h).show(ui, |ui| {
                     // Fixed strip height in every state, at the
                     // pictured pane height (thumbnails at the top
                     // with blank space below them): empty at launch,
@@ -9661,7 +9742,7 @@ impl ImageApp {
                     // removing the last picture all occupy exactly
                     // the same pane, so it never grows or shrinks
                     // when pictures come and go.
-                    ui.set_min_height(144.0);
+                    ui.set_min_height(basket_h);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                         let basket = self.basket.clone();
                         for path in &basket {
@@ -10443,9 +10524,21 @@ impl ImageApp {
         let content_h = (ui.available_height() - toolbar_h).max(140.0);
         let folders = self.visible_folders();
         let indices = self.visible_indices();
-        let avail = ui.available_width().max(200.0);
-        let cols = ((avail / (self.cell_w + 6.0)).floor() as usize).clamp(1, 8);
-        let cell_w = (avail - (cols as f32 - 1.0) * 4.0 - 8.0) / cols as f32;
+        // Allow the gallery to shrink arbitrarily narrow so horizontal
+        // scrolling can take over when content is wider than the viewport.
+        // Use a minimum column width (self.cell_w) and calculate columns
+        // based on that, allowing total content width to exceed viewport.
+        let avail = ui.available_width();
+        let min_cell_w = self.cell_w.max(130.0);
+        let cols = ((avail / (min_cell_w + 6.0)).floor() as usize).clamp(1, 8);
+        // Actual cell width: if content fits, distribute evenly; otherwise use min_cell_w
+        // and allow horizontal scrolling.
+        let content_w = cols as f32 * min_cell_w + (cols as f32 - 1.0) * 4.0 + 8.0;
+        let cell_w = if content_w <= avail {
+            (avail - (cols as f32 - 1.0) * 4.0 - 8.0) / cols as f32
+        } else {
+            min_cell_w
+        };
         let thumb_h = cell_w * 0.66 + 30.0;
         // Measure this frame's thumbnail boxes for the loader: the
         // regular picture area in a tile (at least the 236x134 left
@@ -10499,19 +10592,22 @@ impl ImageApp {
         if items.is_empty() {
             // A wholly blank folder still gets the blank-space
             // right-click menu (Paste / New Folder).
-            let blank = self.gallery_blank_response(ui, avail, content_h);
+            let content_w = cols as f32 * cell_w + (cols as f32 - 1.0) * 4.0 + 8.0;
+            let blank = self.gallery_blank_response(ui, content_w.max(avail), content_h);
             let c = blank.rect.center();
             ui.painter().text(c - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "No images here yet.", FontId::proportional(15.0), MUTED);
             ui.painter().text(c + Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "Open a folder or drag in photos — or use File → Open Folder...", FontId::proportional(15.0), MUTED);
-            ui.allocate_space(Vec2::new(avail, content_h));
+            ui.allocate_space(Vec2::new(content_w.max(avail), content_h));
             self.gallery_bottom_toolbar(ui);
             return;
         }
         let rows = (items.len() + cols - 1) / cols;
         let scroll_h = content_h;
+        // Total content width for horizontal scrolling
+        let content_w = cols as f32 * cell_w + (cols as f32 - 1.0) * 4.0 + 8.0;
         // Blank space behind the grid (drawn first, tiles on top):
         // its right-click menu and its drop-into-this-folder role.
-        let blank = self.gallery_blank_response(ui, avail, scroll_h);
+        let blank = self.gallery_blank_response(ui, content_w.max(avail), scroll_h);
         // auto_shrink OFF: a short folder's grid keeps the full
         // reserved height (blank space inside the scroll area,
         // above the toolbar) instead of shrinking to its rows and
@@ -10519,7 +10615,12 @@ impl ImageApp {
         // A folder change starts at the top (the previous folder's
         // offset used to carry over); a same-folder reload keeps it.
         let scroll_reset = self.gallery_scroll_reset(false);
-        let mut gallery_sa = egui::ScrollArea::vertical().id_source("gallery_scroll").max_height(scroll_h).auto_shrink([false, false]);
+        // Use both horizontal and vertical scrolling so a narrow window
+        // gets a horizontal scrollbar at the bottom of the gallery.
+        let mut gallery_sa = egui::ScrollArea::both()
+            .id_source("gallery_scroll")
+            .max_height(scroll_h)
+            .auto_shrink([false, false]);
         if scroll_reset { gallery_sa = gallery_sa.vertical_scroll_offset(0.0); }
         gallery_sa.show_rows(ui, thumb_h + 4.0, rows, |ui, row_range| {
             for r in row_range {
@@ -11003,9 +11104,11 @@ impl ImageApp {
         // under its last group. A folder change starts at the top,
         // like the flat grid.
         let scroll_reset = self.gallery_scroll_reset(true);
-        let mut gallery_sa = egui::ScrollArea::vertical().id_source("gallery_grouped").max_height(max_h).auto_shrink([false, false]);
+        let content_w = cols as f32 * cell_w + (cols as f32 - 1.0) * 4.0 + 8.0;
+        let mut gallery_sa = egui::ScrollArea::both().id_source("gallery_grouped").max_height(max_h).auto_shrink([false, false]);
         if scroll_reset { gallery_sa = gallery_sa.vertical_scroll_offset(0.0); }
         gallery_sa.show(ui, |ui| {
+            ui.set_min_width(content_w);
             if !folders.is_empty() {
                 ui.label(RichText::new("Folders").color(TXT).strong());
                 let mut fs = folders.to_vec();
@@ -12000,6 +12103,12 @@ impl ImageApp {
         }
         if resp.double_clicked() && !drawing_face {
             self.view_press_since = None; self.view_hold_saved = None; self.view_hold_pan = Vec2::ZERO;
+            // Double-click in View opens the containing folder in Manage mode
+            if let Some(p) = self.photos.get(idx) {
+                if let Some(parent) = p.path.parent() {
+                    self.navigate_to(parent.to_path_buf());
+                }
+            }
             self.mode = Mode::Manage;
         }
         // Mouse wheel = next/previous photo (the person's rule), never
@@ -15827,7 +15936,17 @@ impl ImageApp {
                 Mode::View => {
                     if self.straighten.is_some() { self.straighten_apply(); }
                     else if self.crop.is_some() { self.crop_accept(); }
-                    else { self.mode = Mode::Manage; }
+                    else {
+                        // Enter in View opens the containing folder in Manage mode
+                        if let Some(i) = self.current_photo() {
+                            if let Some(p) = self.photos.get(i) {
+                                if let Some(parent) = p.path.parent() {
+                                    self.navigate_to(parent.to_path_buf());
+                                }
+                            }
+                        }
+                        self.mode = Mode::Manage;
+                    }
                 }
             }
         }
@@ -18077,6 +18196,14 @@ mod folder_selection_tests {
         assert_eq!(icon.width, 256);
         assert_eq!(icon.height, 256);
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn manage_preview_height_follows_drag_and_stays_bounded() {
+        assert_eq!(manage_preview_height_for_drag(134.0, 25.0), 109.0);
+        assert_eq!(manage_preview_height_for_drag(134.0, -200.0), 334.0);
+        assert_eq!(manage_preview_height_for_drag(400.0, 100.0), 300.0);
+        assert_eq!(manage_preview_height_for_drag(134.0, -500.0), 420.0);
     }
 
     fn temp_root(tag: &str) -> PathBuf {

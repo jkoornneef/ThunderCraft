@@ -2303,7 +2303,7 @@ pub fn tool_defs() -> Vec<Json> {
         ("dry_run", p_bool("Report the table row for each photo without changing any file (default false)")),
     ]);
     defs.push(tool("thundercraft_smart_resize_images", "Smart shrink JPEGs under a target file size: re-encode at quality 85 first; if still over, shrink dimensions in 90% steps (80% first when far over — over ~1.6x the target) until it fits (target + tolerance), flagging for review instead of writing when the re-encode would grow the file or max_passes (default 4) shrink steps are not enough. Already-fitting photos are left untouched; non-JPEGs are skipped. Replaces the originals by default (\"in_place\": false writes *_smart copies); \"keep_original\" renames each replaced original to <stem>-original.<ext>. Each item reports original/new size, dimensions and the action taken.", {
-        let mut v = sm.clone(); schema(v, &[])
+        let v = sm.clone(); schema(v, &[])
     }, false, false));
     let mut cv = common.clone();
     cv.push(("format", p_enum(&["png", "jpg", "jpeg", "bmp", "gif", "webp", "tiff"], "Output format")));

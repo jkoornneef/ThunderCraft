@@ -44,9 +44,9 @@
 //! folder search from the files on disk. Sorting and pagination
 //! live here too so every interface orders and pages identically.
 
-use chrono::{Datelike, Timelike};
+use chrono::Timelike;
 use std::cmp::Ordering;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The light record every search source boils down to.
 #[derive(Clone, Debug, Default)]

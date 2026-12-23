@@ -126,7 +126,7 @@ pub fn read_sidecar(image: &Path) -> Option<SidecarInfo> {
 /// Read and parse one specific sidecar file.
 pub fn read_sidecar_at(path: &Path) -> Option<SidecarInfo> {
     let mut buf = Vec::new();
-    let mut f = fs::File::open(path).ok()?;
+    let f = fs::File::open(path).ok()?;
     let _ = f.take(MAX_SIDECAR_BYTES).read_to_end(&mut buf);
     if buf.is_empty() {
         return None;
