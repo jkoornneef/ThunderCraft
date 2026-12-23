@@ -444,13 +444,7 @@ fn fmt_instant(secs: u64) -> Json {
 }
 
 fn image_dims(path: &Path) -> (u32, u32) {
-    let dims = image::ImageReader::open(path).ok()
-        .and_then(|r| r.into_dimensions().ok())
-        .unwrap_or((0, 0));
-    if dims != (0, 0) { return dims; }
-    crate::thumbnails::open_image(path)
-        .map(|img| (img.width(), img.height()))
-        .unwrap_or((0, 0))
+    crate::thumbnails::image_dimensions(path).unwrap_or((0, 0))
 }
 
 /// One file or folder described for `info` / `list` output.

@@ -38,6 +38,11 @@ OpenStreetMap view, and a time-progression timeline.
   children growing up with dated eras (Infant, Child, Teen…).
   Confirmed names can optionally be written back to XMP sidecars.
   See the [app README](app/README.md#face-recognition-people) for details.
+  ![Face recognition: named face rectangles in the big photo view](docs/images/facerec1.jpg)
+
+  The **People** page maintains the known-face database, including
+  names and their photos.
+  ![Face recognition: People list for maintaining known faces](docs/images/facerec2.jpg)
 - **Map view** — real OpenStreetMap tiles with clustered pins exactly
   where each photo's GPS was recorded (photos without GPS are
   approximated). Scope the map to your selection, your basket, or the
@@ -89,6 +94,10 @@ OpenStreetMap view, and a time-progression timeline.
 | Timeline — time progression | Crop — adjustable rectangle and ratio tools |
 | --- | --- |
 | ![Timeline view](docs/images/timeline.jpg) | ![Crop tool](docs/images/crop.jpg) |
+
+| Face recognition — name faces in the big photo view | People — maintain the known-face database |
+| --- | --- |
+| ![Named face rectangles](docs/images/facerec1.jpg) | ![Known People database](docs/images/facerec2.jpg) |
 
 | Straighten — horizon and vertical alignment | |
 | --- | --- |

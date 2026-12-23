@@ -1603,7 +1603,7 @@ fn crop_golden_spiral_points_oriented(r: egui::Rect, flip_x: bool, flip_y: bool)
 // tells the person to pick ThunderCraft once in Settings > Default
 // apps if Windows still opens another app — the ProgId makes it
 // appear there as a choice.
-const DEFAULT_VIEWER_EXTS: [&str; 8] = ["jpg", "jpeg", "png", "bmp", "gif", "webp", "tif", "tiff"];
+const DEFAULT_VIEWER_EXTS: [&str; 10] = ["jpg", "jpeg", "jpe", "jfif", "png", "bmp", "gif", "webp", "tif", "tiff"];
 const DEFAULT_VIEWER_PROGID: &str = "ThunderCraftPhoto";
 
 /// The `reg add …` argument lists that register `exe` as the
@@ -3006,6 +3006,10 @@ struct Photo {
     width: u32,
     height: u32,
     ext: String,
+    /// Actual picture type from the file's first bytes ("PNG" for a
+    /// PNG saved as `.jpg`); None when the bytes are unknown (TGA) and
+    /// the extension decides. Shown on the tile badge and Properties.
+    format_code: Option<&'static str>,
     /// EXIF orientation 1-8 (the camera's intended rotation); also
     /// stored in the cache database.
     orientation: u16,
@@ -3061,17 +3065,11 @@ impl Photo {
         let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let name = path.file_name()?.to_string_lossy().to_string();
         let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        let format_code = thumbnails::sniff_format_code(&path);
         let ex = read_exif_metadata(&path);
         let mut photo_meta = ex.meta.clone();
         for (k, v) in read_iptc_map(&path) { photo_meta.entry(k).or_insert(v); }
-        let mut dims = image::ImageReader::open(&path).ok()
-            .and_then(|r| r.into_dimensions().ok())
-            .unwrap_or((0, 0));
-        if dims == (0, 0) {
-            // PCX/WBMP (and anything else the header reader misses):
-            // fall back to a real decode just for the dimensions.
-            if let Ok(img) = thumbnails::open_image(&path) { dims = (img.width(), img.height()); }
-        }
+        let dims = thumbnails::image_dimensions(&path).unwrap_or((0, 0));
         // Displayed dimensions: orientations 5-8 swap width and height,
         // so a phone photo stored landscape is reported (and shown) portrait.
         let dims = if (5..=8).contains(&ex.orientation) { (dims.1, dims.0) } else { dims };
@@ -3109,7 +3107,7 @@ impl Photo {
         let city = place_first(&["iptc:city", "exif:city"]);
         let province = place_first(&["iptc:state/province", "iptc:province", "exif:state/province", "exif:province"]);
         let country = place_first(&["iptc:country", "exif:country"]);
-        Some(Self { path, name, modified, taken, size: meta.len(), width: dims.0, height: dims.1, ext, orientation: if (1..=8).contains(&ex.orientation) { ex.orientation } else { 1 }, gps, meta: photo_meta, description, blurry, subjectless, city, province, country })
+        Some(Self { path, name, modified, taken, size: meta.len(), width: dims.0, height: dims.1, ext, format_code, orientation: if (1..=8).contains(&ex.orientation) { ex.orientation } else { 1 }, gps, meta: photo_meta, description, blurry, subjectless, city, province, country })
     }
     /// Build the listing entry from a fresh cache row — the fast
     /// path when a folder is re-entered: no EXIF/IPTC reads and no
@@ -3123,6 +3121,7 @@ impl Photo {
             e.filename.clone()
         };
         let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        let format_code = thumbnails::sniff_format_code(&path);
         let modified = e.modified_secs.max(0) as u64;
         let taken = if e.taken_secs > 0 { e.taken_secs as u64 } else { modified };
         // Sample photos: ignore any cached coordinates entirely
@@ -3142,6 +3141,7 @@ impl Photo {
             width: e.width.max(0) as u32,
             height: e.height.max(0) as u32,
             ext,
+            format_code,
             orientation: if (1..=8).contains(&e.orientation) { e.orientation as u16 } else { 1 },
             gps,
             meta: cache_db::meta_kv_decode(&e.meta_kv),
@@ -3153,7 +3153,12 @@ impl Photo {
             country: e.country.clone(),
         })
     }
-    fn type_label(&self) -> String { self.ext.to_uppercase() }
+    fn type_label(&self) -> String {
+        match self.format_code {
+            Some(c) => c.to_string(),
+            None => self.ext.to_uppercase(),
+        }
+    }
     fn folder(&self) -> PathBuf { self.path.parent().map(|p| p.to_path_buf()).unwrap_or_default() }
     /// This photo as the shared search record (see search.rs):
     /// the window's Search box tests exactly the conditions the
@@ -3253,6 +3258,7 @@ fn apply_sidecar_to_photo(photo: &mut Photo) {
 fn cheap_photo(path: PathBuf, size: u64, modified: u64) -> Photo {
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    let format_code = thumbnails::sniff_format_code(&path);
     // The sidecar is a small text file: read it already for the
     // cheap listing, so description search and the quality badges
     // are right from the first paint, before enrichment arrives.
@@ -3266,6 +3272,7 @@ fn cheap_photo(path: PathBuf, size: u64, modified: u64) -> Photo {
         width: 0,
         height: 0,
         ext,
+        format_code,
         orientation: 1,
         gps: None,
         meta: HashMap::new(),
@@ -4612,12 +4619,7 @@ fn conflict_file_info(path: &Path) -> ConflictFileInfo {
     let (width, height) = if is_dir {
         (0, 0)
     } else {
-        let mut dims = image::ImageReader::open(path).ok()
-            .and_then(|r| r.into_dimensions().ok())
-            .unwrap_or((0, 0));
-        if dims == (0, 0) {
-            if let Ok(img) = thumbnails::open_image(path) { dims = (img.width(), img.height()); }
-        }
+        let dims = thumbnails::image_dimensions(path).unwrap_or((0, 0));
         // Displayed dimensions (EXIF orientation 5-8 swap w/h),
         // as the photo tiles/Properties already report them.
         if (5..=8).contains(&thumbnails::exif_orientation(path).unwrap_or(1)) {
@@ -5274,6 +5276,7 @@ struct ImageApp {
     cache_tree_expanded: HashSet<PathBuf>,
     cache_confirm_branch: Option<PathBuf>,
     cache_confirm_all: bool,
+    cache_confirm_purge_ignored: bool,
     // Long-operation jobs + their progress box (see OpJob/OpProgress):
     // a running job advances a few files per frame in update();
     // `rename_finals` is where a finished batch rename leaves the new
@@ -5792,13 +5795,15 @@ impl ImageApp {
             Ok(c) => (Some(Arc::new(Mutex::new(c))), None),
             Err(e) => (None, Some(e)),
         };
-        // The face database lives beside the photo cache (same
-        // app-data folder, `faces.db`); tests point it at their
-        // throwaway cache folder so they never touch the real one.
+        // The face database lives beside the photo cache (`faces.db`
+        // in the same folder as `photo_cache.db`); tests point it at
+        // their throwaway cache folder so they never touch the real
+        // one. An old app-data `faces.db` is copied there once.
         let face_db_path = match &cache_db_path {
             Some(p) => p.with_file_name("faces.db"),
             None => faces::FaceStore::default_path(),
         };
+        faces::FaceStore::migrate_legacy_db(&face_db_path);
         let face_store = faces::FaceStore::open_at(face_db_path.clone()).ok().map(|s| Arc::new(Mutex::new(s)));
         let face_ui = faces::FaceUiState::new(face_db_path.clone());
         let mut app = Self {
@@ -5871,7 +5876,7 @@ impl ImageApp {
             path_edit_select_all: false, path_edit_lost_pending: false,
             photo_cache, cache_error,
             show_cache_maintenance: false, cache_maint_msg: String::new(),
-            cache_tree_expanded: HashSet::new(), cache_confirm_branch: None, cache_confirm_all: false,
+            cache_tree_expanded: HashSet::new(), cache_confirm_branch: None, cache_confirm_all: false, cache_confirm_purge_ignored: false,
             op_job: None, op_progress: None,
             convert_rx: None, convert_start_tx: None, convert_handle: None, convert_running: None,
             op_job_fresh: false,
@@ -5895,12 +5900,25 @@ impl ImageApp {
             // database is deliberately NOT swept at startup: face
             // confirmations cannot be regenerated, so they are only
             // pruned on folder entry (scoped, in the loader) or by
-            // the explicit Cache Maintenance button.
+            // the explicit Cache Maintenance button. The one exception:
+            // unknown/ignored face rows from deleted photos or excluded
+            // folders are junk and are removed here, then the face
+            // database is compacted. Confirmed faces are never touched.
             let sweep_cache = app.photo_cache.clone();
+            let sweep_faces = app.face_store.clone();
             let _ = std::thread::spawn(move || {
+                let mut excluded = Vec::new();
                 if let Some(c) = &sweep_cache {
                     if let Ok(g) = c.lock() {
                         let _ = g.prune_missing_files();
+                        excluded = g.excluded_folders();
+                    }
+                }
+                if let Some(f) = &sweep_faces {
+                    if let Ok(st) = f.lock() {
+                        if let Ok(n) = st.purge_unknown_and_ignored(&excluded) {
+                            if n > 0 { let _ = st.compact(); }
+                        }
                     }
                 }
             });
@@ -6398,6 +6416,9 @@ impl ImageApp {
     /// the bar over when no photo is explicitly selected (the
     /// folder-tile case in the gallery pictures).
     fn status_photo_index(&self) -> Option<usize> {
+        // A selected folder takes the status bar over (folder name and
+        // date), even if a photo was clicked before it.
+        if !self.selected_folders.is_empty() && self.mode != Mode::View { return None; }
         if let Some(i) = self.focused.or_else(|| self.selected.first().copied()) {
             if self.photos.get(i).is_some() { return Some(i); }
         }
@@ -6481,9 +6502,7 @@ impl ImageApp {
                 if let Some(t) = exif.taken { info.taken = t; }
                 info.meta = exif.meta;
                 for (k, v) in read_iptc_map(p) { info.meta.entry(k).or_insert(v); }
-                if let Some((w, h)) = image::ImageReader::open(p).ok()
-                    .and_then(|r| r.into_dimensions().ok())
-                {
+                if let Some((w, h)) = thumbnails::image_dimensions(p) {
                     if (5..=8).contains(&exif.orientation) { info.width = h; info.height = w; }
                     else { info.width = w; info.height = h; }
                 }
@@ -6692,9 +6711,21 @@ impl ImageApp {
             },
             None => 0,
         };
+        // Unknown/ignored faces from that branch go too, then the face
+        // database is compacted when anything was removed. Confirmed
+        // faces are kept.
+        let excluded = self.with_cache(|c| c.excluded_folders()).unwrap_or_default();
+        let faces_removed = self.face_store.as_ref()
+            .and_then(|sa| sa.lock().ok().map(|st| {
+                let n = st.purge_unknown_and_ignored(&excluded).unwrap_or(0);
+                if n > 0 { let _ = st.compact(); }
+                n
+            }))
+            .unwrap_or(0);
+        if faces_removed > 0 { self.face_refresh(); }
         self.set_status(format!(
-            "Excluded “{}” from the cache — {} cached photo(s) removed. Right-click the folder → Include in Cache to undo.",
-            name, removed
+            "Excluded “{}” from the cache — {} cached photo(s) and {} unknown/ignored face record(s) removed. Right-click the folder → Include in Cache to undo.",
+            name, removed, faces_removed
         ));
     }
     fn include_folder_in_cache(&mut self, folder: &Path) {
@@ -6815,6 +6846,19 @@ impl ImageApp {
         }
         self.photo_cache = Some(Arc::new(Mutex::new(opened)));
         self.cache_error = None;
+        // The face database follows the photo cache database.
+        let new_face_path = dest.with_file_name("faces.db");
+        if new_face_path != self.face_ui.db_path {
+            faces::FaceStore::migrate_legacy_db(&new_face_path);
+            self.face_store = faces::FaceStore::open_at(new_face_path.clone()).ok().map(|s| Arc::new(Mutex::new(s)));
+            self.face_ui.db_path = new_face_path;
+            self.face_ui.summaries.clear();
+            self.face_ui.photo_people.clear();
+            self.face_ui.filter_paths.clear();
+            self.face_ui.selected_face = None;
+            self.face_ui.index_rx = None;
+            self.face_refresh();
+        }
         self.install_thumbnail_cache();
         // In-flight thumbnail results belonged to the old
         // database/folder state; drop them and let tiles rebuild.
@@ -8019,7 +8063,7 @@ impl ImageApp {
         if let Some(p) = self.photos.iter().find(|p| p.path == path) {
             if p.width > 0 && p.height > 0 { return Some((p.width, p.height)); }
         }
-        let dims = image::ImageReader::open(path).ok()?.into_dimensions().ok()?;
+        let dims = thumbnails::image_dimensions(path)?;
         if dims.0 == 0 || dims.1 == 0 { return None; }
         match thumbnails::exif_orientation(path) {
             Some(5..=8) => Some((dims.1, dims.0)),
@@ -9607,34 +9651,7 @@ impl ImageApp {
                 // at the bottom when content is wider than the viewport.
                 ui.label(RichText::new("Preview").color(TXT).size(12.5).strong());
             });
-            // A folder selected by a single click previews its first photo
-            // (or a yellow folder tile when it holds no images yet).
-            if let Some(f) = self.selected_folders.first().cloned() {
-                let fname = display_name_for_path(&f);
-                ui.label(RichText::new(format!("Folder: {}", fname)).color(TXT).size(12.0).strong());
-                let first_img = self.folder_previews.get(&f).and_then(|v| v.first().cloned());
-                match first_img {
-                    Some(img) if first_img.is_some() => {
-                        // Fixed preview box: photo at its own ratio, centred,
-                        // with the empty remainder filled in the cell colour.
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), self.manage_preview_height), Sense::hover());
-                        if let Some(h) = self.thumbnails.texture(&img).cloned() {
-                            paint_fitted_thumbnail(ui, &h, rect, CELL_BG);
-                        } else {
-                            ui.painter().rect_filled(rect, 2.0, CELL_BG);
-                            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Loading preview...", FontId::proportional(12.0), MUTED);
-                        }
-                    }
-                    _ => {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), self.manage_preview_height), Sense::hover());
-                        let painter = ui.painter();
-                        painter.rect_filled(rect.shrink(22.0).translate(Vec2::new(22.0, 14.0)), 3.0, YELLOW_BOT);
-                        painter.rect_filled(rect.shrink(22.0).translate(Vec2::new(22.0, 14.0)).intersect(egui::Rect::from_min_max(rect.min + Vec2::new(22.0, 14.0), rect.min + Vec2::new(236.0, 52.0))), 2.0, YELLOW_TOP);
-                        painter.text(rect.center(), Align2::CENTER_CENTER, "📁", FontId::proportional(30.0), Color32::from_rgb(120, 90, 20));
-                    }
-                }
-                ui.label(RichText::new("Double-click to open · Delete / Move… / Rename act on this folder").color(MUTED).size(11.0));
-            }
+            // A selected folder shows no preview (as in the original app).
             let prev = if self.selected_folders.is_empty() { self.current_photo().and_then(|i| self.photos.get(i).cloned()) } else { None };
             match prev {
                 Some(p) => {
@@ -9685,11 +9702,19 @@ impl ImageApp {
     }
 
     fn bottom_bar(&mut self, ctx: &Context, show_basket: bool) {
-        // Use a fixed-height panel controlled by basket_panel_height, with a drag handle at the top edge.
-        // This replaces the built-in resizable panel which had persistence issues.
-        let panel_height = self.basket_panel_height.clamp(32.0, 420.0);
-        egui::TopBottomPanel::bottom("bottombar").exact_height(panel_height).frame(egui::Frame::none().fill(PANEL_BG)).show(ctx, |ui| {
-            if show_basket && self.basket_open {
+        // With the basket showing, the panel uses the fixed height
+        // controlled by basket_panel_height, with a drag handle at the
+        // top edge (this replaces the built-in resizable panel, which
+        // had persistence issues). Without the basket (the big View,
+        // or a hidden basket) the bar holds only the status line, so
+        // it takes just that height instead of the basket's tall panel.
+        let basket_shown = show_basket && self.basket_open;
+        let mut panel = egui::TopBottomPanel::bottom("bottombar").frame(egui::Frame::none().fill(PANEL_BG));
+        if basket_shown {
+            panel = panel.exact_height(self.basket_panel_height.clamp(32.0, 420.0));
+        }
+        panel.show(ctx, |ui| {
+            if basket_shown {
                 // Drag handle at the top of the basket panel (drag UP = taller basket, drag DOWN = shorter)
                 let (handle_rect, handle_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::drag());
                 if handle_resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical); }
@@ -9733,7 +9758,13 @@ impl ImageApp {
                         });
                     });
                 });
-                let basket_h = (ui.available_height() - 4.0).max(68.0);
+                // Leave room for the separator and the status line
+                // below the basket strip. Without this the scroll area
+                // took the whole remaining height of the fixed-height
+                // panel and pushed the status line past the bottom
+                // edge, so the thumb view showed no status line.
+                let status_reserve = 36.0;
+                let basket_h = (ui.available_height() - status_reserve).max(68.0);
                 egui::ScrollArea::horizontal().id_source("basket_scroll").max_height(basket_h).show(ui, |ui| {
                     // Fixed strip height in every state, at the
                     // pictured pane height (thumbnails at the top
@@ -9826,13 +9857,25 @@ impl ImageApp {
                     ui.label(RichText::new(format!("Total {} items  ({})", total_items, fmt_size(total_size))).color(TXT).size(12.0));
                 }
                 ui.label(RichText::new("|").color(MUTED));
+                // Thumb view with several photos selected: show the
+                // count and the combined file size, as in the reference
+                // pictures, instead of one photo's details.
+                let multi_sel = if self.mode != Mode::View && self.selected_folders.is_empty() && self.selected.len() > 1 {
+                    let n = self.selected.len();
+                    let size: u64 = self.selected.iter().filter_map(|i| self.photos.get(*i)).map(|p| p.size).sum();
+                    Some((n, size))
+                } else {
+                    None
+                };
                 // Picture-55: this bar segment is the selected
                 // image's actual dimensions even while a folder is
                 // selected (that note follows as the status message
                 // below); the folder segment only shows when no
                 // photo is explicitly selected.
                 let status_idx = self.status_photo_index();
-                if let Some(f) = if status_idx.is_none() && self.mode != Mode::View { self.selected_folders.first() } else { None } {
+                if let Some((n, size)) = multi_sel {
+                    ui.label(RichText::new(format!("Selected {} {}  ({})", n, if n == 1 { "file" } else { "files" }, fmt_size(size))).color(TXT).size(12.0));
+                } else if let Some(f) = if status_idx.is_none() && self.mode != Mode::View { self.selected_folders.first() } else { None } {
                     let fname = display_name_for_path(f);
                     let modified = fs::metadata(f).and_then(|m| m.modified()).ok()
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| fmt_date(d.as_secs())).unwrap_or_else(|| "—".to_string());
@@ -13586,6 +13629,7 @@ impl ImageApp {
                                 fmt_size(stats.db_bytes)
                             )).strong().color(TXT));
                             ui.label(RichText::new(format!("Database: {}", db_path.display())).size(11.0).color(MUTED));
+                            ui.label(RichText::new(format!("Faces database: {}", self.face_ui.db_path.display())).size(11.0).color(MUTED));
                             ui.label(RichText::new("Format: SQLite (a single photo_cache.db file) — one row per photo holding its cached thumbnail picture plus its details (name, folder, size, dates taken/edited, camera settings, GPS place, description and a file fingerprint); the remaining EXIF/IPTC details are kept as key/value text in the same file.").size(11.0).color(MUTED));
                             if !self.cache_maint_msg.is_empty() {
                                 ui.label(RichText::new(&self.cache_maint_msg).color(Color32::from_rgb(140, 210, 140)).size(12.0));
@@ -13594,6 +13638,11 @@ impl ImageApp {
                             ui.horizontal(|ui| {
                                 if ui.button("Open DB Folder in Explorer").clicked() {
                                     if let Some(par) = db_path.parent() {
+                                        Self::open_in_explorer(par);
+                                    }
+                                }
+                                if ui.button("Open Faces DB Folder in Explorer").clicked() {
+                                    if let Some(par) = self.face_ui.db_path.parent() {
                                         Self::open_in_explorer(par);
                                     }
                                 }
@@ -13613,10 +13662,24 @@ impl ImageApp {
                                     let faces_removed = self.face_store.as_ref()
                                         .and_then(|sa| sa.lock().ok().map(|st| st.prune_missing_images()))
                                         .unwrap_or(0);
+                                    // Unknown/ignored faces from excluded branches (and
+                                    // from deleted files, already handled by the sweep
+                                    // above) are junk: remove them and compact.
+                                    let (junk_purged, compacted) = self.face_store.as_ref()
+                                        .and_then(|sa| sa.lock().ok().map(|st| {
+                                            let n = st.purge_unknown_and_ignored(excluded).unwrap_or(0);
+                                            let c = if n > 0 { st.compact().ok() } else { None };
+                                            (n, c)
+                                        }))
+                                        .unwrap_or((0, None));
                                     self.face_refresh();
+                                    let compact_note = match compacted {
+                                        Some((before, after)) => format!(" Face database compacted: {} → {} ({} reclaimed).", fmt_size(before), fmt_size(after), fmt_size(before.saturating_sub(after))),
+                                        None => String::new(),
+                                    };
                                     self.cache_maint_msg = format!(
-                                        "Removed {} cached photo(s) and {} face record(s) whose files no longer exist. Entries for folders that are not connected were left alone.",
-                                        removed, faces_removed
+                                        "Removed {} cached photo(s) and {} face record(s) whose files no longer exist, plus {} ignored/unknown face record(s) from excluded folders. Entries for folders that are not connected were left alone.{}",
+                                        removed, faces_removed, junk_purged, compact_note
                                     );
                                 }
                                 if self.cache_confirm_all {
@@ -13634,6 +13697,48 @@ impl ImageApp {
                                     self.cache_confirm_all = true;
                                 }
                             });
+                            // Face database cleanup: remove ignored faces (and
+                            // "not a face" marks), or just compact the file.
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                if self.cache_confirm_purge_ignored {
+                                    ui.label(RichText::new("Remove all ignored faces from the face DB?").strong().color(TXT));
+                                    if ui.button("Remove Ignored Faces & Compact").clicked() {
+                                        self.cache_confirm_purge_ignored = false;
+                                        let res = self.face_store.as_ref().and_then(|sa| sa.lock().ok().map(|st| {
+                                            let n = st.purge_ignored()?;
+                                            let sizes = st.compact()?;
+                                            Ok::<_, String>((n, sizes))
+                                        }));
+                                        self.cache_maint_msg = match res {
+                                            Some(Ok((n, (before, after)))) => format!(
+                                                "Removed {n} ignored / “not a face” face record(s) and compacted the face database: {} → {} ({} reclaimed). Scanning those photos again with face recognition on will store the faces again.",
+                                                fmt_size(before), fmt_size(after), fmt_size(before.saturating_sub(after))
+                                            ),
+                                            Some(Err(e)) => format!("Face cleanup failed: {}", e),
+                                            None => "The face database is not available.".to_string(),
+                                        };
+                                        self.face_refresh();
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        self.cache_confirm_purge_ignored = false;
+                                    }
+                                } else if ui.button("Remove Ignored Faces & Compact Face DB...").clicked() {
+                                    self.cache_confirm_purge_ignored = true;
+                                }
+                                if ui.button("Compact Face DB").clicked() {
+                                    let res = self.face_store.as_ref().and_then(|sa| sa.lock().ok().map(|st| st.compact()));
+                                    self.cache_maint_msg = match res {
+                                        Some(Ok((before, after))) => format!(
+                                            "Compacted the face database: {} → {} ({} reclaimed).",
+                                            fmt_size(before), fmt_size(after), fmt_size(before.saturating_sub(after))
+                                        ),
+                                        Some(Err(e)) => format!("Face compact failed: {}", e),
+                                        None => "The face database is not available.".to_string(),
+                                    };
+                                }
+                            });
+                            ui.label(RichText::new("Removing ignored faces deletes their boxes and fingerprints from the face database and reclaims the file space. Keep face recognition and face scanning off for photos you do not want found again — scanning those photos again stores the faces again.").size(11.0).color(MUTED));
                             // Database location: defaults to the
                             // app-data folder, changeable here (the
                             // choice is remembered for the next
@@ -16100,7 +16205,7 @@ fn is_image(path: &Path) -> bool {
     // picture files, so those files are shown in the folder
     // (PCX/WBMP via the small codecs in thumbnails.rs).
     matches!(path.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase()).as_deref(),
-        Some("jpg" | "jpeg" | "png" | "bmp" | "gif" | "webp" | "tga" | "tif" | "tiff" | "pcx" | "wbmp" | "jp2" | "psd"))
+        Some("jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp" | "gif" | "webp" | "tga" | "tif" | "tiff" | "pcx" | "wbmp" | "jp2" | "psd"))
 }
 fn ext_of(name: &str) -> String { name.rsplit('.').next().unwrap_or("IMG").to_uppercase() }
 fn shorten(s: &str, max: usize) -> String {
@@ -18077,7 +18182,7 @@ fn main() -> Result<(), eframe::Error> {
             // Folder note after this photo's actual dimensions, as
             // pictured; folder selection is applied AFTER open_resize
             // captured its one target.
-            if !app.photos.is_empty() {
+            if !app.photos.is_empty() { 
                 let idx = app.photos.iter().position(|p| p.name == "20261021_184749.jpg").unwrap_or(0);
                 app.selected_folders.clear();
                 app.selected = vec![idx];

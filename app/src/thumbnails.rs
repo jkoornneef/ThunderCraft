@@ -160,21 +160,87 @@ pub(crate) fn apply_exif_orientation(img: image::DynamicImage, orientation: u16)
     }
 }
 
+/// Upper-case picture type read from the file's first bytes ("PNG"
+/// for a PNG saved as `.jpg`), for the tile's type badge. Only a few
+/// bytes are read. None when the content has no known starting bytes
+/// (e.g. TGA), and the caller then falls back to the file extension.
+pub(crate) fn sniff_format_code(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    let mut f = std::fs::File::open(path).ok()?;
+    let n = f.read(&mut head).ok()?;
+    let h = &head[..n];
+    if h.len() >= 8 && &h[..8] == b"\x89PNG\r\n\x1a\n" { return Some("PNG"); }
+    if h.len() >= 3 && h[0] == 0xFF && h[1] == 0xD8 && h[2] == 0xFF { return Some("JPG"); }
+    if h.len() >= 6 && (&h[..6] == b"GIF87a" || &h[..6] == b"GIF89a") { return Some("GIF"); }
+    if h.len() >= 12 && &h[..4] == b"RIFF" && &h[8..12] == b"WEBP" { return Some("WEBP"); }
+    if h.len() >= 2 && &h[..2] == b"BM" { return Some("BMP"); }
+    if h.len() >= 4 && (&h[..4] == b"II*\0" || &h[..4] == b"MM\0*") { return Some("TIFF"); }
+    if h.len() >= 2 && h[0] == 0 && h[1] == 0 { return Some("WBMP"); }
+    // PCX has no fixed magic: 0x0A maker byte, version 0/2/3/4/5, RLE 1.
+    if h.len() >= 4 && h[0] == 0x0A && matches!(h[1], 0 | 2 | 3 | 4 | 5) && h[2] == 1 { return Some("PCX"); }
+    None
+}
+
+/// Decode a picture from its bytes, choosing the decoder from the
+/// content (not the file name): a PNG saved as `.jpg` or a WebP named
+/// `.png` still opens. PCX and WBMP are found by their own starting
+/// bytes too.
+fn decode_image_bytes(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    // Content sniffing first: the first bytes name the format.
+    if let Ok(img) = image::load_from_memory(bytes) { return Ok(img); }
+    // Formats the guessing does not cover (or with weak starting
+    // bytes): try each decoder the `image` crate was built with.
+    for fmt in [
+        image::ImageFormat::Png,
+        image::ImageFormat::Jpeg,
+        image::ImageFormat::Gif,
+        image::ImageFormat::WebP,
+        image::ImageFormat::Bmp,
+        image::ImageFormat::Tiff,
+        image::ImageFormat::Tga,
+    ] {
+        if let Ok(img) = image::load_from_memory_with_format(bytes, fmt) { return Ok(img); }
+    }
+    if bytes.first().copied() == Some(0x0A) {
+        if let Some(img) = decode_pcx(bytes) { return Ok(img); }
+    }
+    if bytes.len() >= 2 && bytes[0] == 0 && bytes[1] == 0 {
+        if let Some(img) = decode_wbmp(bytes) { return Ok(img); }
+    }
+    Err("not a readable picture".to_string())
+}
+
 /// Open any picture the app can show: everything the `image` crate
 /// decodes (JPG/PNG/BMP/GIF/TGA/TIFF/WEBP), plus PCX and WBMP, which it
 /// does not — small hand-written codecs below, so those two formats
 /// from the Convert File Format list (attachments picture-44) are
-/// viewable as well as convertible. Anything else reports an
-/// error like any other unreadable file.
+/// viewable as well as convertible. When the file extension is wrong
+/// (a PNG saved as `.jpg`, a WebP named `.png`, …) the file is read
+/// once and the decoder is picked from its first bytes instead. Only
+/// files the app already lists as pictures reach here, so unrelated
+/// files are never read.
 pub(crate) fn open_image(path: &Path) -> Result<image::DynamicImage, String> {
+    // Fast path: open by file extension.
     if let Ok(img) = image::open(path) { return Ok(img); }
-    let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    // Extension wrong or unsupported: sniff the content.
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    match ext.as_str() {
-        "pcx" => decode_pcx(&bytes).ok_or_else(|| "Not a readable PCX picture".to_string()),
-        "wbmp" => decode_wbmp(&bytes).ok_or_else(|| "Not a readable WBMP picture".to_string()),
-        _ => Err(format!("Could not open {}", path.display())),
+    decode_image_bytes(&bytes).map_err(|_| format!("Could not open {}", path.display()))
+}
+
+/// A picture's pixel size from its file header, with the format
+/// guessed from the content (not the extension), so a misnamed file
+/// still reports its size. Falls back to a full decode for formats
+/// whose header reader is missing (PCX/WBMP).
+pub(crate) fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    if let Ok(r) = image::ImageReader::open(path) {
+        if let Ok(r) = r.with_guessed_format() {
+            if let Ok(d) = r.into_dimensions() {
+                if d.0 > 0 && d.1 > 0 { return Some(d); }
+            }
+        }
     }
+    open_image(path).ok().map(|img| (img.width(), img.height()))
 }
 
 /// Open a picture as it is DISPLAYED (its EXIF orientation baked into
@@ -479,15 +545,15 @@ fn render_thumbnail(
     if let Some(lookup) = cache_lookup {
         if let Some(bytes) = lookup(path) {
             if let Ok(img) = image::load_from_memory(&bytes) {
-                let covers = match image::image_dimensions(path) {
-                    Ok((ow, oh)) => {
+                let covers = match image_dimensions(path) {
+                    Some((ow, oh)) => {
                         // Compare upright-to-upright: orientations
                         // 5-8 display the photo swapped.
                         let (uw, uh) = if (5..=8).contains(&exif_orientation(path).unwrap_or(1)) { (oh, ow) } else { (ow, oh) };
                         cache_covers_display(uw, uh, img.width(), img.height(), box_w, box_h)
                     }
                     // Header unreadable: trust the cache as before.
-                    Err(_) => true,
+                    None => true,
                 };
                 if covers {
                     let filter = match quality {
@@ -1480,5 +1546,34 @@ mod tests {
         }
         assert!(decode_pcx(b"not a pcx").is_none());
         assert!(decode_wbmp(b"not a wbmp").is_none());
+    }
+
+    #[test]
+    fn misnamed_picture_opens_by_content_not_extension() {
+        // A PNG saved as .jpg (web download, AI generator output): the
+        // decoder must pick PNG from the file's first bytes, and the
+        // size reader must do the same.
+        let dir = std::env::temp_dir().join(format!("thundercraft-misnamed-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png_as_jpg = dir.join("really_png.jpg");
+        image::RgbImage::from_pixel(37, 21, image::Rgb([10, 200, 30]))
+            .save_with_format(&png_as_jpg, image::ImageFormat::Png).unwrap();
+        let img = open_image(&png_as_jpg).expect("PNG named .jpg decodes");
+        assert_eq!((img.width(), img.height()), (37, 21));
+        assert_eq!(image_dimensions(&png_as_jpg), Some((37, 21)));
+        let shown = open_image_displayed(&png_as_jpg).expect("displayed open works too");
+        assert_eq!((shown.width(), shown.height()), (37, 21));
+        // A BMP named .png.
+        let bmp_as_png = dir.join("really_bmp.png");
+        image::RgbImage::from_pixel(12, 9, image::Rgb([200, 10, 30]))
+            .save_with_format(&bmp_as_png, image::ImageFormat::Bmp).unwrap();
+        let img = open_image(&bmp_as_png).expect("BMP named .png decodes");
+        assert_eq!((img.width(), img.height()), (12, 9));
+        assert_eq!(image_dimensions(&bmp_as_png), Some((12, 9)));
+        // The tile badge type comes from the content too.
+        assert_eq!(sniff_format_code(&png_as_jpg), Some("PNG"));
+        assert_eq!(sniff_format_code(&bmp_as_png), Some("BMP"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

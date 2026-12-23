@@ -323,10 +323,7 @@ fn prompt_faces_for(path: &Path, recognized: &[crate::faces::RecognizedFace]) ->
 }
 
 fn image_dims(path: &Path) -> (u32, u32) {
-    image::ImageReader::open(path)
-        .ok()
-        .and_then(|r| r.into_dimensions().ok())
-        .unwrap_or((1000, 1000))
+    crate::thumbnails::image_dimensions(path).unwrap_or((1000, 1000))
 }
 
 /// "Faces: Jack (0.91), unknown" — the modal's detail line.

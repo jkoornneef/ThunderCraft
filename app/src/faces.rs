@@ -1986,7 +1986,7 @@ pub fn crop_fraction(img: &image::RgbImage, bbox: (f64, f64, f64, f64), pad: f64
 
 // ---------------- the store ----------------
 
-pub struct FaceStore { conn: Connection }
+pub struct FaceStore { conn: Connection, path: PathBuf }
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS images(
@@ -2055,7 +2055,7 @@ impl FaceStore {
             conn.execute("ALTER TABLE faces ADD COLUMN skin_tone TEXT", []).ok();
             conn.pragma_update(None, "user_version", 2i64).ok();
         }
-        let store = Self { conn };
+        let store = Self { conn, path };
         let _ = store.conn.execute(
             "INSERT OR IGNORE INTO models(id,name,detector,embedder,embedding_dim,installed_at) VALUES(?1,?2,?3,?4,?5,?6)",
             params![MODEL_ID, "ThunderCraft crop embedder", "built-in skin-blob + haar-cascade", "built-in crop128", EMBEDDING_DIM as i64, now_secs()],
@@ -2063,10 +2063,39 @@ impl FaceStore {
         Ok(store)
     }
 
+    /// The face database lives beside the photo cache database
+    /// (`faces.db` in the same folder as `photo_cache.db`), so both
+    /// move together when the cache location changes.
     pub fn default_path() -> PathBuf {
         match std::env::var("THUNDERCRAFT_FACE_DB") {
             Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
-            _ => crate::cache_db::app_data_dir().join("faces.db"),
+            _ => crate::cache_db::default_db_path().with_file_name("faces.db"),
+        }
+    }
+
+    /// One-time move from the old app-data location: when the face
+    /// database beside the photo cache does not exist yet but the
+    /// old app-data `faces.db` does, copy it (with its WAL files) so
+    /// existing people and faces are kept.
+    pub fn migrate_legacy_db(dest: &Path) {
+        if dest.exists() { return; }
+        let legacy = crate::cache_db::app_data_dir().join("faces.db");
+        if legacy == dest || !legacy.exists() { return; }
+        if let Some(par) = dest.parent() {
+            if std::fs::create_dir_all(par).is_err() { return; }
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let mut from = legacy.clone().into_os_string();
+            from.push(suffix);
+            let from = PathBuf::from(from);
+            if from.exists() {
+                let mut to = dest.to_path_buf().into_os_string();
+                to.push(suffix);
+                if std::fs::copy(&from, PathBuf::from(to)).is_err() {
+                    let _ = std::fs::remove_file(dest);
+                    return;
+                }
+            }
         }
     }
 
@@ -2638,6 +2667,89 @@ impl FaceStore {
             self.conn.execute(&format!("DELETE FROM {t}"), []).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+    /// Delete the given face rows with everything that hangs off
+    /// them (thumbnails, negatives, suggestions, cluster membership,
+    /// representative pointers). Clusters left empty and image rows
+    /// left with no faces go too. Returns the number of face rows
+    /// actually deleted.
+    fn delete_face_rows(&self, ids: &[i64]) -> usize {
+        let mut removed = 0usize;
+        let mut image_ids: HashSet<i64> = HashSet::new();
+        for fid in ids {
+            if let Ok(Some(img_id)) = self.conn.query_row("SELECT image_id FROM faces WHERE id=?1", params![fid], |r| r.get::<_, i64>(0)).optional() {
+                image_ids.insert(img_id);
+            }
+            let _ = self.conn.execute("DELETE FROM thumbnails WHERE face_id=?1", params![fid]);
+            let _ = self.conn.execute("DELETE FROM negatives WHERE face_id=?1", params![fid]);
+            let _ = self.conn.execute("DELETE FROM face_suggestions WHERE face_id=?1", params![fid]);
+            let _ = self.conn.execute("DELETE FROM cluster_members WHERE face_id=?1", params![fid]);
+            let _ = self.conn.execute("UPDATE clusters SET representative_face_id=NULL WHERE representative_face_id=?1", params![fid]);
+            let _ = self.conn.execute("UPDATE people SET representative_face_id=NULL WHERE representative_face_id=?1", params![fid]);
+            let _ = self.conn.execute("UPDATE eras SET representative_face_id=NULL WHERE representative_face_id=?1", params![fid]);
+            if let Ok(n) = self.conn.execute("DELETE FROM faces WHERE id=?1", params![fid]) {
+                removed += n;
+            }
+        }
+        let _ = self.conn.execute("DELETE FROM clusters WHERE id NOT IN (SELECT cluster_id FROM cluster_members)", []);
+        for img_id in image_ids {
+            let left: i64 = self.conn.query_row("SELECT COUNT(*) FROM faces WHERE image_id=?1", params![img_id], |r| r.get(0)).unwrap_or(0);
+            if left == 0 {
+                let _ = self.conn.execute("DELETE FROM images WHERE id=?1", params![img_id]);
+            }
+        }
+        removed
+    }
+    /// Remove every ignored face (and every “not a face” mark) from
+    /// the database. Confirmed people, suggestions and unknown faces
+    /// stay. Scanning those photos again with face recognition on
+    /// will store the faces again.
+    pub fn purge_ignored(&self) -> Result<usize, String> {
+        let ids: Vec<i64> = {
+            let mut stmt = self.conn.prepare("SELECT id FROM faces WHERE status IN ('ignored','not_a_face')").map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        Ok(self.delete_face_rows(&ids))
+    }
+    /// Remove unknown or ignored face rows whose photo is gone for
+    /// good (file deleted while its folder still exists — an
+    /// unconnected drive is left alone) or lies under a folder branch
+    /// excluded from the photo cache. Confirmed faces are never
+    /// touched here. Returns the number of face rows removed.
+    pub fn purge_unknown_and_ignored(&self, excluded: &[PathBuf]) -> Result<usize, String> {
+        let excluded_keys: Vec<String> = excluded.iter()
+            .map(|p| crate::cache_db::norm_key(&p.display().to_string()))
+            .collect();
+        let mut ids: Vec<i64> = Vec::new();
+        for (img_id, p, _) in self.image_rows() {
+            let path = Path::new(&p);
+            let key = crate::cache_db::norm_key(&p);
+            let is_excluded = excluded_keys.iter().any(|b| crate::cache_db::is_same_or_under(&key, b));
+            let is_gone = !path.exists() && path.parent().map(|par| par.exists()).unwrap_or(false);
+            if !is_excluded && !is_gone { continue; }
+            if let Ok(mut stmt) = self.conn.prepare("SELECT id FROM faces WHERE image_id=?1 AND status IN ('ignored','unassigned','not_a_face')") {
+                if let Ok(rows) = stmt.query_map(params![img_id], |r| r.get::<_, i64>(0)) {
+                    ids.extend(rows.filter_map(|r| r.ok()));
+                }
+            }
+        }
+        Ok(self.delete_face_rows(&ids))
+    }
+    /// Compact the face database file (SQLite VACUUM): reclaims the
+    /// space of removed face rows and thumbnails. Returns (bytes
+    /// before, after).
+    pub fn compact(&self) -> Result<(u64, u64), String> {
+        // The face database runs in WAL mode: VACUUM writes the new
+        // pages into the -wal file, so the main .db file only shrinks
+        // after a checkpoint. Truncate the WAL first so the size read
+        // below is the real file size.
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        let before = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        self.conn.execute_batch("VACUUM").map_err(|e| format!("compact: {}", e))?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        let after = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        Ok((before, after))
     }
 }
 
@@ -3227,7 +3339,7 @@ impl FaceStore {
             files.sort();
             for file in files {
                 let ext = file.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-                if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "bmp" | "gif" | "webp" | "tif" | "tiff") { continue; }
+                if !matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp" | "gif" | "webp" | "tga" | "tif" | "tiff" | "pcx" | "wbmp") { continue; }
                 if self.index_image(&file, None, false, false).is_err() { continue; }
                 let Some(image_id) = self.image_id_by_path(&file) else { continue };
                 let existing = self.query_faces("f.image_id=?1", &[&image_id]).unwrap_or_default();
@@ -3776,8 +3888,23 @@ impl crate::ImageApp {
                 }
                 Ok(IndexMsg::Done { outcomes, faces }) => {
                     self.face_ui.index_rx = None;
+                    // End-of-scan cleanup: unknown/ignored faces from
+                    // deleted photos or excluded folders go, then the
+                    // face database is compacted when anything was
+                    // removed.
+                    let excluded = self.with_cache(|c| c.excluded_folders()).unwrap_or_default();
+                    let mut purged = 0usize;
+                    if let Some(sa) = &self.face_store {
+                        if let Ok(st) = sa.lock() {
+                            if let Ok(n) = st.purge_unknown_and_ignored(&excluded) {
+                                purged = n;
+                                if n > 0 { let _ = st.compact(); }
+                            }
+                        }
+                    }
                     self.face_refresh();
-                    self.set_status(format!("Face indexing finished: {outcomes} photo(s) checked, {faces} face(s) found. Unknown faces are stored but hidden — name one from the viewer or the People page."));
+                    let extra = if purged > 0 { format!(" {purged} unknown/ignored face record(s) from deleted or excluded photos were removed.") } else { String::new() };
+                    self.set_status(format!("Face indexing finished: {outcomes} photo(s) checked, {faces} face(s) found.{extra} Unknown faces are stored but hidden — name one from the viewer or the People page."));
                     ctx.request_repaint();
                     break;
                 }
@@ -5189,6 +5316,7 @@ impl crate::ImageApp {
         let mut toggle_draw = false;
         let mut toggle_unrec = false;
         let mut dismiss = false;
+        let mut ignore_all_unconfirmed = false;
         let strip_w = 600.0f32.min((rect.width() - 24.0).max(280.0));
         let pos = egui::pos2(rect.left() + 12.0, rect.top() + 12.0);
         egui::Area::new(egui::Id::new("face-picker")).fixed_pos(pos).show(ctx, |ui| {
@@ -5225,6 +5353,23 @@ impl crate::ImageApp {
                     if ui.button(format!("Unrecognised: {}", if unrec { "on" } else { "off" })).on_hover_text("Show faces that have not been named yet — including ignored faces, so you can click one and unignore or learn it later.").clicked() {
                         toggle_unrec = true;
                     }
+                    // Ignore all unconfirmed faces in this photo (strangers in background).
+                    // Marks every unassigned/suggested face as ignored so they are never suggested again.
+                    let unconfirmed_count = self.face_store.as_ref()
+                        .and_then(|sa| sa.lock().ok().map(|st| {
+                            st.faces_for_image_path(&photo.path)
+                                .iter()
+                                .filter(|f| f.status == "unassigned" || f.status == "suggested")
+                                .count()
+                        }))
+                        .unwrap_or(0);
+                    if unconfirmed_count > 0 {
+                        let btn = egui::Button::new(egui::RichText::new(format!("Ignore all {} unconfirmed", unconfirmed_count)).color(crate::TXT).size(12.0))
+                            .fill(egui::Color32::from_rgb(74, 44, 40));
+                        if ui.add(btn).on_hover_text("Mark all unassigned and suggested faces in this photo as ignored (strangers). They will be hidden and never suggested again. Turn Unrecognised on to find them later.").clicked() {
+                            ignore_all_unconfirmed = true;
+                        }
+                    }
                 });
                 if drawing {
                     ui.add_space(4.0);
@@ -5256,6 +5401,35 @@ impl crate::ImageApp {
         }
         if toggle_unrec {
             self.face_ui.show_unrecognised = !self.face_ui.show_unrecognised;
+        }
+        if ignore_all_unconfirmed {
+            let face_ids: Vec<i64> = if let Some(sa) = &self.face_store {
+                if let Ok(st) = sa.lock() {
+                    st.faces_for_image_path(&photo.path)
+                        .iter()
+                        .filter(|f| f.status == "unassigned" || f.status == "suggested")
+                        .map(|f| f.id)
+                        .collect()
+                } else { Vec::new() }
+            } else { Vec::new() };
+            let ignored_count = face_ids.len();
+            for fid in face_ids {
+                if let Some(sa) = &self.face_store {
+                    if let Ok(mut st) = sa.lock() {
+                        let _ = st.ignore_face(fid);
+                    }
+                }
+            }
+            if ignored_count > 0 {
+                if let Some(sa) = &self.face_store {
+                    if let Ok(mut st) = sa.lock() {
+                        let settings = st.settings();
+                        let _ = st.run_matching(&settings);
+                    }
+                }
+                self.set_status(format!("Ignored {} unconfirmed face(s) in this photo. They are hidden and will not be suggested again.", ignored_count));
+            }
+            self.face_refresh();
         }
     }
 
@@ -5338,6 +5512,9 @@ impl crate::ImageApp {
         let people_by_id: HashMap<i64, String> = self.face_ui.summaries.iter().map(|s| (s.person.id, s.person.name.clone())).collect();
         let clip = ui.painter().with_clip_rect(rect);
         let mut clicked_face: Option<i64> = None;
+        // The selected face's label rect, so the quick-action buttons
+        // can sit just left of the name pill (drawn after the boxes).
+        let mut mini_target: Option<(i64, String, Option<i64>, egui::Rect)> = None;
         for f in &faces {
             let fr = egui::Rect::from_min_max(
                 egui::pos2(img_rect.min.x + f.x as f32 * img_rect.width(), img_rect.min.y + f.y as f32 * img_rect.height()),
@@ -5368,6 +5545,9 @@ impl crate::ImageApp {
             let lr = egui::Rect::from_min_size(egui::pos2(fr.left(), (fr.top() - 20.0).max(rect.top() + 2.0)), egui::Vec2::new(text_w, 18.0));
             clip.rect_filled(lr, 3.0, egui::Color32::from_rgba_unmultiplied(18, 18, 20, 215));
             clip.text(lr.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.5), if f.status == "unassigned" { crate::TXT } else { color });
+            if selected && (f.status == "suggested" || f.status == "unassigned") {
+                mini_target = Some((f.id, f.status.clone(), f.suggested_person_id, lr));
+            }
             let resp = ui.interact(fr, egui::Id::new(("facebox", f.id)), egui::Sense::click());
             if resp.clicked() { clicked_face = Some(f.id); }
             if selected {
@@ -5378,12 +5558,112 @@ impl crate::ImageApp {
                 }
             }
         }
-        if let Some(fid) = clicked_face {
-            if self.face_ui.selected_face != Some(fid) {
-                self.face_ui.name_entry.clear();
-                self.face_ui.pending_mismatch = None;
+        // Quick-action mini toolbar left of the selected face's name
+        // pill: [check] [x] [ignore] for a suggestion (same as Confirm /
+        // Reject / Ignore in the action strip), or [x] [circle-slash] for an unknown
+        // (same as Ignore / Not a face).
+        let mut mini_rects: Vec<egui::Rect> = Vec::new();
+        let mut mini_action: Option<(u8, i64, Option<i64>)> = None; // kind: 0 confirm, 1 reject, 2 ignore, 3 not a face
+        if let Some((fid, status, sugg_pid, lr)) = mini_target {
+            let btn_h = 18.0f32;
+            let btn_w = 20.0f32;
+            let gap = 2.0f32;
+            let red = egui::Color32::from_rgb(235, 85, 75);
+            let green = GREEN_FACE;
+            // (tooltip, ink, action kind, icon shape: 0 check, 1 x, 2 dash, 3 circle-slash)
+            let specs: Vec<(Option<&str>, egui::Color32, u8, u8)> = if status == "suggested" {
+                vec![
+                    (Some("Confirm suggestion (this is this person)"), green, 0, 0),
+                    (Some("Reject (not this person)"), red, 1, 1),
+                    (Some("Ignore (a stranger — never suggested)"), crate::TXT, 2, 2),
+                ]
+            } else {
+                vec![
+                    (Some("Ignore (a stranger — never suggested)"), red, 2, 1),
+                    (Some("Not a face"), red, 3, 3),
+                ]
+            };
+            let n = specs.len();
+            let total_w = n as f32 * btn_w + (n as f32 - 1.0) * gap;
+            let x0 = lr.left() - 2.0 - total_w;
+            let y0 = lr.top();
+            for (i, (tip, ink, kind, icon)) in specs.iter().enumerate() {
+                let r = egui::Rect::from_min_size(egui::pos2(x0 + i as f32 * (btn_w + gap), y0), egui::Vec2::new(btn_w, btn_h));
+                mini_rects.push(r);
+                let resp = ui.interact(r, egui::Id::new(("facemini", fid, i)), egui::Sense::click());
+                let resp = if let Some(t) = tip { resp.on_hover_text(*t).on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+                clip.rect_filled(r, 3.0, if resp.hovered() { egui::Color32::from_rgb(62, 62, 62) } else { egui::Color32::from_rgba_unmultiplied(18, 18, 20, 215) });
+                clip.rect_stroke(r, 3.0, egui::Stroke::new(1.0_f32, crate::LINE));
+                let c = r.center();
+                let at = |dx: f32, dy: f32| egui::pos2(c.x + dx, c.y + dy);
+                match icon {
+                    0 => {
+                        let tick = egui::Stroke::new(2.0_f32, *ink);
+                        clip.line_segment([at(-4.4, 0.2), at(-1.3, 3.5)], tick);
+                        clip.line_segment([at(-1.3, 3.5), at(4.4, -3.5)], tick);
+                    }
+                    1 => {
+                        clip.line_segment([at(-3.4, -3.4), at(3.4, 3.4)], egui::Stroke::new(2.0_f32, *ink));
+                        clip.line_segment([at(3.4, -3.4), at(-3.4, 3.4)], egui::Stroke::new(2.0_f32, *ink));
+                    }
+                    2 => {
+                        clip.line_segment([at(-4.0, 0.0), at(4.0, 0.0)], egui::Stroke::new(2.0_f32, *ink));
+                    }
+                    _ => {
+                        clip.circle_stroke(c, 4.6, egui::Stroke::new(1.6_f32, *ink));
+                        clip.line_segment([at(-3.4, -3.4), at(3.4, 3.4)], egui::Stroke::new(1.8_f32, *ink));
+                    }
+                }
+                if resp.clicked() {
+                    mini_action = Some((*kind, fid, sugg_pid));
+                }
             }
-            self.face_ui.selected_face = Some(fid);
+        }
+        // A click on a mini button must not also count as a face-box click.
+        let on_mini = ctx.input(|i| i.pointer.interact_pos()).map(|p| mini_rects.iter().any(|r| r.contains(p))).unwrap_or(false);
+        if let Some(fid) = clicked_face {
+            if !on_mini {
+                if self.face_ui.selected_face != Some(fid) {
+                    self.face_ui.name_entry.clear();
+                    self.face_ui.pending_mismatch = None;
+                }
+                self.face_ui.selected_face = Some(fid);
+            }
+        }
+        if let Some((kind, fid, sugg_pid)) = mini_action {
+            match kind {
+                0 => {
+                    if let Some(pid) = sugg_pid {
+                        if self.face_try_confirm_outcome(fid, pid, None) == ConfirmOutcome::Confirmed {
+                            self.face_ui.dismiss_selected_face();
+                        }
+                    }
+                }
+                1 => {
+                    if let Some(pid) = sugg_pid {
+                        self.face_push_undo(fid, "reject a suggestion");
+                        if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() {
+                            let _ = st.reject_face_person(fid, pid);
+                            let settings = st.settings();
+                            let _ = st.run_matching(&settings);
+                        } }
+                        self.face_refresh();
+                        self.set_status("Rejected — that person will not be suggested for this face again.".to_string());
+                    }
+                }
+                2 => {
+                    self.face_push_undo(fid, "ignore a face");
+                    if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.ignore_face(fid); } }
+                    self.face_refresh();
+                    self.set_status("Face ignored for everyone (hidden by default). Turn Unrecognised on in the Faces bar to find it again in this photo.".to_string());
+                }
+                _ => {
+                    self.face_push_undo(fid, "mark not a face");
+                    if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.set_face_status(fid, "not_a_face"); } }
+                    self.face_refresh();
+                    self.set_status("Marked “not a face” — hidden, and excluded from matching and clustering.".to_string());
+                }
+            }
         }
         // The picker (scan / draw a rect), top-left inside the
         // window, for as long as Faces is on.
@@ -7020,6 +7300,62 @@ mod tests {
         let n: f32 = e.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((n - 1.0).abs() < 0.01, "embeddings are L2-normalised: {n}");
         let _ = face_with(e, 0.9, None, None);
+    }
+
+    #[test]
+    fn purge_ignored_and_unknown_from_deleted_or_excluded_photos() {
+        let db = tmp_db("purge");
+        let store = FaceStore::open_at(db.clone()).unwrap();
+        let dir = std::env::temp_dir().join(format!("thundercraft-faces-test-purge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mk = |name: &str| -> PathBuf { let p = dir.join(name); std::fs::write(&p, b"x").unwrap(); p };
+        let add_image = |p: &Path| -> i64 {
+            store.conn.execute("INSERT INTO images(path,content_hash) VALUES(?1,?2)", params![p.to_string_lossy().to_string(), p.to_string_lossy().to_string()]).unwrap();
+            store.conn.last_insert_rowid()
+        };
+        let add_face = |image_id: i64, status: &str| -> i64 {
+            store.conn.execute("INSERT INTO faces(image_id,x,y,w,h,landmarks,det_score,quality,embedding,model_id,status,created_at) VALUES(?1,0.1,0.1,0.2,0.2,'',0.9,1.0,?2,?3,?4,1)",
+                params![image_id, FaceStore::emb_blob(&vec![0f32; 128]), MODEL_ID, status]).unwrap();
+            store.conn.last_insert_rowid()
+        };
+        // Purge ignored: the ignored face and its thumbnail go; a confirmed face in the same photo stays.
+        let pa = mk("a.jpg"); let ia = add_image(&pa);
+        let ignored_a = add_face(ia, "ignored");
+        let kept_a = add_face(ia, "confirmed");
+        store.conn.execute("INSERT INTO thumbnails(face_id,jpeg) VALUES(?1,?2)", params![ignored_a, vec![1u8; 10]]).unwrap();
+        assert_eq!(store.purge_ignored().unwrap(), 1);
+        assert!(store.face_by_id(ignored_a).unwrap().is_none());
+        assert!(store.face_by_id(kept_a).unwrap().is_some());
+        let thumbs: i64 = store.conn.query_row("SELECT COUNT(*) FROM thumbnails WHERE face_id=?1", params![ignored_a], |r| r.get(0)).unwrap();
+        assert_eq!(thumbs, 0);
+        // Deleted file in a surviving folder: unknown faces go and the now-faceless image row goes.
+        let pb = mk("b.jpg"); let ib = add_image(&pb);
+        let unknown_b = add_face(ib, "unassigned");
+        std::fs::remove_file(&pb).unwrap();
+        assert_eq!(store.purge_unknown_and_ignored(&[]).unwrap(), 1);
+        assert!(store.face_by_id(unknown_b).unwrap().is_none());
+        assert!(store.image_id_by_path(&pb).is_none(), "faceless image row goes too");
+        // Excluded folder branch: unknown faces go, confirmed faces stay.
+        let pc = mk("c.jpg"); let ic = add_image(&pc);
+        let unknown_c = add_face(ic, "unassigned");
+        let confirmed_c = add_face(ic, "confirmed");
+        assert_eq!(store.purge_unknown_and_ignored(std::slice::from_ref(&dir)).unwrap(), 1);
+        assert!(store.face_by_id(unknown_c).unwrap().is_none());
+        assert!(store.face_by_id(confirmed_c).unwrap().is_some());
+        // Unconnected drive (parent folder absent): kept.
+        let offline = PathBuf::from(r"Z:\OfflineDrive789\photo.jpg");
+        store.conn.execute("INSERT INTO images(path,content_hash) VALUES(?1,'offline')", params![offline.to_string_lossy().to_string()]).unwrap();
+        let io = store.conn.last_insert_rowid();
+        let unknown_o = add_face(io, "unassigned");
+        assert_eq!(store.purge_unknown_and_ignored(&[]).unwrap(), 0);
+        assert!(store.face_by_id(unknown_o).unwrap().is_some());
+        let (before, after) = store.compact().unwrap();
+        assert!(after <= before, "VACUUM does not grow the file");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&db);
+        let _ = std::fs::remove_file(db.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db.with_extension("db-shm"));
     }
 }
 
