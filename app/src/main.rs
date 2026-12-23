@@ -6416,9 +6416,10 @@ impl ImageApp {
     /// the bar over when no photo is explicitly selected (the
     /// folder-tile case in the gallery pictures).
     fn status_photo_index(&self) -> Option<usize> {
-        // A selected folder takes the status bar over (folder name and
-        // date), even if a photo was clicked before it.
-        if !self.selected_folders.is_empty() && self.mode != Mode::View { return None; }
+        // A folder selection does not erase an explicitly selected or
+        // most-recently viewed photo. The folder itself is shown in a
+        // separate status segment, while this method identifies the
+        // photo whose dimensions belong in the photo segment.
         if let Some(i) = self.focused.or_else(|| self.selected.first().copied()) {
             if self.photos.get(i).is_some() { return Some(i); }
         }
