@@ -20374,6 +20374,8 @@ mod folder_selection_tests {
         // Play has both photos to step through.
         app.selected.clear();
         app.basket.clear();
+        app.photos[0].taken = 100;
+        app.photos[1].taken = 200;
         app.mode = Mode::Timeline;
         app.tl_play = true;
         app.tl_index = 0;
