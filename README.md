@@ -44,8 +44,8 @@ OpenStreetMap view, and a time-progression timeline.
   names and their photos.
   ![Face recognition: People list for maintaining known faces](docs/images/facerec2.jpg)
 - **Map view** — real OpenStreetMap tiles with clustered pins exactly
-  where each photo's GPS was recorded (photos without GPS are
-  approximated). Scope the map to your selection, your basket, or the
+  where each photo's GPS was recorded (photos without GPS are not
+  shown on the map). Scope the map to your selection, your basket, or the
   whole folder, then jump back into View or send the basket to the
   timeline.
   ![Map view: clustered photo pins on OpenStreetMap tiles](docs/images/map.jpg)

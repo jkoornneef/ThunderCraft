@@ -87,6 +87,61 @@ pub(crate) fn modal_center(ctx: &Context) -> Pos2 {
     ctx.screen_rect().center()
 }
 
+/// Shows the system busy (wait) cursor while a synchronous operation
+/// that can take a second or longer runs (a face review commit that
+/// runs matching, a database compaction, saving a cropped photo…),
+/// and puts the previous cursor back when it ends.
+///
+/// egui sends its cursor choice to the window only after a frame has
+/// been drawn, so asking egui for `CursorIcon::Progress` in the middle
+/// of a blocking call would show up only after the call ended. On
+/// Windows this sets the cursor directly instead; elsewhere it is a
+/// no-op (nothing repaints while the UI thread is busy). Unit tests
+/// compile it out so a test run never changes the mouse pointer.
+pub(crate) struct BusyCursor {
+    #[cfg(all(target_os = "windows", not(test)))]
+    saved: *mut core::ffi::c_void,
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+impl BusyCursor {
+    pub(crate) fn new() -> Self {
+        #[link(name = "user32")]
+        extern "system" {
+            fn LoadCursorW(hinstance: *mut core::ffi::c_void, lpcursorname: *const u16) -> *mut core::ffi::c_void;
+            fn SetCursor(hcursor: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+            fn GetCursor() -> *mut core::ffi::c_void;
+        }
+        // IDC_WAIT = 32514; MAKEINTRESOURCEW passes the id as the pointer.
+        const IDC_WAIT: usize = 32514;
+        // SAFETY: GetCursor/SetCursor only read and set the cursor;
+        // IDC_WAIT is the system's own wait cursor resource.
+        unsafe {
+            let saved = GetCursor();
+            let wait = LoadCursorW(core::ptr::null_mut(), IDC_WAIT as *const u16);
+            if !wait.is_null() { SetCursor(wait); }
+            Self { saved }
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+impl Drop for BusyCursor {
+    fn drop(&mut self) {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetCursor(hcursor: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        }
+        // SAFETY: restores the exact cursor handle saved in new().
+        unsafe { SetCursor(self.saved); }
+    }
+}
+
+#[cfg(not(all(target_os = "windows", not(test))))]
+impl BusyCursor {
+    pub(crate) fn new() -> Self { Self {} }
+}
+
 /// Zoom that fits an image inside `space`, as the single-image View does:
 /// shrink to fit when the photo is larger than the window, but NEVER
 /// enlarge it past 100% (1.0). A small photo therefore sits at its true
@@ -287,6 +342,8 @@ enum ToolbarIcon {
     EyeOff,
     /// Two opposing arrows: "someone else".
     Swap,
+    /// A cross: "not a face".
+    NoFace,
     /// A magnifier: "discover / look for unknowns".
     Search,
 }
@@ -447,6 +504,12 @@ fn paint_toolbar_icon(painter: &egui::Painter, icon: ToolbarIcon, c: egui::Pos2,
             // A magnifier: lens circle plus a handle.
             painter.circle_stroke(at(-1.5, -1.5), 4.6, stroke);
             painter.line_segment([at(1.8, 1.8), at(h * 0.85, h * 0.85)], Stroke::new(2.0_f32, color));
+        }
+        ToolbarIcon::NoFace => {
+            // A bold cross.
+            let k = h * 0.62;
+            painter.line_segment([at(-k, -k), at(k, k)], Stroke::new(2.0_f32, color));
+            painter.line_segment([at(k, -k), at(-k, k)], Stroke::new(2.0_f32, color));
         }
     }
 }
@@ -6704,6 +6767,7 @@ impl ImageApp {
     /// Right-click → Exclude from Cache (folder tree and folder
     /// tiles): forgets the exclusion's whole branch in the database.
     fn exclude_folder_from_cache(&mut self, folder: &Path) {
+        let _busy = BusyCursor::new();
         let name = display_name_for_path(folder);
         let removed = match &self.photo_cache {
             Some(c) => match c.lock() {
@@ -6816,6 +6880,7 @@ impl ImageApp {
                 return Ok(format!("Already using the database at {}", dest.display()));
             }
         }
+        let _busy = BusyCursor::new();
         if let Some(par) = dest.parent() {
             fs::create_dir_all(par).map_err(|e| format!("database folder {}: {}", par.display(), e))?;
         }
@@ -7920,6 +7985,7 @@ impl ImageApp {
             self.set_status("Crop cleared — picture unchanged".to_string());
             return;
         }
+        let _busy = BusyCursor::new();
         match thumbnails::open_image_displayed(&c.path) {
             Ok(img) => {
                 let cropped = apply_crop_frac(&img, c.rect);
@@ -7990,6 +8056,7 @@ impl ImageApp {
     /// View switches straight to the straightened photo.
     fn straighten_apply(&mut self) {
         let Some(s) = self.straighten.take() else { return };
+        let _busy = BusyCursor::new();
         match thumbnails::open_image_displayed(&s.path) {
             Ok(img) => {
                 let corr = straighten_state_correction(&s, img.width(), img.height());
@@ -12220,17 +12287,21 @@ impl ImageApp {
     fn map_items(&self) -> Vec<(usize, MapKind)> {
         let mut out: Vec<(usize, MapKind)> = Vec::new();
         let mut seen: HashSet<usize> = HashSet::new();
+        // Only photos with a real GPS position get a pin: a photo
+        // without GPS is left off the map (no made-up approximate pin).
+        let has_gps = |i: usize| self.photos.get(i).map_or(false, |p| p.gps.is_some());
         for p in &self.basket {
             if let Some(i) = self.photos.iter().position(|x| &x.path == p) {
-                if seen.insert(i) { out.push((i, MapKind::Basket)); }
+                if has_gps(i) && seen.insert(i) { out.push((i, MapKind::Basket)); }
             }
         }
         for &i in &self.selected {
+            if !has_gps(i) { continue; }
             if let Some(pos) = out.iter().position(|(j, _)| *j == i) { out[pos].1 = MapKind::Selected; }
             else if seen.insert(i) { out.push((i, MapKind::Selected)); }
         }
         for (i, _) in self.photos.iter().enumerate() {
-            if seen.insert(i) { out.push((i, MapKind::Folder)); }
+            if has_gps(i) && seen.insert(i) { out.push((i, MapKind::Folder)); }
         }
         out
     }
@@ -12248,8 +12319,9 @@ impl ImageApp {
         self.map_pan = Vec2::ZERO;
         let pts: Vec<(f64, f64)> = self.photos.iter().filter_map(|p| p.gps).collect();
         if pts.is_empty() {
-            self.map_center_ll = Some((43.65, -79.38));
-            self.map_tile_zoom = 12;
+            // Nothing to pin: show the whole world at the widest zoom.
+            self.map_center_ll = Some((0.0, 0.0));
+            self.map_tile_zoom = 2;
             return;
         }
         if pts.len() == 1 {
@@ -12317,14 +12389,11 @@ impl ImageApp {
         let (clat, clon) = self.map_center_ll.unwrap_or_else(|| self.map_center());
         // Project the photo's exact GPS with the same Web-Mercator maths
         // as the tiles, so the pin sits on the same spot as on
-        // openstreetmap.org. Photos without GPS get a deterministic
-        // small offset around the centre (labelled approximate in the UI).
-        let (lat, lon) = match p.gps {
-            Some((a, o)) => (a, o),
-            None => {
-                let h = p.name.bytes().fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b as u64));
-                (clat + ((h % 1000) as f64 / 1000.0 - 0.5) * 0.03, clon + ((h % 97) as f64 / 97.0 - 0.5) * 0.03)
-            }
+        // openstreetmap.org. Photos without GPS are not plotted on the
+        // map; if one is asked for anyway, it has no made-up position and
+        // stays at the map centre.
+        let Some((lat, lon)) = p.gps else {
+            return egui::pos2(rect.center().x + self.map_pan.x, rect.center().y + self.map_pan.y);
         };
         let zoom = self.map_tile_zoom;
         let (wx, wy) = world_xy(lat, lon, zoom);
@@ -12356,7 +12425,7 @@ impl ImageApp {
                 ui.label(RichText::new(l).color(TXT).size(12.0));
                 ui.add_space(10.0);
             }
-            ui.label(RichText::new("Real OpenStreetMap tiles — pins with GPS sit exactly where the photo was taken; pins without GPS are approximate").color(MUTED).size(11.5));
+            ui.label(RichText::new("Real OpenStreetMap tiles — pins sit exactly where the photo's GPS was taken; photos without GPS are not shown").color(MUTED).size(11.5));
         });
         let avail = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail.x, (avail.y - 38.0).max(200.0)), Sense::click_and_drag());
@@ -12482,13 +12551,9 @@ impl ImageApp {
             painter.text(p, Align2::CENTER_CENTER, format!("{}", n + 1), FontId::proportional(11.0), Color32::WHITE);
             if is_hover {
                 let name = &self.photos[idx].name;
-                // No coordinates in the tooltip either — just whether
-                // the pin is exact or approximate.
-                let gps_txt = match self.photos[idx].gps {
-                    Some(_) => "\n(GPS in photo)".to_string(),
-                    None => "\n(no GPS in photo - approximate pin)".to_string(),
-                };
-                let txt = format!("{}{}", name, gps_txt);
+                // No coordinates in the tooltip either — just that the
+                // pin comes from the GPS in the photo.
+                let txt = format!("{}\n(GPS in photo)", name);
                 // White backing so the label stays readable over real tiles.
                 let galley = painter.layout_no_wrap(txt, FontId::proportional(12.0), Color32::from_rgb(40, 40, 40));
                 let sz = galley.size();
@@ -12511,9 +12576,16 @@ impl ImageApp {
         if resp.double_clicked() {
             if let Some(i) = hover_idx { self.open_in_view(i); }
         }
+        if items.is_empty() {
+            painter.text(rect.center(), Align2::CENTER_CENTER,
+                "No photos with GPS in this view.",
+                FontId::proportional(15.0), Color32::from_rgb(90, 85, 70));
+        }
         // side list under map summary
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{} photos plotted · {} selected · {} in basket · OpenStreetMap zoom {} · {} tiles loaded", items.len(), self.selected.len(), self.basket.len(), self.map_tile_zoom, self.map_tiles.len())).color(MUTED).size(12.0));
+            let no_gps = self.photos.len().saturating_sub(items.len());
+            let no_gps_txt = if no_gps > 0 { format!(" · {} without GPS not shown", no_gps) } else { String::new() };
+            ui.label(RichText::new(format!("{} photos plotted{} · {} selected · {} in basket · OpenStreetMap zoom {} · {} tiles loaded", items.len(), no_gps_txt, self.selected.len(), self.basket.len(), self.map_tile_zoom, self.map_tiles.len())).color(MUTED).size(12.0));
             if ui.button(RichText::new("Open selected in View").color(TXT).size(12.0)).clicked() {
                 if let Some(i) = self.current_photo() { self.open_in_view(i); }
             }
@@ -12533,6 +12605,9 @@ impl ImageApp {
         // basket photos when any are picked (even just one), and
         // only the whole folder when nothing is picked at all.
         if idxs.is_empty() { idxs = (0..self.photos.len()).collect(); }
+        // A photo with no time (taken == 0: no EXIF date and no usable
+        // file time) has no place on a time line, so leave it out.
+        idxs.retain(|i| self.photos[*i].taken > 0);
         idxs.sort_by_key(|i| self.photos[*i].taken);
         idxs
     }
@@ -13648,6 +13723,7 @@ impl ImageApp {
                                     }
                                 }
                                 if ui.button("Compact Database").clicked() {
+                                    let _busy = BusyCursor::new();
                                     let res = self.photo_cache.as_ref().and_then(|c| c.lock().ok().map(|g| g.compact()));
                                     self.cache_maint_msg = match res {
                                         Some(Ok((before, after))) => format!(
@@ -13659,6 +13735,7 @@ impl ImageApp {
                                     };
                                 }
                                 if ui.button("Remove Missing Files...").clicked() {
+                                    let _busy = BusyCursor::new();
                                     let removed = self.with_cache(|c| c.prune_missing_files()).unwrap_or(0);
                                     let faces_removed = self.face_store.as_ref()
                                         .and_then(|sa| sa.lock().ok().map(|st| st.prune_missing_images()))
@@ -13686,6 +13763,7 @@ impl ImageApp {
                                 if self.cache_confirm_all {
                                     ui.label(RichText::new("Remove ALL cached photos?").strong().color(TXT));
                                     if ui.button("Remove All").clicked() {
+                                        let _busy = BusyCursor::new();
                                         let n = self.with_cache(|c| c.clear_all()).unwrap_or(0);
                                         self.cache_confirm_all = false;
                                         self.cache_maint_msg = format!("Cleared the whole cache ({} photo(s) removed).", n);
@@ -13705,6 +13783,7 @@ impl ImageApp {
                                 if self.cache_confirm_purge_ignored {
                                     ui.label(RichText::new("Remove all ignored faces from the face DB?").strong().color(TXT));
                                     if ui.button("Remove Ignored Faces & Compact").clicked() {
+                                        let _busy = BusyCursor::new();
                                         self.cache_confirm_purge_ignored = false;
                                         let res = self.face_store.as_ref().and_then(|sa| sa.lock().ok().map(|st| {
                                             let n = st.purge_ignored()?;
@@ -13728,6 +13807,7 @@ impl ImageApp {
                                     self.cache_confirm_purge_ignored = true;
                                 }
                                 if ui.button("Compact Face DB").clicked() {
+                                    let _busy = BusyCursor::new();
                                     let res = self.face_store.as_ref().and_then(|sa| sa.lock().ok().map(|st| st.compact()));
                                     self.cache_maint_msg = match res {
                                         Some(Ok((before, after))) => format!(
@@ -21468,6 +21548,8 @@ mod folder_selection_tests {
         // from folder order.
         app.photos[0].taken = 200;
         app.photos[1].taken = 100;
+        app.photos[0].gps = Some((43.6532, -79.3832));
+        app.photos[1].gps = Some((43.6532, -79.3832));
 
         // One selected photo: the time line is just that photo.
         assert_eq!(app.timeline_items(), vec![0], "a single selection narrows the time line to it");
@@ -21484,6 +21566,15 @@ mod folder_selection_tests {
         app.basket.clear();
         assert_eq!(app.timeline_items(), vec![1, 0], "no picks: the time line is the folder, oldest first");
         assert_eq!(app.map_items(), vec![(0, MapKind::Folder), (1, MapKind::Folder)]);
+
+        // A photo without GPS is left off the map; a photo without a
+        // time is left off the time line.
+        app.photos[0].gps = None;
+        assert_eq!(app.map_items(), vec![(1, MapKind::Folder)], "no GPS, no pin");
+        app.selected = vec![0];
+        assert_eq!(app.map_items(), vec![(1, MapKind::Folder)], "a selected no-GPS photo still gets no pin");
+        app.photos[1].taken = 0;
+        assert_eq!(app.timeline_items(), vec![0], "no time, no time-line entry (0 is skipped)");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -8,7 +8,7 @@ not placeholders:
 - **Map** plots the selected photos (blue pins), basket photos
   (orange pins) and the rest of the folder (grey) on real
   OpenStreetMap tiles at each photo's exact GPS coordinates
-  (photos without GPS get an approximate pin). The first view
+  (photos without GPS are not shown on the map). The first view
   needs an internet connection; tiles are then cached. Drag to
   pan, scroll to zoom, and click a pin then press Enter to view
   that photo.
@@ -440,15 +440,17 @@ a person's page — each lands at the top of the list.
 - **Suggestions, never auto-confirmations.** Once a person has a
   few confirmed photos, matching proposes who is who across the
   archive. Strong matches appear in the viewer; the rest wait in
-  that person's **Review suggestions** tab. There, three obvious
-  filled tabs say what ticking a face means — **Correct** (confirm
-  as this person), **Stranger — ignore** (ignore the ticked faces
-  for *everyone*, so background strangers stop bouncing from
-  person to person as you review each one), or **Someone else**
-  (assign the ticked faces to a person you choose) — then Commit
-  acts only on the ticked faces. Unticked faces simply stay
-  suggested for this person, here and if you switch away and come
-  back. An ignored stranger is hidden by default, but turn
+  that person's **Review suggestions** tab. A persistent right-side
+  action panel chooses **Correct** (confirm as this person),
+  **Stranger — ignore** (ignore for every person),
+  **Someone else** (assign to a chosen person), or **Not a face**
+  (hide a false detection). Clicking a thumbnail applies the active
+  mode immediately; **Open photo** opens it for inspection instead.
+  **Apply to all (count)** applies the active mode to the entire
+  current person's queue. Individual and batch actions can be undone.
+  The right panel also offers **Oldest first**; leave it off to sort
+  by match strength.
+  An ignored stranger is hidden by default, but turn
   **Unrecognised** on in its original photo's Faces bar to find it
   again there: **Unignore (show again)** — or naming it — learns
   it later, exactly the “company photo, learn a teammate months
@@ -458,7 +460,11 @@ a person's page — each lands at the top of the list.
   face is compared mostly with 2014 faces), a birth year helps
   more, and each person may have **eras** (Infant, Child, Teen…)
   — one person with labelled chapters, fine-tuned by dragging
-  their segments on the timeline. Matching combines a person's
+  their segments on the timeline or using **Edit** for exact dates.
+  Open **Manage eras** for adding, renaming, deleting or proposing
+  eras; proposals are only saved when you accept them. The
+  **Filter by era** dropdown in Gallery filters confirmed faces;
+  it does not filter Review suggestions. Matching combines a person's
   eras into that person's one score first — a face matching
   both the Child and Teen eras moderately counts for the
   person as a whole, not as two weak rivals — with each extra
@@ -477,7 +483,11 @@ a person's page — each lands at the top of the list.
   Clicking a known person's thumbnail opens their page (the Open
   button does the same); **Photos in Manage** goes to the folder
   view showing only that person's photos, with a banner there
-  naming the filter and a way to clear it.
+  naming the filter and a way to clear it. On a person's page,
+  **Person details** holds Rename, birth/active dates, Hidden, Merge
+  and Remove person; unsaved changes are indicated in its header.
+  The date graph appears above Gallery and Review suggestions.
+  Confirmed faces in Gallery are newest first; undated faces follow.
 - **Your old hand-sorted folders** can be imported (Face
   settings → *Import people from folders*): each subfolder
   becomes a person and its crops become starting examples.
@@ -488,9 +498,19 @@ a person's page — each lands at the top of the list.
   The command-line/MCP `info` output also reports each photo's
   confirmed `people`, so the bulk description tool can reuse the
   names instead of duplicating them.
+- **Gallery face actions:** Gallery cards have an **Actions…** control
+  that opens a persistent right-side panel. Choose **Open**,
+  **Set representative**, **Flag low quality**, or **Move**. In Move
+  mode choose **Unknown**, **Not a face**, a person, or a person and
+  era, then click thumbnails to apply it immediately. **Unknown** and
+  **Not a face** moves are reversible with Undo.
+  The thumbnails remain upright even for photos with EXIF orientation:
+  face indexing and thumbnail crops use the same displayed-pixel
+  orientation as the full photo.
 - **Removing:** on a person's page, each face photo has a
-  **Remove** button beside Open (next to Move… and Flag low
-  quality): it takes just that face off the person — the photo
+  **Remove** button on hover and in its **⋯** menu beside Open
+  (the same menu holds representative and quality actions):
+  it takes just that face off the person — the photo
   itself is untouched, the face stays as an unrecognised
   unknown, and Undo (Ctrl+Z) brings the assignment back. Every
   card in the People list likewise has a **Remove** button

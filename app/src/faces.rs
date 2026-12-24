@@ -64,7 +64,7 @@ pub const MODEL_ID: &str = "crop128-v1";
 /// overlapping tiles, measured eye/nose/mouth landmarks instead
 /// of box-estimated ones), so folders indexed before it are
 /// re-detected once with the better boxes and alignment.
-pub const INDEX_VERSION: i64 = 5;
+pub const INDEX_VERSION: i64 = 6;
 pub const EMBEDDING_DIM: usize = 128;
 /// A confirmed face only *trains* matching at or above this quality
 /// (design 6.6 "gallery-worthy"); lower-quality confirmations are
@@ -2405,6 +2405,13 @@ impl FaceStore {
         self.conn.execute("INSERT INTO eras(person_id,label,start_date,end_date,origin,sort_order) VALUES(?1,?2,?3,?4,?5,?6)", params![person_id, label, start, end, origin, ord]).map_err(|e| e.to_string())?;
         Ok(self.conn.last_insert_rowid())
     }
+    pub fn accept_proposed_eras(&self, person_id: i64, eras: &[Era]) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        for era in eras {
+            self.add_era(person_id, &era.label, era.start_date.as_deref(), era.end_date.as_deref(), "proposed")?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
     pub fn update_era(&self, era: &Era) -> Result<(), String> {
         self.conn.execute("UPDATE eras SET label=?1,start_date=?2,end_date=?3 WHERE id=?4", params![era.label, era.start_date, era.end_date, era.id]).map(|_| ()).map_err(|e| e.to_string())
     }
@@ -3417,6 +3424,7 @@ pub struct PendingMismatch {
     pub era_id: Option<i64>,
     pub message: String,
     pub folder: PathBuf,
+    pub rerun_matching: bool,
 }
 
 /// How a confirm attempt in the viewer ended: the face is named
@@ -3427,6 +3435,15 @@ pub enum ConfirmOutcome {
     Confirmed,
     DeferredMismatch,
     Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GalleryAction {
+    #[default]
+    Open,
+    Representative,
+    LowQuality,
+    Move,
 }
 
 /// What ticking a face in Review suggestions means right now.
@@ -3442,6 +3459,10 @@ pub enum ReviewAction {
     Correct,
     Stranger,
     SomeoneElse,
+    /// The suggestion is not a face at all (false detection):
+    /// mark it "not a face", hidden and excluded from matching and
+    /// clustering.
+    NotAFace,
 }
 
 pub struct FaceUiState {
@@ -3472,6 +3493,14 @@ pub struct FaceUiState {
     /// For the SomeoneElse commit: the person ticked faces are
     /// assigned to instead of the person whose page is open.
     pub review_target: Option<i64>,
+    pub review_person_search: String,
+    pub moving_faces: bool,
+    pub gallery_action: GalleryAction,
+    pub move_source_person: Option<i64>,
+    pub move_target_person: Option<i64>,
+    pub move_target_era: Option<i64>,
+    pub move_era_auto: bool,
+    pub move_person_search: String,
     pub show_add_person: bool,
     pub new_name: String,
     pub new_birth: String,
@@ -3497,6 +3526,7 @@ pub struct FaceUiState {
     pub fix_date_text: String,
     pub apply_fix_to_folder: bool,
     pub undo: Option<FaceUndo>,
+    pub undo_batch: Option<Vec<FaceUndo>>,
     pub tex_cache: HashMap<i64, egui::TextureHandle>,
     pub index_rx: Option<mpsc::Receiver<IndexMsg>>,
     pub index_progress: (usize, usize),
@@ -3508,6 +3538,9 @@ pub struct FaceUiState {
     pub era_label: String,
     pub era_start: String,
     pub era_end: String,
+    pub era_editing: Option<i64>,
+    pub open_era_editor: bool,
+    pub open_person_details: bool,
     pub proposed_eras: Vec<Era>,
     pub person_name_edit: String,
     pub person_birth_edit: String,
@@ -3527,15 +3560,21 @@ impl FaceUiState {
             review_tab: false, era_filter: None, search: String::new(), sort_mode: 0,
             review_sort_date: false, review_picks: HashSet::new(), review_inited_for: None,
             review_action: ReviewAction::Correct, review_target: None,
+            review_person_search: String::new(),
+            moving_faces: false, move_source_person: None, move_target_person: None,
+            gallery_action: GalleryAction::Open,
+            move_target_era: None, move_era_auto: true, move_person_search: String::new(),
             show_add_person: false, new_name: String::new(), new_birth: String::new(),
             new_active_from: String::new(), new_active_to: String::new(),
             faces_on: false, picker_dismissed: false, show_unrecognised: false, add_face_mode: false, add_drag_start: None,
             selected_face: None, name_entry: String::new(), recent_people: Vec::new(), pending_mismatch: None,
             fix_date_text: String::new(), apply_fix_to_folder: false, undo: None,
+            undo_batch: None,
             tex_cache: HashMap::new(), index_rx: None, index_progress: (0, 0),
             tried_view_paths: HashSet::new(), show_settings: false, confirm_delete_all: false,
             cluster_names: HashMap::new(), snoozed_clusters: HashSet::new(),
             era_label: String::new(), era_start: String::new(), era_end: String::new(),
+            era_editing: None, open_era_editor: false, open_person_details: false,
             proposed_eras: Vec::new(), person_name_edit: String::new(), person_birth_edit: String::new(),
             person_from_edit: String::new(), person_to_edit: String::new(), merge_target: None,
             delete_person_confirm_for: None,
@@ -3544,19 +3583,43 @@ impl FaceUiState {
     fn reset_person_edits(&mut self, store: &FaceStore, person_id: i64) {
         if let Some(p) = store.person(person_id) {
             self.person_name_edit = p.name.clone();
-            self.person_birth_edit = year_of_date_str(p.birth_date.as_deref());
-            self.person_from_edit = year_of_date_str(p.active_from.as_deref());
-            self.person_to_edit = year_of_date_str(p.active_to.as_deref());
+            self.person_birth_edit = p.birth_date.clone().unwrap_or_default();
+            self.person_from_edit = p.active_from.clone().unwrap_or_default();
+            self.person_to_edit = p.active_to.clone().unwrap_or_default();
         }
         self.edit_for = Some(person_id);
         self.review_picks.clear();
         self.review_inited_for = None;
         self.review_action = ReviewAction::Correct;
         self.review_target = None;
+        self.review_person_search.clear();
+        self.moving_faces = false;
+        self.gallery_action = GalleryAction::Open;
+        self.move_source_person = None;
+        self.move_target_person = None;
+        self.move_target_era = None;
+        self.move_era_auto = true;
+        self.move_person_search.clear();
         self.proposed_eras.clear();
         self.era_filter = None;
+        self.clear_era_editor();
+        self.open_era_editor = false;
+        self.open_person_details = false;
         self.delete_person_confirm_for = None;
         self.merge_target = None;
+    }
+    fn clear_era_editor(&mut self) {
+        self.era_editing = None;
+        self.era_label.clear();
+        self.era_start.clear();
+        self.era_end.clear();
+    }
+    fn edit_era(&mut self, era: &Era) {
+        self.era_editing = Some(era.id);
+        self.era_label = era.label.clone();
+        self.era_start = era.start_date.clone().unwrap_or_default();
+        self.era_end = era.end_date.clone().unwrap_or_default();
+        self.open_era_editor = true;
     }
     /// The tick selection a Review mode starts with: Correct
     /// starts with every suggestion ticked (the long-standing
@@ -3569,13 +3632,14 @@ impl FaceUiState {
     pub fn review_starting_picks(action: ReviewAction, suggestion_ids: &[i64]) -> HashSet<i64> {
         match action {
             ReviewAction::Correct => suggestion_ids.iter().copied().collect(),
-            ReviewAction::Stranger | ReviewAction::SomeoneElse => HashSet::new(),
+            ReviewAction::Stranger | ReviewAction::SomeoneElse | ReviewAction::NotAFace => HashSet::new(),
         }
     }
     /// Switch the Review commit mode and start that mode's tick
     /// selection fresh (see `review_starting_picks`), so ticks
     /// meant for one job can never be committed as another.
     pub fn set_review_action(&mut self, action: ReviewAction, suggestion_ids: &[i64]) {
+        if self.review_action == action && self.review_inited_for.is_some() { return; }
         self.review_action = action;
         self.review_picks = Self::review_starting_picks(action, suggestion_ids);
     }
@@ -3626,6 +3690,68 @@ fn year_input_to_date(s: &str) -> Option<String> {
     if let Ok(y) = t.parse::<i64>() { return Some(y.to_string()); }
     if date_str_to_secs(t).is_some() { return Some(t.to_string()); }
     None
+}
+
+fn face_date_edit(input: &str) -> Result<Option<String>, String> {
+    let input = input.trim();
+    if input.is_empty() { return Ok(None); }
+    if let Some(secs) = date_str_to_secs(input) {
+        if matches!(secs_to_year(secs), Some(1..=9999)) {
+            return Ok(Some(input.to_string()));
+        }
+    }
+    Err("Enter a valid year or date (YYYY-MM-DD).".to_string())
+}
+
+fn face_era_dates(start: &str, end: &str) -> Result<(Option<String>, Option<String>), String> {
+    let start = face_date_edit(start)?;
+    let end = face_date_edit(end)?;
+    if let (Some(s), Some(e)) = (start.as_deref().and_then(date_str_to_secs), end.as_deref().and_then(date_str_to_secs)) {
+        if s > e { return Err("The era's start must be on or before its end.".to_string()); }
+    }
+    Ok((start, end))
+}
+
+fn face_person_summary(person: &Person, confirmed: usize) -> String {
+    let mut parts = vec![format!("{confirmed} confirmed")];
+    if let Some(birth) = person.birth_secs().and_then(secs_to_year) { parts.push(format!("Born {birth}")); }
+    match (person.active_from_secs().and_then(secs_to_year), person.active_to_secs().and_then(secs_to_year)) {
+        (Some(from), Some(to)) => parts.push(format!("Active {from}–{to}")),
+        (Some(from), None) => parts.push(format!("Active from {from}")),
+        (None, Some(to)) => parts.push(format!("Active to {to}")),
+        (None, None) => {}
+    }
+    if person.hidden { parts.push("Hidden".to_string()); }
+    parts.join(" · ")
+}
+
+fn face_era_range(era: &Era) -> String {
+    match (era.start_date.as_deref(), era.end_date.as_deref()) {
+        (Some(s), Some(e)) => format!("{s}–{e}"),
+        (Some(s), None) => format!("{s} onward"),
+        (None, Some(e)) => format!("through {e}"),
+        (None, None) => "no dates set".to_string(),
+    }
+}
+
+fn face_timeline_bounds(person: &Person, coverage: &[(i64, i64)], eras: &[Era]) -> Option<(i64, i64)> {
+    let years = coverage.iter().map(|(year, _)| *year)
+        .chain(person.birth_secs().and_then(secs_to_year))
+        .chain(eras.iter().flat_map(|era| [era.start_secs().and_then(secs_to_year), era.end_secs().and_then(secs_to_year)]).flatten());
+    let (mut lo, mut hi) = years.fold((None, None), |(lo, hi): (Option<i64>, Option<i64>), y| {
+        (Some(lo.map_or(y, |v| v.min(y))), Some(hi.map_or(y, |v| v.max(y))))
+    });
+    if lo.is_none() { return None; }
+    if lo == hi { hi = hi.map(|y| y + 1); }
+    if let Some(start) = lo.as_mut() { *start = (*start).clamp(1, 9999); }
+    if let Some(end) = hi.as_mut() { *end = (*end).clamp(1, 9999); }
+    Some((lo?, hi?))
+}
+
+fn face_timeline_plot(rect: egui::Rect, has_eras: bool) -> egui::Rect {
+    let mut plot = rect.shrink2(egui::vec2(8.0, 0.0));
+    if has_eras { plot.set_right((plot.right() - 40.0).max(plot.left() + 1.0)); }
+    plot
 }
 
 impl FaceStore {
@@ -3827,6 +3953,7 @@ impl crate::ImageApp {
     /// folder filter, selected face, cached face thumbnails) and
     /// refreshes the counts, so the card vanishes at once.
     pub fn face_delete_person(&mut self, person_id: i64, erase_faces: bool) {
+        let _busy = crate::BusyCursor::new();
         let name = self.face_ui.summaries.iter().find(|s| s.person.id == person_id)
             .map(|s| s.person.name.clone()).unwrap_or_else(|| "That person".to_string());
         let confirmed = self.face_ui.summaries.iter().find(|s| s.person.id == person_id)
@@ -3874,6 +4001,7 @@ impl crate::ImageApp {
         self.face_ui.summaries = store.people_with_counts();
         self.face_ui.photo_people = store.photo_people();
         self.face_ui.pending_total = store.stats().2;
+        self.face_ui.tex_cache.clear();
         if let Some((pid, _)) = &self.face_ui.person_filter {
             self.face_ui.filter_paths = store.paths_for_person(*pid);
         }
@@ -3888,6 +4016,7 @@ impl crate::ImageApp {
                 }
                 Ok(IndexMsg::Done { outcomes, faces }) => {
                     self.face_ui.index_rx = None;
+                    let _busy = crate::BusyCursor::new();
                     // End-of-scan cleanup: unknown/ignored faces from
                     // deleted photos or excluded folders go, then the
                     // face database is compacted when anything was
@@ -4023,7 +4152,22 @@ impl crate::ImageApp {
         }
     }
     pub fn face_do_undo(&mut self) {
+        if let Some(batch) = self.face_ui.undo_batch.take() {
+            if let Some(store_arc) = self.face_store.clone() {
+                if let Ok(store) = store_arc.lock() {
+                    for undo in &batch {
+                        let _ = store.restore(undo);
+                    }
+                    let settings = store.settings();
+                    let _ = store.run_matching(&settings);
+                }
+            }
+            self.face_refresh();
+            self.set_status(format!("Undone batch action for {} face(s).", batch.len()));
+            return;
+        }
         let Some(u) = self.face_ui.undo.take() else { return };
+        let _busy = crate::BusyCursor::new();
         if let Some(store_arc) = &self.face_store {
             if let Ok(store) = store_arc.lock() {
                 let _ = store.restore(&u);
@@ -4057,6 +4201,7 @@ impl crate::ImageApp {
         None
     }
     fn face_confirm_now(&mut self, face_id: i64, person_id: i64, era_id: Option<i64>) -> bool {
+        let _busy = crate::BusyCursor::new();
         let Some(store_arc) = self.face_store.clone() else { return false };
         self.face_push_undo(face_id, "confirm a face");
         let ok = {
@@ -4070,10 +4215,30 @@ impl crate::ImageApp {
         }
         ok
     }
+    fn face_confirm_now_without_matching(&mut self, face_id: i64, person_id: i64, era_id: Option<i64>) -> bool {
+        let _busy = crate::BusyCursor::new();
+        let Some(store_arc) = self.face_store.clone() else { return false };
+        self.face_push_undo(face_id, "confirm a face");
+        let ok = {
+            let Ok(store) = store_arc.lock() else { return false };
+            store.confirm_face(face_id, person_id, era_id).is_ok()
+        };
+        if ok {
+            self.face_ui.note_recent_person(person_id);
+            self.face_refresh();
+        }
+        ok
+    }
     /// Confirm with the date-mismatch prompt in front (design 6.2),
     /// reporting exactly how it ended so the big-view panel can
     /// close itself once a pick is actually completed.
     pub fn face_try_confirm_outcome(&mut self, face_id: i64, person_id: i64, era_id: Option<i64>) -> ConfirmOutcome {
+        self.face_try_confirm_outcome_inner(face_id, person_id, era_id, true)
+    }
+    fn face_try_confirm_review_outcome(&mut self, face_id: i64, person_id: i64, era_id: Option<i64>) -> ConfirmOutcome {
+        self.face_try_confirm_outcome_inner(face_id, person_id, era_id, false)
+    }
+    fn face_try_confirm_outcome_inner(&mut self, face_id: i64, person_id: i64, era_id: Option<i64>, rerun_matching: bool) -> ConfirmOutcome {
         let Some(store_arc) = &self.face_store else { return ConfirmOutcome::Failed };
         let loaded = {
             let Ok(store) = store_arc.lock() else { return ConfirmOutcome::Failed };
@@ -4089,11 +4254,16 @@ impl crate::ImageApp {
             self.face_ui.fix_date_text = default_year;
             self.face_ui.apply_fix_to_folder = false;
             self.face_ui.pending_mismatch = Some(PendingMismatch {
-                face_id, person_id, era_id, message: msg, folder: face.image_path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
+                face_id, person_id, era_id, message: msg, folder: face.image_path.parent().map(|p| p.to_path_buf()).unwrap_or_default(), rerun_matching,
             });
             return ConfirmOutcome::DeferredMismatch;
         }
-        if self.face_confirm_now(face_id, person_id, era_id) {
+        let confirmed = if rerun_matching {
+            self.face_confirm_now(face_id, person_id, era_id)
+        } else {
+            self.face_confirm_now_without_matching(face_id, person_id, era_id)
+        };
+        if confirmed {
             self.set_status(format!("Confirmed as {}.", person.name));
             ConfirmOutcome::Confirmed
         } else {
@@ -4125,7 +4295,12 @@ impl crate::ImageApp {
                 }
             }
         }
-        if self.face_confirm_now(pm.face_id, pm.person_id, pm.era_id) {
+        let confirmed = if pm.rerun_matching {
+            self.face_confirm_now(pm.face_id, pm.person_id, pm.era_id)
+        } else {
+            self.face_confirm_now_without_matching(pm.face_id, pm.person_id, pm.era_id)
+        };
+        if confirmed {
             self.set_status("Face assigned.".to_string());
             true
         } else {
@@ -4289,6 +4464,10 @@ fn people_mode_chip(ui: &mut egui::Ui, selected: bool, icon: crate::ToolbarIcon,
         .on_hover_text(hover)
 }
 
+fn face_gallery_order(a: (Option<i64>, i64), b: (Option<i64>, i64)) -> std::cmp::Ordering {
+    b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+}
+
 fn face_initials(name: &str) -> String {
     name.split_whitespace().take(2).map(|w| w.chars().next().unwrap_or('?')).collect::<String>().to_uppercase()
 }
@@ -4324,6 +4503,12 @@ impl crate::ImageApp {
         self.face_ui.selected_person = None;
         self.face_ui.edit_for = None;
         self.face_ui.review_tab = false;
+        self.face_ui.moving_faces = false;
+        self.face_ui.gallery_action = GalleryAction::Open;
+        self.face_ui.move_source_person = None;
+        self.face_ui.move_target_person = None;
+        self.face_ui.move_target_era = None;
+        self.face_ui.move_era_auto = true;
     }
 
     /// Whether the People list should start at the top this frame:
@@ -4360,14 +4545,24 @@ impl crate::ImageApp {
                     .unwrap_or((0, 0, 0, 0, 0, 0));
                 let mut stats_line = format!("{np} people · {nc} confirmed · {npend} to review · {nunk} unknown stored · {nimg} photos indexed");
                 if nign > 0 { stats_line.push_str(&format!(" · {nign} ignored")); }
-                ui.label(egui::RichText::new(stats_line).color(crate::MUTED).size(12.0));
+                if self.face_ui.selected_person.is_none() {
+                    ui.label(egui::RichText::new(stats_line).color(crate::MUTED).size(12.0));
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(egui::RichText::new("Face settings…").color(crate::TXT)).clicked() { self.face_ui.show_settings = true; }
                 if self.face_ui.undo.is_some() && ui.button(egui::RichText::new("Undo last face change").color(AMBER_FACE)).clicked() { self.face_do_undo(); }
-                if settings.enabled && ui.button(egui::RichText::new("Index this folder").color(crate::TXT)).clicked() { self.face_index_current_folder(); }
-                if settings.enabled && ui.button(egui::RichText::new("+ Add person").color(crate::TXT)).clicked() {
-                    self.face_ui.show_add_person = !self.face_ui.show_add_person;
+                if self.face_ui.selected_person.is_none() {
+                    if ui.button(egui::RichText::new("Face settings…").color(crate::TXT)).clicked() { self.face_ui.show_settings = true; }
+                    if settings.enabled && ui.button(egui::RichText::new("Index this folder").color(crate::TXT)).clicked() { self.face_index_current_folder(); }
+                    if settings.enabled && ui.button(egui::RichText::new("+ Add person").color(crate::TXT)).clicked() {
+                        self.face_ui.show_add_person = !self.face_ui.show_add_person;
+                    }
+                } else if settings.enabled {
+                    ui.menu_button(egui::RichText::new("Face tools").color(crate::TXT), |ui| {
+                        if ui.button("+ Add person").clicked() { self.face_ui.show_add_person = !self.face_ui.show_add_person; ui.close_menu(); }
+                        if ui.button("Index this folder").clicked() { self.face_index_current_folder(); ui.close_menu(); }
+                        if ui.button("Face settings…").clicked() { self.face_ui.show_settings = true; ui.close_menu(); }
+                    });
                 }
             });
         });
@@ -4417,26 +4612,68 @@ impl crate::ImageApp {
         // Discovering, Known people is hidden entirely instead of
         // still filling the page above the groups.
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Show:").color(crate::MUTED).size(12.0));
-            if people_mode_chip(ui, !settings.discover, crate::ToolbarIcon::People, "Known people", "Show the people you have named. Click a person's thumbnail (or Open) to open their page.").clicked() {
+                ui.label(egui::RichText::new("Show:").color(crate::MUTED).size(12.0));
+                if people_mode_chip(ui, !settings.discover && self.face_ui.selected_person.is_none(), crate::ToolbarIcon::People, "Known people", "Show the people you have named. Click a person's thumbnail (or Open) to open their page.").clicked() {
+                // Same as "Back to all people": leave any open person
+                // page so the all-people list really shows.
                 self.face_set_discover(false);
+                self.face_ui.selected_person = None;
+                self.face_ui.edit_for = None;
+                self.face_ui.review_tab = false;
             }
-            if people_mode_chip(ui, settings.discover, crate::ToolbarIcon::Search, "Discover unknowns", "Show only groups of still-unnamed faces that keep recurring, so you can name them in bulk. Known people are hidden while this is on.").clicked() {
+                if people_mode_chip(ui, settings.discover && self.face_ui.selected_person.is_none(), crate::ToolbarIcon::Search, "Discover unknowns", "Show only groups of still-unnamed faces that keep recurring, so you can name them in bulk. Known people are hidden while this is on.").clicked() {
+                // Leave any open person page too, so the unknown-face
+                // groups are actually on screen.
                 self.face_set_discover(true);
-            }
+                self.face_ui.selected_person = None;
+                self.face_ui.edit_for = None;
+                self.face_ui.review_tab = false;
+                }
         });
-        ui.label(egui::RichText::new(if settings.discover {
-            "Discovering unknowns: Known people are hidden below — only recurring unnamed faces are shown, so you can name (or ignore) a whole group at once."
-        } else {
-            "Known people: everyone you have named. Click a thumbnail to open that person."
-        }).color(crate::MUTED).size(11.5));
+        if self.face_ui.selected_person.is_none() {
+            ui.label(egui::RichText::new(if settings.discover {
+                "Discovering unknowns: only recurring unnamed faces are shown. Name or ignore a whole group at once."
+            } else {
+                "Everyone you have named. Click a thumbnail to open that person."
+            }).color(crate::MUTED).size(11.5));
+        }
         if self.face_ui.show_add_person {
             self.face_add_person_form(ui);
         }
         let people_reset = self.people_scroll_reset();
+        let show_move_panel = self.face_ui.selected_person.is_some()
+            && !self.face_ui.review_tab
+            && self.face_ui.moving_faces;
+        let show_review_panel = self.face_ui.selected_person.is_some()
+            && self.face_ui.review_tab;
+        let show_side_panel = show_move_panel || show_review_panel;
+        let side_width = if ui.available_width() < 760.0 { 220.0 } else { 260.0 };
+        if show_side_panel {
+            egui::SidePanel::right("people_face_action_panel")
+                .resizable(true)
+                .default_width(side_width)
+                .width_range(220.0..=420.0)
+                .frame(egui::Frame::none().fill(crate::TOP_BG))
+                .show_inside(ui, |ui| {
+                    if show_move_panel {
+                        if let Some(pid) = self.face_ui.selected_person {
+                            self.face_gallery_action_panel(ui, pid);
+                        }
+                    } else if show_review_panel {
+                        if let Some(pid) = self.face_ui.selected_person {
+                            if let Some((person, suggestions)) = self.face_store.as_ref().and_then(|sa| sa.lock().ok().and_then(|store| {
+                                store.person(pid).map(|person| (person, store.suggestions_for_person(pid)))
+                            })) {
+                                self.face_review_side_panel(ui, &person, &suggestions);
+                            }
+                        }
+                    }
+                });
+        }
+        let scroll_height = ui.available_height().max(1.0);
         let mut people_sa = egui::ScrollArea::vertical().id_source("people_scroll");
         if people_reset { people_sa = people_sa.vertical_scroll_offset(0.0); }
-        people_sa.show(ui, |ui| {
+        people_sa.max_height(scroll_height).auto_shrink([false, false]).show(ui, |ui| {
             if let Some(pid) = self.face_ui.selected_person {
                 self.face_person_detail(ui, ctx, pid);
             } else if settings.discover {
@@ -4452,6 +4689,7 @@ impl crate::ImageApp {
     }
     pub fn face_set_discover(&mut self, on: bool) {
         let Some(store_arc) = &self.face_store else { return };
+        let _busy = crate::BusyCursor::new();
         let Ok(store) = store_arc.lock() else { return };
         let mut s = store.settings();
         s.discover = on;
@@ -4478,6 +4716,7 @@ impl crate::ImageApp {
                 if name.is_empty() {
                     self.set_status("Give the person a name first.".to_string());
                 } else {
+                    let _busy = crate::BusyCursor::new();
                     let birth = year_input_to_date(&self.face_ui.new_birth);
                     let from = year_input_to_date(&self.face_ui.new_active_from);
                     let to = year_input_to_date(&self.face_ui.new_active_to);
@@ -4671,15 +4910,8 @@ impl crate::ImageApp {
             if ui.button(egui::RichText::new("‹ Back to all people").color(crate::TXT).size(13.0).strong())
                 .on_hover_text("Back to the all-people list — or just click the People tab at the top.")
                 .clicked() { back = true; }
-            ui.add(egui::TextEdit::singleline(&mut self.face_ui.person_name_edit).desired_width(180.0));
-            if ui.button(egui::RichText::new("Rename").color(crate::TXT)).clicked() {
-                let name = self.face_ui.person_name_edit.trim().to_string();
-                if !name.is_empty() {
-                    if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.rename_person(person_id, &name); } }
-                    self.face_refresh();
-                    self.set_status(format!("Renamed to {name}."));
-                }
-            }
+            ui.heading(egui::RichText::new(&person.name).color(crate::TXT).size(19.0).strong());
+            if ui.button(egui::RichText::new("Edit person").color(crate::TXT)).clicked() { self.face_ui.open_person_details = true; }
             if ui.button(egui::RichText::new("Photos in Manage").color(crate::TXT))
                 .on_hover_text(format!("Go to Manage (the folder view) showing only photos containing {}. Manage shows a filter banner you can clear to see everything again.", person.name))
                 .clicked() {
@@ -4689,62 +4921,121 @@ impl crate::ImageApp {
             }
         });
         if back && self.mode == crate::Mode::People { self.face_ui.selected_person = None; }
-        // Dates editor.
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Birth year").color(crate::MUTED).size(12.0));
-            ui.add(egui::TextEdit::singleline(&mut self.face_ui.person_birth_edit).desired_width(64.0));
-            ui.label(egui::RichText::new("Active").color(crate::MUTED).size(12.0));
-            ui.add(egui::TextEdit::singleline(&mut self.face_ui.person_from_edit).desired_width(56.0));
-            ui.label(egui::RichText::new("to").color(crate::MUTED).size(12.0));
-            ui.add(egui::TextEdit::singleline(&mut self.face_ui.person_to_edit).desired_width(56.0));
-            if ui.button(egui::RichText::new("Save dates").color(crate::TXT)).clicked() {
-                let (b, f, t) = (year_input_to_date(&self.face_ui.person_birth_edit), year_input_to_date(&self.face_ui.person_from_edit), year_input_to_date(&self.face_ui.person_to_edit));
-                if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() {
-                    let _ = st.update_person_dates(person_id, b.as_deref(), f.as_deref(), t.as_deref());
-                    let settings = st.settings();
-                    let _ = st.run_matching(&settings);
-                } }
-                self.face_refresh();
-                self.set_status("Dates saved — suggestions were re-scored with the new dates.".to_string());
-            }
-            let mut hidden = person.hidden;
-            if ui.checkbox(&mut hidden, egui::RichText::new("Hidden").color(crate::TXT).size(12.0)).changed() {
-                if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.set_person_hidden(person_id, hidden); } }
-                self.face_refresh();
-            }
-            if person.calibrated_threshold.map(|t| t > 0.0).unwrap_or(false) {
-                ui.label(egui::RichText::new(format!("own threshold {:.2}", person.calibrated_threshold.unwrap())).color(crate::MUTED).size(11.5));
-            }
-        });
-        // Merge + remove.
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Merge into").color(crate::MUTED).size(12.0));
-            let others: Vec<Person> = self.face_ui.summaries.iter().map(|s| s.person.clone()).filter(|p| p.id != person_id).collect();
-            egui::ComboBox::from_id_source("merge_target")
-                .selected_text(self.face_ui.merge_target.and_then(|id| others.iter().find(|p| p.id == id)).map(|p| p.name.clone()).unwrap_or_else(|| "choose…".to_string()))
-                .show_ui(ui, |ui| {
-                    for p in &others { ui.selectable_value(&mut self.face_ui.merge_target, Some(p.id), p.name.clone()); }
+        ui.label(egui::RichText::new(face_person_summary(&person, gallery.len())).color(crate::MUTED).size(12.0));
+        let dates_dirty = self.face_ui.person_birth_edit.trim() != person.birth_date.as_deref().unwrap_or("")
+            || self.face_ui.person_from_edit.trim() != person.active_from.as_deref().unwrap_or("")
+            || self.face_ui.person_to_edit.trim() != person.active_to.as_deref().unwrap_or("");
+        let name_dirty = self.face_ui.person_name_edit.trim() != person.name;
+        let details_title = if dates_dirty || name_dirty { "Person details — unsaved changes" } else { "Person details" };
+        let open_details = self.face_ui.open_person_details;
+        self.face_ui.open_person_details = false;
+        let mut merged = false;
+        egui::CollapsingHeader::new(egui::RichText::new(details_title).color(crate::TXT).size(13.0))
+            .id_source(("face_person_details", person_id)).open(if open_details { Some(true) } else { None })
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Name").color(crate::MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.face_ui.person_name_edit).desired_width(180.0));
+                    if ui.button("Rename").clicked() {
+                        let name = self.face_ui.person_name_edit.trim().to_string();
+                        if name.is_empty() { self.set_status("Give the person a name first.".to_string()); }
+                        else if let Some(sa) = self.face_store.clone() {
+                            if let Ok(st) = sa.lock() {
+                                match st.rename_person(person_id, &name) {
+                                    Ok(()) => { self.face_ui.person_name_edit = name.clone(); self.face_refresh(); self.set_status(format!("Renamed to {name}.")); }
+                                    Err(e) => self.set_status(format!("Could not rename person: {e}")),
+                                }
+                            }
+                        }
+                    }
                 });
-            if ui.button(egui::RichText::new("Merge").color(crate::TXT)).clicked() {
-                if let Some(tid) = self.face_ui.merge_target {
-                    if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() {
-                        let _ = st.merge_people(tid, person_id);
-                        let settings = st.settings();
-                        let _ = st.run_matching(&settings);
-                    } }
-                    self.face_refresh();
-                    self.face_ui.selected_person = Some(tid);
-                    self.face_ui.edit_for = None;
-                    self.set_status("People merged (their eras came along too).");
-                    return;
-                } else {
-                    self.set_status("Choose the person to merge into first.".to_string());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Birth year").color(crate::MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.face_ui.person_birth_edit).desired_width(70.0).hint_text("optional"));
+                    ui.label(egui::RichText::new("Active from").color(crate::MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.face_ui.person_from_edit).desired_width(70.0).hint_text("optional"));
+                    ui.label(egui::RichText::new("to").color(crate::MUTED));
+                    ui.add(egui::TextEdit::singleline(&mut self.face_ui.person_to_edit).desired_width(70.0).hint_text("optional"));
+                    if ui.button("Save dates").clicked() {
+                        let dates = (|| {
+                            let b = face_date_edit(&self.face_ui.person_birth_edit)?;
+                            let f = face_date_edit(&self.face_ui.person_from_edit)?;
+                            let t = face_date_edit(&self.face_ui.person_to_edit)?;
+                            if let (Some(f), Some(t)) = (f.as_deref().and_then(date_str_to_secs), t.as_deref().and_then(date_str_to_secs)) {
+                                if f > t { return Err("Active from must be on or before Active to.".to_string()); }
+                            }
+                            Ok((b, f, t))
+                        })();
+                        match dates {
+                            Err(e) => self.set_status(e),
+                            Ok((b, f, t)) => {
+                                let _busy = crate::BusyCursor::new();
+                                if let Some(sa) = self.face_store.clone() { if let Ok(st) = sa.lock() {
+                                    match st.update_person_dates(person_id, b.as_deref(), f.as_deref(), t.as_deref()) {
+                                        Ok(()) => {
+                                            self.face_ui.person_birth_edit = b.clone().unwrap_or_default();
+                                            self.face_ui.person_from_edit = f.clone().unwrap_or_default();
+                                            self.face_ui.person_to_edit = t.clone().unwrap_or_default();
+                                            let settings = st.settings();
+                                            if let Err(e) = st.run_matching(&settings) { self.set_status(format!("Dates saved, but matching could not run: {e}")); }
+                                            else { self.set_status("Dates saved — suggestions were re-scored with the new dates.".to_string()); }
+                                        }
+                                        Err(e) => self.set_status(format!("Could not save dates: {e}")),
+                                    }
+                                } }
+                                self.face_refresh();
+                            }
+                        }
+                    }
+                });
+                if dates_dirty { ui.label(egui::RichText::new("Date changes are not saved yet.").color(AMBER_FACE).size(11.5)); }
+                ui.horizontal_wrapped(|ui| {
+                    let mut hidden = person.hidden;
+                    if ui.checkbox(&mut hidden, egui::RichText::new("Hidden").color(crate::TXT)).changed() {
+                        if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.set_person_hidden(person_id, hidden); } }
+                        self.face_refresh();
+                    }
+                    if let Some(t) = person.calibrated_threshold.filter(|t| *t > 0.0) {
+                        ui.label(egui::RichText::new(format!("Own threshold {t:.2}")).color(crate::MUTED).size(11.5));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Merge into").color(crate::MUTED));
+                    let others: Vec<Person> = self.face_ui.summaries.iter().map(|s| s.person.clone()).filter(|p| p.id != person_id).collect();
+                    egui::ComboBox::from_id_source("merge_target")
+                        .selected_text(self.face_ui.merge_target.and_then(|id| others.iter().find(|p| p.id == id)).map(|p| p.name.clone()).unwrap_or_else(|| "choose…".to_string()))
+                        .show_ui(ui, |ui| {
+                            for p in &others { ui.selectable_value(&mut self.face_ui.merge_target, Some(p.id), p.name.clone()); }
+                        });
+                    if ui.button("Merge").clicked() {
+                        let _busy = crate::BusyCursor::new();
+                        if let Some(tid) = self.face_ui.merge_target {
+                            if let Some(sa) = self.face_store.clone() { if let Ok(st) = sa.lock() {
+                                match st.merge_people(tid, person_id) {
+                                    Ok(()) => {
+                                        let settings = st.settings();
+                                        if let Err(e) = st.run_matching(&settings) { self.set_status(format!("People merged, but matching could not run: {e}")); }
+                                        else { self.set_status("People merged (their eras came along too)."); }
+                                        merged = true;
+                                    }
+                                    Err(e) => self.set_status(format!("Could not merge people: {e}")),
+                                }
+                            } }
+                            if merged {
+                                self.face_refresh();
+                                self.face_ui.selected_person = Some(tid);
+                                self.face_ui.edit_for = None;
+                            }
+                        } else {
+                            self.set_status("Choose the person to merge into first.".to_string());
+                        }
+                    }
+                });
+                if ui.button(egui::RichText::new("Remove person…").color(egui::Color32::from_rgb(230, 120, 110))).clicked() {
+                    self.face_ui.delete_person_confirm_for = Some(person_id);
                 }
-            }
-            if ui.button(egui::RichText::new("Remove person…").color(egui::Color32::from_rgb(230, 120, 110))).clicked() {
-                self.face_ui.delete_person_confirm_for = Some(person_id);
-            }
-        });
+            });
+        if merged { return; }
         // Remove confirmation (same choice as the People-list cards):
         // erase the person and their face rects/links, or only
         // unlink them so the faces stay as unknowns. Photo files
@@ -4777,59 +5068,81 @@ impl crate::ImageApp {
             }
         }
         // Coverage timeline.
-        self.face_coverage_timeline(ui, &person, &coverage, &gallery);
+        self.face_coverage_timeline(ui, &person, &coverage, &eras);
         // Eras.
-        self.face_eras_ui(ui, ctx, &person, &eras, &gallery);
+        self.face_eras_ui(ui, &person, &eras, &gallery);
         // Tabs: obvious filled icon switches (current one filled
         // and underlined), like the window's Manage/View/Map tabs.
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Show:").color(crate::MUTED).size(12.0));
-            if people_mode_chip(ui, !self.face_ui.review_tab, crate::ToolbarIcon::Manage, "Gallery", "Confirmed faces of this person, earliest first.").clicked() { self.face_ui.review_tab = false; }
-            if people_mode_chip(ui, self.face_ui.review_tab, crate::ToolbarIcon::Faces, &format!("Review suggestions ({})", suggestions.len()), "Faces matching may have suggested for this person — tick, choose Correct / Stranger / Someone else, then Commit.").clicked() { self.face_ui.review_tab = true; }
+            if people_mode_chip(ui, !self.face_ui.review_tab, crate::ToolbarIcon::Manage, "Gallery", "Confirmed faces of this person, newest first.").clicked() {
+                self.face_ui.review_tab = false;
+                self.face_ui.moving_faces = false;
+            }
+            if people_mode_chip(ui, self.face_ui.review_tab, crate::ToolbarIcon::Faces, &format!("Review suggestions ({})", suggestions.len()), "Faces matching may have suggested for this person — choose an action, then click faces or Apply to all.").clicked() {
+                self.face_ui.review_tab = true;
+                self.face_ui.moving_faces = false;
+            }
         });
         if self.face_ui.review_tab {
             self.face_review_grid(ui, ctx, &person, &suggestions);
         } else {
+            if !eras.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Filter by era:").color(crate::MUTED).size(12.0));
+                    egui::ComboBox::from_id_source(("face_era_filter", person_id))
+                        .selected_text(self.face_ui.era_filter.and_then(|id| eras.iter().find(|e| e.id == id))
+                            .map(|e| format!("{} ({})", e.label, gallery.iter().filter(|f| f.era_id == Some(e.id)).count()))
+                            .unwrap_or_else(|| "All eras".to_string()))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.face_ui.era_filter, None, "All eras");
+                            for era in &eras {
+                                let count = gallery.iter().filter(|f| f.era_id == Some(era.id)).count();
+                                ui.selectable_value(&mut self.face_ui.era_filter, Some(era.id), format!("{} ({count})", era.label));
+                            }
+                        });
+                });
+            }
             self.face_gallery_grid(ui, ctx, &person, &eras, &gallery, &eligible, &outliers);
         }
     }
 
-    fn face_coverage_timeline(&mut self, ui: &mut egui::Ui, person: &Person, coverage: &[(i64, i64)], gallery: &[Face]) {
-        let years: Vec<i64> = coverage.iter().map(|(y, _)| *y).collect();
+    fn face_coverage_timeline(&mut self, ui: &mut egui::Ui, person: &Person, coverage: &[(i64, i64)], eras: &[Era]) {
         let birth_y = person.birth_secs().and_then(secs_to_year);
-        let lo = [years.iter().min().copied(), birth_y].into_iter().flatten().min().unwrap_or(0);
-        let hi = years.iter().max().copied().unwrap_or(lo);
-        if years.is_empty() || hi <= lo {
+        if coverage.is_empty() {
             ui.label(egui::RichText::new("Coverage: no confirmed faces with dates yet — labelling a few will start the timeline.").color(crate::MUTED).size(12.0));
-            return;
         }
-        let span = (hi - lo + 1).clamp(1, 80);
+        let Some((lo, hi)) = face_timeline_bounds(person, coverage, eras) else { return; };
+        let span = (hi - lo + 1).max(1);
         let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), 84.0), egui::Sense::hover());
         let painter = ui.painter();
         painter.rect_filled(rect, 3.0, crate::TOP_BG);
+        let plot = face_timeline_plot(rect, !eras.is_empty());
         let max_count = coverage.iter().map(|(_, c)| *c).max().unwrap_or(1).max(1) as f32;
-        let bw = (rect.width() - 16.0) / span as f32;
+        let bw = plot.width() / span as f32;
         let base = rect.bottom() - 18.0;
         let count_of = |y: i64| coverage.iter().find(|(yy, _)| *yy == y).map(|(_, c)| *c).unwrap_or(0);
+        let label_step = ((span as f32 / (plot.width() / 48.0).max(1.0)).ceil() as i64).max(1);
         for i in 0..span {
             let y = lo + i;
             let c = count_of(y);
             let bh = if c > 0 { (c as f32 / max_count) * 52.0 } else { 2.0 };
-            let x = rect.left() + 8.0 + (i as f32) * bw;
+            let x = plot.left() + (i as f32) * bw;
             let col = if c == 0 { egui::Color32::from_rgb(70, 60, 55) } else { AMBER_FACE };
             painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x, base - bh), egui::Vec2::new((bw - 2.0).max(1.0), bh)), 1.0, col);
-            if i % ((span / 12).max(1) as i64) == 0 {
+            if i % label_step == 0 || (i == span - 1 && i % label_step >= label_step / 2) {
                 painter.text(egui::pos2(x + bw / 2.0, base + 8.0), egui::Align2::CENTER_CENTER, y.to_string(), egui::FontId::proportional(9.5), crate::MUTED);
             }
         }
         if let Some(by) = birth_y {
             if by >= lo && by <= hi {
-                let x = rect.left() + 8.0 + ((by - lo) as f32) * bw;
+                let x = plot.left() + ((by - lo) as f32) * bw;
                 painter.line_segment([egui::pos2(x, rect.top() + 4.0), egui::pos2(x, base)], egui::Stroke::new(1.0_f32, crate::BLUE));
                 painter.text(egui::pos2(x, rect.top() + 8.0), egui::Align2::CENTER_CENTER, "born", egui::FontId::proportional(9.5), crate::BLUE);
             }
         }
         // Gap prompt (design 8 coverage).
+        if coverage.is_empty() { return; }
         let mut gap: Option<(i64, i64)> = None;
         let mut run_start: Option<i64> = None;
         for y in lo..=hi {
@@ -4840,105 +5153,360 @@ impl crate::ImageApp {
         if let Some((a, b)) = gap {
             ui.label(egui::RichText::new(format!("Few confirmed faces for {a}–{b}; labelling a few will improve matching for those years.")).color(AMBER_FACE).size(12.0));
         }
-        let _ = gallery;
     }
 
-    fn face_eras_ui(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context, person: &Person, eras: &[Era], gallery: &[Face]) {
-        // Chips.
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Eras (one person, soft boundaries):").color(crate::TXT).size(12.5));
-            if people_mode_chip(ui, self.face_ui.era_filter.is_none(), crate::ToolbarIcon::Manage, "All", "Show confirmed faces from every era.").clicked() { self.face_ui.era_filter = None; }
-            for e in eras {
-                let n = gallery.iter().filter(|f| f.era_id == Some(e.id)).count();
-                if people_mode_chip(ui, self.face_ui.era_filter == Some(e.id), crate::ToolbarIcon::People, &format!("{} ({n})", e.label), "Show confirmed faces from this era only.").clicked() {
-                    self.face_ui.era_filter = Some(e.id);
-                }
-            }
-        });
-        // Segment lanes on the shared date axis (drag to shift).
+    fn face_eras_ui(&mut self, ui: &mut egui::Ui, person: &Person, eras: &[Era], gallery: &[Face]) {
         if !eras.is_empty() {
-            let years: Vec<i64> = gallery.iter().filter_map(|f| f.capture_secs.and_then(secs_to_year)).collect();
-            let by = person.birth_secs().and_then(secs_to_year);
-            let lo = [years.iter().min().copied(), by].into_iter().flatten().min().unwrap_or(2000);
-            let hi = years.iter().max().copied().unwrap_or(lo + 20).max(lo + 1);
-            let lane_h = 20.0f32;
+            let coverage: Vec<(i64, i64)> = self.face_store.as_ref().and_then(|sa| sa.lock().ok().map(|st| st.coverage(person.id))).unwrap_or_default();
+            let (lo, hi) = face_timeline_bounds(person, &coverage, eras).unwrap_or((2000, 2001));
+            let lane_h = 24.0f32;
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(ui.available_width(), lane_h * eras.len() as f32 + 6.0), egui::Sense::hover());
             let painter = ui.painter();
             painter.rect_filled(rect, 3.0, crate::TOP_BG);
+            let plot = face_timeline_plot(rect, true);
             let span = (hi - lo + 1) as f32;
-            let x_of = |y: i64| rect.left() + 8.0 + ((y - lo) as f32 / span) * (rect.width() - 16.0);
+            let x_of = |y: i64| plot.left() + ((y - lo) as f32 / span) * plot.width();
             let mut shift: Option<(Era, i64)> = None;
+            let mut edit: Option<Era> = None;
             for (i, e) in eras.iter().enumerate() {
                 let sy = e.start_secs().and_then(secs_to_year).unwrap_or(lo);
                 let ey = e.end_secs().and_then(secs_to_year).unwrap_or(hi);
                 let y0 = rect.top() + 3.0 + i as f32 * lane_h;
-                let r = egui::Rect::from_min_size(egui::pos2(x_of(sy.max(lo)), y0), egui::Vec2::new(((x_of(ey.min(hi)) - x_of(sy)) + 8.0).max(18.0), lane_h - 5.0));
-                let resp = ui.interact(r, egui::Id::new(("era", e.id)), egui::Sense::drag());
+                let start = x_of(sy.clamp(lo, hi));
+                let end = x_of(ey.clamp(lo, hi) + 1).min(plot.right());
+                let r = egui::Rect::from_min_size(egui::pos2(start, y0), egui::Vec2::new((end - start).max(12.0).min(plot.right() - start), lane_h - 5.0));
+                let count = gallery.iter().filter(|f| f.era_id == Some(e.id)).count();
+                let resp = ui.interact(r, egui::Id::new(("era", e.id)), egui::Sense::drag())
+                    .on_hover_text(format!("{} · {} · {count} faces. Drag to shift, or use Edit for exact years.", e.label, face_era_range(e)));
                 ui.painter().rect_filled(r, 3.0, if resp.dragged() { AMBER_FACE } else { crate::BLUE });
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, e.label.clone(), egui::FontId::proportional(11.0), egui::Color32::WHITE);
+                let label = format!("{} ({count})", e.label);
+                let font = egui::FontId::proportional(11.0);
+                let label = if ui.fonts(|f| f.layout_no_wrap(label.clone(), font.clone(), egui::Color32::WHITE).rect.width()) > r.width() - 4.0 {
+                    e.label.chars().take(((r.width() - 4.0) / 7.0).max(0.0) as usize).collect::<String>()
+                } else { label };
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, font, egui::Color32::WHITE);
+                if ui.put(egui::Rect::from_min_size(egui::pos2(plot.right() + 2.0, y0 - 1.0), egui::vec2(36.0, lane_h - 3.0)), egui::Button::new("Edit").small()).clicked() { edit = Some(e.clone()); }
                 if resp.drag_stopped() {
-                    let years_shift = (resp.drag_delta().x / ((rect.width() - 16.0) / span).max(1.0)).round() as i64;
+                    let years_shift = (resp.drag_delta().x / (plot.width() / span).max(1.0)).round() as i64;
                     if years_shift != 0 { shift = Some((e.clone(), years_shift)); }
                 }
             }
             if let Some((mut e, dy)) = shift {
                 e.start_date = e.start_secs().and_then(secs_to_year).map(|y| (y + dy).to_string()).or(e.start_date);
                 e.end_date = e.end_secs().and_then(secs_to_year).map(|y| (y + dy).to_string()).or(e.end_date);
-                if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.update_era(&e); } }
+                if let Some(sa) = self.face_store.clone() { if let Ok(st) = sa.lock() {
+                    match st.update_era(&e) {
+                        Ok(()) => self.set_status(format!("Era “{}” shifted by {dy} year(s).", e.label)),
+                        Err(err) => self.set_status(format!("Could not shift era: {err}")),
+                    }
+                } }
                 self.face_refresh();
-                self.set_status(format!("Era “{}” shifted by {dy} year(s).", e.label));
+            }
+            if let Some(era) = edit { self.face_ui.edit_era(&era); }
+        }
+        let open = self.face_ui.open_era_editor;
+        self.face_ui.open_era_editor = false;
+        let title = if eras.is_empty() { "Manage eras".to_string() } else { format!("Manage eras ({})", eras.len()) };
+        egui::CollapsingHeader::new(egui::RichText::new(title).color(crate::TXT).size(13.0))
+            .id_source(("face_manage_eras", person.id)).open(if open { Some(true) } else { None })
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("Eras are chapters of one person, not separate people. Boundaries are soft.").color(crate::MUTED).size(12.0));
+                for era in eras {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(format!("{} · {}", era.label, face_era_range(era))).color(crate::TXT).size(12.0));
+                        if ui.small_button("Edit").clicked() { self.face_ui.edit_era(era); }
+                        if ui.small_button("Delete").clicked() {
+                            if let Some(sa) = self.face_store.clone() { if let Ok(st) = sa.lock() {
+                                match st.delete_era(era.id) {
+                                    Ok(()) => {
+                                        if self.face_ui.era_filter == Some(era.id) { self.face_ui.era_filter = None; }
+                                        if self.face_ui.era_editing == Some(era.id) { self.face_ui.clear_era_editor(); }
+                                        self.set_status("Era deleted; its faces stay with the person.".to_string());
+                                    }
+                                    Err(e) => self.set_status(format!("Could not delete era: {e}")),
+                                }
+                            } }
+                            self.face_refresh();
+                        }
+                    });
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(if self.face_ui.era_editing.is_some() { "Edit era:" } else { "New era:" }).color(crate::TXT).size(12.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.face_ui.era_label).desired_width(110.0).hint_text("Infant, Child…"));
+                    ui.add(egui::TextEdit::singleline(&mut self.face_ui.era_start).desired_width(75.0).hint_text("from year"));
+                    ui.add(egui::TextEdit::singleline(&mut self.face_ui.era_end).desired_width(75.0).hint_text("to year"));
+                    let editing = self.face_ui.era_editing.is_some();
+                    if ui.button(if editing { "Save era" } else { "Add era" }).clicked() {
+                        let label = self.face_ui.era_label.trim().to_string();
+                        if label.is_empty() { self.set_status("Give the era a label first (for example Infant).".to_string()); }
+                        else {
+                            match face_era_dates(&self.face_ui.era_start, &self.face_ui.era_end) {
+                                Err(e) => self.set_status(e),
+                                Ok((s, e)) => {
+                                    if let Some(sa) = self.face_store.clone() { if let Ok(st) = sa.lock() {
+                                        let result = if let Some(id) = self.face_ui.era_editing {
+                                            if let Some(mut era) = eras.iter().find(|era| era.id == id).cloned() {
+                                                era.label = label.clone(); era.start_date = s; era.end_date = e;
+                                                st.update_era(&era)
+                                            } else { Err("This era no longer exists.".to_string()) }
+                                        } else { st.add_era(person.id, &label, s.as_deref(), e.as_deref(), "user").map(|_| ()) };
+                                        match result {
+                                            Ok(()) => {
+                                                self.face_ui.clear_era_editor();
+                                                self.set_status(format!("Era “{label}” {}.", if editing { "saved" } else { "added" }));
+                                            }
+                                            Err(e) => self.set_status(format!("Could not save era: {e}")),
+                                        }
+                                    } }
+                                    self.face_refresh();
+                                }
+                            }
+                        }
+                    }
+                    if editing && ui.button("Cancel").clicked() { self.face_ui.clear_era_editor(); }
+                });
+                if ui.button("Propose eras").clicked() {
+                    self.face_ui.proposed_eras = self.face_store.as_ref()
+                        .and_then(|sa| sa.lock().ok().map(|st| st.propose_eras(person))).unwrap_or_default();
+                    if self.face_ui.proposed_eras.is_empty() {
+                        self.set_status("No era proposal: confirm a few dated faces first (age bands need a birth date, or 6+ faces spanning 2+ years).".to_string());
+                    }
+                }
+                if !self.face_ui.proposed_eras.is_empty() {
+                    ui.label(egui::RichText::new("Preview — nothing is saved until you accept:").color(AMBER_FACE).size(12.0));
+                    for era in &self.face_ui.proposed_eras {
+                        ui.label(egui::RichText::new(format!("{} · {}", era.label, face_era_range(era))).color(crate::TXT).size(12.0));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Accept proposals").clicked() {
+                            let result = self.face_store.as_ref().ok_or_else(|| "The face database is unavailable.".to_string())
+                                .and_then(|sa| sa.lock().map_err(|_| "The face database is unavailable.".to_string()))
+                                .and_then(|st| st.accept_proposed_eras(person.id, &self.face_ui.proposed_eras));
+                            match result {
+                                Ok(()) => {
+                                    self.face_ui.proposed_eras.clear();
+                                    self.face_refresh();
+                                    self.set_status("Proposed eras accepted — use Edit or drag their segments to fine-tune the boundaries.".to_string());
+                                }
+                                Err(e) => self.set_status(format!("Could not save proposed eras: {e}")),
+                            }
+                        }
+                        if ui.button("Dismiss").clicked() { self.face_ui.proposed_eras.clear(); }
+                    });
+                }
+            });
+    }
+
+    fn face_gallery_action_panel(&mut self, ui: &mut egui::Ui, source_person_id: i64) {
+        ui.heading(egui::RichText::new("Gallery action").color(crate::TXT).size(15.0).strong());
+        ui.label(egui::RichText::new("Choose an action, then click thumbnails.").color(crate::MUTED).size(11.5));
+        ui.separator();
+        for (value, text) in [
+            (GalleryAction::Open, "Open"),
+            (GalleryAction::Representative, "Set representative"),
+            (GalleryAction::LowQuality, "Flag low quality"),
+            (GalleryAction::Move, "Move"),
+        ] {
+            let selected = self.face_ui.gallery_action == value;
+            if ui.add_sized(egui::vec2(ui.available_width(), 30.0),
+                egui::Button::new(egui::RichText::new(text).color(crate::TXT).size(12.5))
+                    .fill(if selected { crate::TAB_SEL } else { egui::Color32::TRANSPARENT }))
+                .clicked() {
+                self.face_ui.gallery_action = value;
+                if value == GalleryAction::Move {
+                    self.face_ui.move_target_person = None;
+                    self.face_ui.move_target_era = None;
+                    self.face_ui.move_era_auto = true;
+                    self.face_ui.move_person_search.clear();
+                }
             }
         }
-        // Editor + proposals.
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.face_ui.era_label).desired_width(100.0).hint_text("Infant, Child…"));
-            ui.add(egui::TextEdit::singleline(&mut self.face_ui.era_start).desired_width(56.0).hint_text("from year"));
-            ui.add(egui::TextEdit::singleline(&mut self.face_ui.era_end).desired_width(56.0).hint_text("to year"));
-            if ui.button(egui::RichText::new("Add era").color(crate::TXT)).clicked() {
-                let (label, s, e) = (self.face_ui.era_label.trim().to_string(), year_input_to_date(&self.face_ui.era_start), year_input_to_date(&self.face_ui.era_end));
-                if label.is_empty() {
-                    self.set_status("Give the era a label first (for example Infant).".to_string());
-                } else if let Some(sa) = &self.face_store {
-                    if let Ok(st) = sa.lock() { let _ = st.add_era(person.id, &label, s.as_deref(), e.as_deref(), "user"); }
-                    self.face_refresh();
-                    self.set_status(format!("Era “{label}” added — it is part of {}, not a separate person.", person.name));
-                    self.face_ui.era_label.clear(); self.face_ui.era_start.clear(); self.face_ui.era_end.clear();
+        if self.face_ui.gallery_action == GalleryAction::Move {
+            ui.separator();
+            self.face_move_destinations(ui, source_person_id);
+        }
+        ui.add_space(8.0);
+        if ui.add_sized(egui::vec2(ui.available_width(), 34.0),
+            egui::Button::new(egui::RichText::new("Done").color(egui::Color32::WHITE)).fill(crate::TAB_SEL))
+            .clicked() {
+            self.face_ui.moving_faces = false;
+            self.face_ui.gallery_action = GalleryAction::Open;
+            self.face_ui.move_source_person = None;
+            self.face_ui.move_target_person = None;
+            self.face_ui.move_target_era = None;
+            self.face_ui.move_era_auto = true;
+            self.face_ui.move_person_search.clear();
+        }
+    }
+
+    fn face_move_destinations(&mut self, ui: &mut egui::Ui, source_person_id: i64) {
+        ui.label(egui::RichText::new("Move to").color(crate::TXT).size(12.0).strong());
+        ui.add(egui::TextEdit::singleline(&mut self.face_ui.move_person_search).desired_width(ui.available_width()).hint_text("Search people…"));
+        let query = self.face_ui.move_person_search.trim().to_lowercase();
+        egui::ScrollArea::vertical().id_source("face_move_people").max_height(240.0).show(ui, |ui| {
+            for (id, name) in [(-1, "Unknown"), (-2, "Not a face")] {
+                let selected = self.face_ui.move_target_person == Some(id);
+                if ui.add_sized(egui::vec2(ui.available_width(), 30.0),
+                    egui::Button::new(egui::RichText::new(name).color(crate::TXT).size(12.5))
+                        .fill(if selected { crate::TAB_SEL } else { egui::Color32::TRANSPARENT }))
+                    .clicked() {
+                    self.face_ui.move_target_person = Some(id);
+                    self.face_ui.move_target_era = None;
+                    self.face_ui.move_era_auto = true;
                 }
             }
-            if let Some(eid) = self.face_ui.era_filter {
-                if ui.button(egui::RichText::new("Delete selected era").color(crate::MUTED)).clicked() {
-                    if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.delete_era(eid); } }
-                    self.face_ui.era_filter = None;
-                    self.face_refresh();
-                    self.set_status("Era deleted; its faces stay with the person.".to_string());
-                }
-            }
-            if ui.button(egui::RichText::new("Propose eras").color(crate::TXT)).clicked() {
-                self.face_ui.proposed_eras = self.face_store.as_ref()
-                    .and_then(|sa| sa.lock().ok().map(|st| st.propose_eras(person))).unwrap_or_default();
-                if self.face_ui.proposed_eras.is_empty() {
-                    self.set_status("No era proposal: confirm a few dated faces first (age bands need a birth date, or 6+ faces spanning 2+ years).".to_string());
+            let summaries: Vec<PersonSummary> = self.face_ui.summaries.iter()
+                .filter(|summary| summary.person.id != source_person_id)
+                .filter(|summary| query.is_empty() || summary.person.name.to_lowercase().contains(&query))
+                .map(|summary| summary.clone())
+                .collect();
+            for summary in summaries {
+                let selected = self.face_ui.move_target_person == Some(summary.person.id);
+                if ui.add_sized(egui::vec2(ui.available_width(), 30.0),
+                    egui::Button::new(egui::RichText::new(&summary.person.name).color(crate::TXT).size(12.5))
+                        .fill(if selected { crate::TAB_SEL } else { egui::Color32::TRANSPARENT }))
+                    .clicked() {
+                    self.face_ui.move_target_person = Some(summary.person.id);
+                    self.face_ui.move_target_era = None;
+                    self.face_ui.move_era_auto = true;
                 }
             }
         });
-        if !self.face_ui.proposed_eras.is_empty() {
-            let names: Vec<String> = self.face_ui.proposed_eras.iter().map(|e| {
-                format!("{} ({}–{})", e.label, e.start_date.clone().unwrap_or_else(|| "…".to_string()), e.end_date.clone().unwrap_or_else(|| "…".to_string()))
-            }).collect();
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("Proposed: {}", names.join(" · "))).color(AMBER_FACE).size(12.0));
-                if ui.button(egui::RichText::new("Accept proposals").color(crate::TXT)).clicked() {
-                    if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() {
-                        for e in &self.face_ui.proposed_eras {
-                            let _ = st.add_era(person.id, &e.label, e.start_date.as_deref(), e.end_date.as_deref(), "proposed");
-                        }
-                    } }
-                    self.face_ui.proposed_eras.clear();
-                    self.face_refresh();
-                    self.set_status("Proposed eras accepted — drag their segments above to fine-tune the boundaries.".to_string());
+        ui.separator();
+        ui.label(egui::RichText::new("Era").color(crate::TXT).size(12.0).strong());
+        if let Some(pid) = self.face_ui.move_target_person.filter(|id| *id > 0) {
+            let eras = self.face_store.as_ref().and_then(|sa| sa.lock().ok().map(|store| store.eras_for(pid))).unwrap_or_default();
+            let auto_selected = self.face_ui.move_era_auto;
+            if ui.add_sized(egui::vec2(ui.available_width(), 30.0),
+                egui::Button::new(egui::RichText::new("Auto from photo date").color(crate::TXT).size(12.0))
+                    .fill(if auto_selected { crate::TAB_SEL } else { egui::Color32::TRANSPARENT }))
+                .clicked() {
+                self.face_ui.move_era_auto = true;
+                self.face_ui.move_target_era = None;
+            }
+            for era in eras {
+                let selected = !self.face_ui.move_era_auto && self.face_ui.move_target_era == Some(era.id);
+                if ui.add_sized(egui::vec2(ui.available_width(), 30.0),
+                    egui::Button::new(egui::RichText::new(format!("{} · {}", era.label, face_era_range(&era))).color(crate::TXT).size(12.0))
+                        .fill(if selected { crate::TAB_SEL } else { egui::Color32::TRANSPARENT }))
+                    .clicked() {
+                    self.face_ui.move_era_auto = false;
+                    self.face_ui.move_target_era = Some(era.id);
                 }
-                if ui.button("Dismiss").clicked() { self.face_ui.proposed_eras.clear(); }
+            }
+        } else if self.face_ui.move_target_person.is_some() {
+            ui.label(egui::RichText::new("No era assignment.").color(crate::MUTED).size(11.5));
+        } else {
+            ui.label(egui::RichText::new("Choose a destination first.").color(crate::MUTED).size(11.5));
+        }
+    }
+
+    fn face_review_side_panel(&mut self, ui: &mut egui::Ui, person: &Person, suggestions: &[Face]) {
+        ui.heading(egui::RichText::new("Review action").color(crate::TXT).size(15.0).strong());
+        ui.label(egui::RichText::new("Choose a mode, then click a thumbnail.").color(crate::MUTED).size(11.5));
+        ui.separator();
+        let suggestion_ids: Vec<i64> = suggestions.iter().map(|face| face.id).collect();
+        let action = self.face_ui.review_action;
+        ui.vertical(|ui| {
+            for (value, text, hover) in [
+                (ReviewAction::Correct, format!("Correct — {}", crate::shorten(&person.name, 18)), "Confirm the clicked face as this person".to_string()),
+                (ReviewAction::Stranger, "Stranger — ignore".to_string(), "Ignore the clicked face for every person".to_string()),
+                (ReviewAction::SomeoneElse, "Someone else".to_string(), "Assign the clicked face to another person".to_string()),
+                (ReviewAction::NotAFace, "Not a face".to_string(), "Hide a false detection".to_string()),
+            ] {
+                if people_mode_chip(ui, action == value, match value {
+                    ReviewAction::Correct => crate::ToolbarIcon::CheckMark,
+                    ReviewAction::Stranger => crate::ToolbarIcon::EyeOff,
+                    ReviewAction::SomeoneElse => crate::ToolbarIcon::Swap,
+                    ReviewAction::NotAFace => crate::ToolbarIcon::NoFace,
+                }, &text, &hover).clicked() {
+                    self.face_ui.set_review_action(value, &suggestion_ids);
+                }
+            }
+        });
+        if action == ReviewAction::SomeoneElse {
+            ui.separator();
+            ui.label(egui::RichText::new("Assign to").color(crate::TXT).size(12.0).strong());
+            ui.add(egui::TextEdit::singleline(&mut self.face_ui.review_person_search).desired_width(ui.available_width()).hint_text("Search people…"));
+            let query = self.face_ui.review_person_search.trim().to_lowercase();
+            egui::ScrollArea::vertical().id_source("face_review_people").max_height(180.0).show(ui, |ui| {
+                for summary in &self.face_ui.summaries {
+                    if summary.person.id == person.id { continue; }
+                    if !query.is_empty() && !summary.person.name.to_lowercase().contains(&query) { continue; }
+                    let selected = self.face_ui.review_target == Some(summary.person.id);
+                    if ui.add_sized(egui::vec2(ui.available_width(), 30.0),
+                        egui::Button::new(egui::RichText::new(&summary.person.name).color(crate::TXT).size(12.5))
+                            .fill(if selected { crate::TAB_SEL } else { egui::Color32::TRANSPARENT }))
+                        .clicked() {
+                        self.face_ui.review_target = Some(summary.person.id);
+                    }
+                }
             });
+        }
+        ui.separator();
+        let count = suggestions.len();
+        ui.label(egui::RichText::new(format!("{count} in this person’s queue")).color(crate::MUTED).size(11.5));
+        ui.checkbox(&mut self.face_ui.review_sort_date, egui::RichText::new("Oldest first").color(crate::TXT).size(12.0))
+            .on_hover_text("Sort by photo date instead of match strength.");
+        let enabled = count > 0 && (action != ReviewAction::SomeoneElse || self.face_ui.review_target.filter(|id| *id != person.id).is_some());
+        if ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(format!("Apply to all ({count})")).color(egui::Color32::WHITE))
+            .fill(if enabled { crate::TAB_SEL } else { egui::Color32::from_rgb(70, 70, 70) })
+            .min_size(egui::vec2(ui.available_width(), 34.0))).clicked() {
+            self.face_ui.review_picks = suggestion_ids.iter().copied().collect();
+            self.face_review_commit(person, suggestions);
+        }
+    }
+
+    fn face_apply_review_action(&mut self, face: &Face, person: &Person) {
+        self.face_ui.undo_batch = None;
+        match self.face_ui.review_action {
+            ReviewAction::Correct => {
+                match self.face_try_confirm_review_outcome(face.id, person.id, None) {
+                    ConfirmOutcome::Confirmed => self.set_status("Applied Correct to 1 face; 1 face changed.".to_string()),
+                    ConfirmOutcome::DeferredMismatch => {}
+                    ConfirmOutcome::Failed => self.set_status("Could not apply Correct to this face.".to_string()),
+                }
+            }
+            ReviewAction::Stranger => {
+                if let Some(sa) = self.face_store.clone() {
+                    if let Ok(store) = sa.lock() {
+                        if let Some(mut undo) = store.snapshot(face.id) {
+                            undo.note = "ignore a stranger face".to_string();
+                            self.face_ui.undo = Some(undo);
+                        }
+                        let _ = store.ignore_face(face.id);
+                        let settings = store.settings();
+                        let _ = store.run_matching(&settings);
+                    }
+                }
+                self.face_refresh();
+            }
+            ReviewAction::NotAFace => {
+                if let Some(sa) = self.face_store.clone() {
+                    if let Ok(store) = sa.lock() {
+                        if let Some(mut undo) = store.snapshot(face.id) {
+                            undo.note = "mark not a face".to_string();
+                            self.face_ui.undo = Some(undo);
+                        }
+                        let _ = store.set_face_status(face.id, "not_a_face");
+                        let settings = store.settings();
+                        let _ = store.run_matching(&settings);
+                    }
+                }
+                self.face_refresh();
+            }
+            ReviewAction::SomeoneElse => {
+                let Some(target) = self.face_ui.review_target.filter(|id| *id != person.id) else {
+                    self.set_status("Choose the person in the Review action panel first.".to_string());
+                    return;
+                };
+                let target_name = self.face_ui.summaries.iter().find(|s| s.person.id == target).map(|s| s.person.name.clone()).unwrap_or_else(|| "selected person".to_string());
+                match self.face_try_confirm_review_outcome(face.id, target, None) {
+                    ConfirmOutcome::Confirmed => self.set_status(format!("Assigned 1 face to {target_name}; the other faces remain in this review queue.")),
+                    ConfirmOutcome::DeferredMismatch => {}
+                    ConfirmOutcome::Failed => self.set_status(format!("Could not assign this face to {target_name}.")),
+                }
+            }
         }
     }
 
@@ -4947,24 +5515,61 @@ impl crate::ImageApp {
         if let Some(eid) = self.face_ui.era_filter {
             faces.retain(|f| f.era_id == Some(eid));
         }
-        faces.sort_by(|a, b| a.capture_secs.cmp(&b.capture_secs));
+        faces.sort_by(|a, b| face_gallery_order((a.capture_secs, a.id), (b.capture_secs, b.id)));
         if faces.is_empty() {
             ui.label(egui::RichText::new("No confirmed faces in this view yet. Name a face in the viewer (Faces button) and it lands here.").color(crate::MUTED).size(12.5));
             return;
         }
         let cols = ((ui.available_width() / 150.0).floor() as usize).clamp(1, 8);
         let mut jump_to: Option<Face> = None;
-        let mut move_to: Option<(i64, i64, Option<i64>)> = None;
-        let mut remove_face: Option<i64> = None;
-        let mut rep_face: Option<i64> = None;
-        let mut quality_fix: Option<(i64, f64)> = None;
         for chunk in faces.chunks(cols) {
             ui.horizontal(|ui| {
                 for f in chunk {
                     ui.vertical(|ui| {
                         ui.set_width(140.0);
                         let f = f.clone();
-                        if self.paint_face_tile(ui, ctx, &f, 132.0, 108.0, true) { jump_to = Some(f.clone()); }
+                        if self.paint_face_tile(ui, ctx, &f, 132.0, 108.0, true) {
+                            match self.face_ui.gallery_action {
+                                GalleryAction::Open => jump_to = Some(f.clone()),
+                                GalleryAction::Representative => {
+                                    if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.set_representative(person.id, f.id); } }
+                                    self.face_refresh();
+                                    self.set_status("Representative face updated.".to_string());
+                                }
+                                GalleryAction::LowQuality => {
+                                    if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.set_face_quality(f.id, 0.3); } }
+                                    self.face_refresh();
+                                    self.set_status("Face marked low quality.".to_string());
+                                }
+                                GalleryAction::Move => {
+                                    if let Some(pid) = self.face_ui.move_target_person {
+                                        let era = if self.face_ui.move_era_auto { None } else { self.face_ui.move_target_era };
+                                        if pid == -1 {
+                                            self.face_push_undo(f.id, "move face to unknown");
+                                            if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.unassign(f.id); } }
+                                            self.face_refresh();
+                                            self.set_status("Face moved to Unknown (Undo restores it).".to_string());
+                                        } else if pid == -2 {
+                                            self.face_push_undo(f.id, "mark face as not a face");
+                                            if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() {
+                                                let _ = st.set_face_status(f.id, "not_a_face");
+                                                let settings = st.settings();
+                                                let _ = st.run_matching(&settings);
+                                            } }
+                                            self.face_refresh();
+                                            self.set_status("Face marked Not a face (Undo restores it).".to_string());
+                                        } else {
+                                            let outcome = self.face_try_confirm_outcome(f.id, pid, era);
+                                            if outcome == ConfirmOutcome::Confirmed {
+                                                self.set_status("Moved face to selected person.".to_string());
+                                            }
+                                        }
+                                    } else {
+                                        self.set_status("Choose a destination in the Gallery action panel first.".to_string());
+                                    }
+                                }
+                            }
+                        }
                         let era_label = f.era_id.and_then(|eid| eras.iter().find(|e| e.id == eid)).map(|e| e.label.clone()).unwrap_or_default();
                         let mut meta = fmt_date_short(f.capture_secs);
                         if !era_label.is_empty() { meta.push_str(&format!(" · {era_label}")); }
@@ -4978,31 +5583,19 @@ impl crate::ImageApp {
                         }
                         ui.horizontal(|ui| {
                             if ui.button(egui::RichText::new("Open").color(crate::TXT).size(11.0)).clicked() { jump_to = Some(f.clone()); }
-                            if ui.button(egui::RichText::new("★").color(crate::TXT).size(11.0)).on_hover_text("Use as the representative face").clicked() { rep_face = Some(f.id); }
-                            // Remove right beside Open (the person
-                            // mocked this as "Delete" but asked for
-                            // "Remove": it takes this face off the
-                            // person — the photo itself stays put —
-                            // and Undo brings the assignment back.
-                            if ui.button(egui::RichText::new("Remove").color(egui::Color32::from_rgb(230, 120, 110)).size(11.0))
-                                .on_hover_text(format!("Remove this face from {} — the photo itself is not touched. Ctrl+Z / Undo brings it back.", person.name))
-                                .clicked() { remove_face = Some(f.id); }
-                        });
-                        ui.menu_button(egui::RichText::new("Move…").color(crate::TXT).size(11.0), |ui| {
-                            for s in &self.face_ui.summaries.clone() {
-                                if s.person.id == person.id { continue; }
-                                if ui.button(format!("To {}", s.person.name)).clicked() { move_to = Some((f.id, s.person.id, None)); ui.close_menu(); }
+                            if person.representative_face_id == Some(f.id) {
+                                ui.label(egui::RichText::new("★").color(AMBER_FACE).size(11.0)).on_hover_text("Representative face");
                             }
-                            for e in eras {
-                                if ui.button(format!("Era: {}", e.label)).clicked() { move_to = Some((f.id, person.id, Some(e.id))); ui.close_menu(); }
+                            if ui.button(egui::RichText::new("Actions…").color(crate::TXT).size(11.0)).clicked() {
+                                self.face_ui.moving_faces = true;
+                                self.face_ui.gallery_action = GalleryAction::Open;
+                                self.face_ui.move_source_person = Some(person.id);
+                                self.face_ui.move_target_person = None;
+                                self.face_ui.move_target_era = None;
+                                self.face_ui.move_era_auto = true;
+                                self.face_ui.move_person_search.clear();
                             }
-                            if ui.button("Remove assignment").clicked() { remove_face = Some(f.id); ui.close_menu(); }
                         });
-                        if f.low_quality() {
-                            if ui.button(egui::RichText::new("Clear low-quality flag").color(crate::MUTED).size(10.5)).clicked() { quality_fix = Some((f.id, 0.8)); }
-                        } else if ui.button(egui::RichText::new("Flag low quality").color(crate::MUTED).size(10.5)).clicked() {
-                            quality_fix = Some((f.id, 0.3));
-                        }
                         let _ = eligible;
                     });
                 }
@@ -5010,24 +5603,6 @@ impl crate::ImageApp {
             ui.add_space(4.0);
         }
         if let Some(f) = jump_to { self.face_jump_to(&f); return; }
-        if let Some(fid) = rep_face {
-            if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.set_representative(person.id, fid); } }
-            self.face_refresh();
-            self.set_status("Representative face updated.".to_string());
-        }
-        if let Some((fid, q)) = quality_fix {
-            if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.set_face_quality(fid, q); } }
-            self.face_refresh();
-        }
-        if let Some(fid) = remove_face {
-            self.face_push_undo(fid, "remove a face assignment");
-            if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.unassign(fid); } }
-            self.face_refresh();
-            self.set_status("Face removed from this person — the photo itself was not touched (Ctrl+Z / Undo brings it back).".to_string());
-        }
-        if let Some((fid, pid, era)) = move_to {
-            self.face_try_confirm(fid, pid, era);
-        }
     }
 
     fn face_review_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, person: &Person, suggestions_in: &[Face]) {
@@ -5037,88 +5612,29 @@ impl crate::ImageApp {
         } else {
             suggestions.sort_by(|a, b| b.suggested_score.partial_cmp(&a.suggested_score).unwrap_or(std::cmp::Ordering::Equal));
         }
-        let suggestion_ids: Vec<i64> = suggestions.iter().map(|f| f.id).collect();
         if self.face_ui.review_inited_for != Some(person.id) {
-            self.face_ui.review_picks = FaceUiState::review_starting_picks(self.face_ui.review_action, &suggestion_ids);
+            self.face_ui.review_picks.clear();
             self.face_ui.review_inited_for = Some(person.id);
         }
-        // What ticking means right now — three obvious filled
-        // tabs. Commit (below) only ever acts on ticked faces:
-        //   Correct      -> confirm as this person
-        //   Stranger     -> ignore for EVERYONE, so the face
-        //                   stops bouncing to the next person
-        //                   (it can be found and unignored later
-        //                   in its original photo)
-        //   Someone else -> assign to a chosen other person
-        // Unticked faces simply stay suggested for this person,
-        // in this view and if you switch away and back.
-        let action = self.face_ui.review_action;
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Ticked faces are:").color(crate::TXT).size(12.0).strong());
-            if people_mode_chip(ui, action == ReviewAction::Correct, crate::ToolbarIcon::CheckMark, &format!("Correct — is {}", crate::shorten(&person.name, 18)), "Commit ticked faces as this person.").clicked() {
-                self.face_ui.set_review_action(ReviewAction::Correct, &suggestion_ids);
-            }
-            if people_mode_chip(ui, action == ReviewAction::Stranger, crate::ToolbarIcon::EyeOff, "Stranger — ignore", "Commit ticked faces as ignored strangers: matching will never suggest them for any person again. You can find one again in its original photo (Faces on, Unrecognised) to unignore or learn it later.").clicked() {
-                self.face_ui.set_review_action(ReviewAction::Stranger, &suggestion_ids);
-            }
-            if people_mode_chip(ui, action == ReviewAction::SomeoneElse, crate::ToolbarIcon::Swap, "Someone else", "Commit ticked faces as a different person (chosen below).").clicked() {
-                self.face_ui.set_review_action(ReviewAction::SomeoneElse, &suggestion_ids);
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.face_ui.review_sort_date, egui::RichText::new("Work outward by date (oldest first)").color(crate::TXT).size(12.0));
-            if ui.button(egui::RichText::new("Select all").color(crate::TXT).size(12.0)).clicked() {
-                self.face_ui.review_picks = suggestion_ids.iter().copied().collect();
-            }
-            if ui.button(egui::RichText::new("Select none").color(crate::TXT).size(12.0)).clicked() {
-                self.face_ui.review_picks.clear();
-            }
-            if action == ReviewAction::SomeoneElse {
-                ui.label(egui::RichText::new("Assign ticked faces to").color(crate::TXT).size(12.0));
-                let others: Vec<Person> = self.face_ui.summaries.iter().map(|s| s.person.clone()).filter(|p| p.id != person.id).collect();
-                let target_name = self.face_ui.review_target
-                    .and_then(|tid| others.iter().find(|p| p.id == tid))
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| "choose who…".to_string());
-                egui::ComboBox::from_id_source("review_someone_else")
-                    .selected_text(target_name)
-                    .show_ui(ui, |ui| {
-                        for p in &others { ui.selectable_value(&mut self.face_ui.review_target, Some(p.id), p.name.clone()); }
-                    });
-            }
-        });
-        let explanation = match action {
-            ReviewAction::Correct => format!("Tick the faces that really are {}. Suggestions start ticked — untick the wrong ones, then Commit. Unticked faces stay as suggestions for {} (they are not bounced to anyone else), and nothing trains matching until you commit.", person.name, person.name),
-            ReviewAction::Stranger => "Tick the faces of people you don't know and will probably never see again, then Commit: they are ignored for EVERYONE, so they will not reappear as suggestions for the next person. Nothing ticked means nothing ignored — use Select all / Select none to choose. An ignored face can be found again later in its original photo (big View, Faces on, Unrecognised) and unignored or learned there.".to_string(),
-            ReviewAction::SomeoneElse => format!("Tick faces that are somebody else, choose who below, then Commit to assign them there. Unticked faces stay as suggestions for {}.", person.name),
-        };
-        ui.label(egui::RichText::new(explanation).color(crate::MUTED).size(11.5));
         if suggestions.is_empty() {
             ui.label(egui::RichText::new("No suggestions for this person right now. Index more photos (or confirm a few more faces) and matching will propose more.").color(crate::MUTED).size(12.5));
             return;
         }
         let cols = ((ui.available_width() / 150.0).floor() as usize).clamp(1, 8);
-        let mut toggles: Vec<(i64, bool)> = Vec::new();
         let mut jump_to: Option<Face> = None;
+        let mut apply_to: Option<Face> = None;
         for chunk in suggestions.chunks(cols) {
             ui.horizontal(|ui| {
                 for f in chunk {
                     ui.vertical(|ui| {
                         ui.set_width(140.0);
                         let f = f.clone();
-                        if self.paint_face_tile(ui, ctx, &f, 132.0, 108.0, true) { jump_to = Some(f.clone()); }
-                        let score = f.suggested_score.unwrap_or(0.0);
-                        ui.label(egui::RichText::new(format!("{score:.2} · {}", fmt_year(f.capture_secs))).color(crate::MUTED).size(10.5));
-                        ui.label(egui::RichText::new(crate::shorten(&f.image_path.file_name().unwrap_or_default().to_string_lossy(), 22)).color(crate::MUTED).size(10.0));
-                        let mut keep = self.face_ui.review_picks.contains(&f.id);
-                        let tick_label = match action {
-                            ReviewAction::Correct => "Correct",
-                            ReviewAction::Stranger => "Stranger",
-                            ReviewAction::SomeoneElse => "Someone else",
-                        };
-                        if ui.checkbox(&mut keep, egui::RichText::new(tick_label).color(crate::TXT).size(11.0)).changed() {
-                            toggles.push((f.id, keep));
+                        if self.paint_face_tile(ui, ctx, &f, 132.0, 108.0, true) {
+                            apply_to = Some(f.clone());
                         }
+                        let score = f.suggested_score.unwrap_or(0.0);
+                        ui.label(egui::RichText::new(format!("{} · match {score:.2}", fmt_year(f.capture_secs))).color(crate::MUTED).size(10.5));
+                        ui.label(egui::RichText::new(crate::shorten(&f.image_path.file_name().unwrap_or_default().to_string_lossy(), 22)).color(crate::MUTED).size(10.0));
                         if ui.button(egui::RichText::new("Open photo").color(crate::TXT).size(11.0)).clicked() {
                             jump_to = Some(f.clone());
                         }
@@ -5126,10 +5642,11 @@ impl crate::ImageApp {
                 }
             });
         }
-        for (fid, keep) in &toggles {
-            if *keep { self.face_ui.review_picks.insert(*fid); } else { self.face_ui.review_picks.remove(fid); }
-        }
+        if let Some(f) = apply_to { self.face_apply_review_action(&f, person); return; }
         if let Some(f) = jump_to { self.face_jump_to(&f); return; }
+    }
+
+    fn face_review_commit(&mut self, person: &Person, suggestions: &[Face]) {
         // Commit acts ONLY on ticked faces, in the mode chosen
         // above. Unticked faces are left exactly as they are —
         // still suggested for this person here, and still there
@@ -5142,68 +5659,97 @@ impl crate::ImageApp {
         let target_name = target_id
             .and_then(|tid| self.face_ui.summaries.iter().find(|s| s.person.id == tid))
             .map(|s| s.person.name.clone());
-        let commit_label = match action {
-            ReviewAction::Correct => format!("Commit ticked — confirm as {}", person.name),
-            ReviewAction::Stranger => "Commit ticked — ignore as strangers".to_string(),
-            ReviewAction::SomeoneElse => match &target_name {
-                Some(n) => format!("Commit ticked — assign to {n}"),
-                None => "Commit ticked — choose someone else first".to_string(),
-            },
-        };
-        ui.horizontal(|ui| {
-            if ui.button(egui::RichText::new(commit_label).color(egui::Color32::WHITE)).clicked() {
-                let picks: Vec<Face> = suggestions.iter().filter(|f| self.face_ui.review_picks.contains(&f.id)).cloned().collect();
-                if picks.is_empty() {
-                    self.set_status("Nothing ticked — tick the faces this Commit should act on first (Select all ticks every suggestion here).".to_string());
-                    return;
-                }
-                match action {
-                    ReviewAction::Stranger => {
-                        for f in &picks { self.face_push_undo(f.id, "ignore a stranger face"); }
-                        if let Some(sa) = &self.face_store {
-                            if let Ok(st) = sa.lock() {
-                                for f in &picks { let _ = st.ignore_face(f.id); }
-                                let settings = st.settings();
-                                let _ = st.run_matching(&settings);
-                            }
-                        }
-                        self.face_refresh();
-                        self.face_ui.review_inited_for = None;
-                        let remaining = suggestions.len() - picks.len();
-                        self.set_status(format!("Ignored {} face(s) for everyone — they will not bounce to another person. Find one again in its original photo (Faces on, Unrecognised) to unignore or learn it. {} suggestion(s) remain for {}.", picks.len(), remaining, person.name));
-                    }
-                    ReviewAction::Correct | ReviewAction::SomeoneElse => {
-                        let (dest_id, dest_name) = match action {
-                            ReviewAction::Correct => (person.id, person.name.clone()),
-                            _ => match (target_id, &target_name) {
-                                (Some(tid), Some(n)) => (tid, n.clone()),
-                                _ => {
-                                    self.set_status("Choose who “someone else” is first (the list next to Select all), then Commit.".to_string());
-                                    return;
-                                }
-                            },
-                        };
-                        let mut done = 0usize;
-                        let mut deferred = 0usize;
+        let action = self.face_ui.review_action;
+        let picks: Vec<Face> = suggestions.iter().filter(|f| self.face_ui.review_picks.contains(&f.id)).cloned().collect();
+        if picks.is_empty() {
+            self.set_status("Nothing ticked — tick the faces this Commit should act on first (Select all ticks every suggestion here).".to_string());
+            return;
+        }
+        let batch: Vec<FaceUndo> = if let Some(sa) = self.face_store.clone() {
+            if let Ok(store) = sa.lock() {
+                picks.iter().filter_map(|face| store.snapshot(face.id)).collect()
+            } else { Vec::new() }
+        } else { Vec::new() };
+        self.face_ui.undo_batch = if batch.is_empty() { None } else { Some(batch) };
+        self.face_ui.undo = None;
+        let _busy = crate::BusyCursor::new();
+        match action {
+            ReviewAction::Stranger | ReviewAction::NotAFace => {
+                let stranger = action == ReviewAction::Stranger;
+                let mut changed = 0;
+                let mut failed = None;
+                let mut last_undo = None;
+                if let Some(sa) = self.face_store.clone() {
+                    if let Ok(st) = sa.lock() {
                         for f in &picks {
-                            match self.face_try_confirm_outcome(f.id, dest_id, None) {
-                                ConfirmOutcome::Confirmed => done += 1,
-                                ConfirmOutcome::DeferredMismatch => deferred += 1,
-                                ConfirmOutcome::Failed => {}
+                            let before = st.snapshot(f.id);
+                            let result = if stranger { st.ignore_face(f.id) } else { st.set_face_status(f.id, "not_a_face") };
+                            match result {
+                                Ok(()) => {
+                                    changed += 1;
+                                    if let Some(mut undo) = before {
+                                        undo.note = if stranger { "ignore a stranger face" } else { "mark not a face" }.to_string();
+                                        last_undo = Some(undo);
+                                    }
+                                }
+                                Err(e) => { failed = Some(e); break; }
                             }
                         }
-                        self.face_refresh();
-                        self.face_ui.review_inited_for = None;
-                        let remaining = suggestions.len() - done;
-                        if deferred > 0 {
-                            self.set_status(format!("Assigned {done} face(s) to {dest_name}; {deferred} stopped at a date question — open the photo (Faces on) to fix the date or assign anyway. {} suggestion(s) remain for {}.", remaining, person.name));
-                        } else {
-                            self.set_status(format!("Assigned {done} face(s) to {dest_name}. {} suggestion(s) remain for {} — tick more here, or switch to Stranger / Someone else above.", remaining, person.name));
+                        if changed > 0 {
+                            let settings = st.settings();
+                            if let Err(e) = st.run_matching(&settings) { failed = Some(format!("matching could not run: {e}")); }
                         }
-                    }
+                    } else { failed = Some("The face database is unavailable.".to_string()); }
+                } else { failed = Some("The face database is unavailable.".to_string()); }
+                if let Some(undo) = last_undo { self.face_ui.undo = Some(undo); }
+                self.face_refresh();
+                if changed > 0 { self.face_ui.review_inited_for = None; }
+                let remaining = suggestions.len() - changed;
+                if let Some(e) = failed { self.set_status(format!("Changed {changed} face(s); could not finish: {e}")); }
+                else if stranger {
+                    self.set_status(format!("Ignored {} face(s) for everyone — they will not bounce to another person. Find one again in its original photo (Faces on, Unrecognised) to unignore or learn it. {} suggestion(s) remain for {}.", changed, remaining, person.name));
+                } else {
+                    self.set_status(format!("Marked {} face(s) “not a face” — hidden and excluded from matching and clustering. {} suggestion(s) remain for {}.", changed, remaining, person.name));
                 }
             }
-        });
+            ReviewAction::Correct | ReviewAction::SomeoneElse => {
+                let (dest_id, dest_name) = match action {
+                    ReviewAction::Correct => (person.id, person.name.clone()),
+                    _ => match (target_id, &target_name) {
+                        (Some(tid), Some(n)) => (tid, n.clone()),
+                        _ => {
+                            self.set_status("Choose who “someone else” is first, then Commit.".to_string());
+                            return;
+                        }
+                    },
+                };
+                let mut done = 0usize;
+                let mut deferred = 0usize;
+                for f in &picks {
+                    match self.face_try_confirm_outcome_inner(f.id, dest_id, None, false) {
+                        ConfirmOutcome::Confirmed => done += 1,
+                        ConfirmOutcome::DeferredMismatch => deferred += 1,
+                        ConfirmOutcome::Failed => {}
+                    }
+                }
+                if done > 0 {
+                    if let Some(sa) = self.face_store.clone() {
+                        if let Ok(store) = sa.lock() {
+                            let settings = store.settings();
+                            let _ = store.run_matching(&settings);
+                        }
+                    }
+                }
+                self.face_refresh();
+                self.face_ui.review_inited_for = None;
+                let remaining = suggestions.len() - done;
+                if deferred > 0 {
+                    self.set_status(format!("Assigned {done} face(s) to {dest_name}; {deferred} stopped at a date question — open the photo (Faces on) to fix the date or assign anyway. {} suggestion(s) remain for {}.", remaining, person.name));
+                } else {
+                    self.set_status(format!("Assigned {done} face(s) to {dest_name}. {} suggestion(s) remain for {} — tick more here, or switch to Stranger / Someone else / Not a face above.", remaining, person.name));
+                }
+            }
+        }
     }
 
     fn face_discover_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -5215,6 +5761,7 @@ impl crate::ImageApp {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Groups of still-unnamed faces that keep appearing. Name one and every photo in the group is known.").color(crate::MUTED).size(12.0));
             if ui.button(egui::RichText::new("Rebuild clusters").color(crate::TXT).size(12.0)).clicked() {
+                let _busy = crate::BusyCursor::new();
                 let settings = self.face_settings_now();
                 if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.rebuild_clusters(&settings); } }
                 self.face_refresh();
@@ -5248,6 +5795,7 @@ impl crate::ImageApp {
                         if n.is_empty() {
                             self.set_status("Type a name for this group first.".to_string());
                         } else {
+                            let _busy = crate::BusyCursor::new();
                             let named_pid: Option<i64> = self.face_store.clone().and_then(|sa| sa.lock().ok().and_then(|st| {
                                 let r = st.name_cluster(cluster.id, &n).ok();
                                 if r.is_some() {
@@ -5266,6 +5814,7 @@ impl crate::ImageApp {
                         }
                     }
                     if ui.button(egui::RichText::new("Ignore whole group").color(crate::TXT)).clicked() {
+                        let _busy = crate::BusyCursor::new();
                         if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.ignore_cluster_faces(cluster.id); } }
                         self.face_refresh();
                         self.set_status("Group ignored — those faces stay hidden.".to_string());
@@ -5403,6 +5952,7 @@ impl crate::ImageApp {
             self.face_ui.show_unrecognised = !self.face_ui.show_unrecognised;
         }
         if ignore_all_unconfirmed {
+            let _busy = crate::BusyCursor::new();
             let face_ids: Vec<i64> = if let Some(sa) = &self.face_store {
                 if let Ok(st) = sa.lock() {
                     st.faces_for_image_path(&photo.path)
@@ -5631,6 +6181,7 @@ impl crate::ImageApp {
             }
         }
         if let Some((kind, fid, sugg_pid)) = mini_action {
+            let _busy = crate::BusyCursor::new();
             match kind {
                 0 => {
                     if let Some(pid) = sugg_pid {
@@ -5837,6 +6388,7 @@ impl crate::ImageApp {
             }
         }
         if reject_suggestion {
+            let _busy = crate::BusyCursor::new();
             if let Some(pid) = face.suggested_person_id {
                 self.face_push_undo(face.id, "reject a suggestion");
                 if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() {
@@ -5852,6 +6404,7 @@ impl crate::ImageApp {
             assigned_done = self.face_try_confirm_outcome(face.id, pid, None) == ConfirmOutcome::Confirmed;
         }
         if create_named {
+            let _busy = crate::BusyCursor::new();
             let name = self.face_ui.name_entry.trim().to_string();
             let created: Option<i64> = self.face_store.clone().and_then(|sa| sa.lock().ok().and_then(|st| st.add_person(&name, None).ok()));
             if let Some(pid) = created {
@@ -5871,6 +6424,7 @@ impl crate::ImageApp {
             self.set_status("Face ignored for everyone (hidden by default). Turn Unrecognised on in the Faces bar to find it again in this photo.".to_string());
         }
         if unignore {
+            let _busy = crate::BusyCursor::new();
             self.face_push_undo(face.id, "unignore a face");
             if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() {
                 let _ = st.unignore_face(face.id);
@@ -5970,12 +6524,14 @@ impl crate::ImageApp {
             ctx.request_repaint();
         }
         if act_recalibrate {
+            let _busy = crate::BusyCursor::new();
             let n = self.face_store.as_ref().and_then(|sa| sa.lock().ok().map(|st| st.calibrate_all(&s))).unwrap_or(0);
             self.face_refresh();
             self.set_status(format!("Calibrated {n} person(s) (needs 5+ confirmed faces each)."));
             ctx.request_repaint();
         }
         if act_recluster {
+            let _busy = crate::BusyCursor::new();
             if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.rebuild_clusters(&s); } }
             self.face_refresh();
             ctx.request_repaint();
@@ -5989,6 +6545,7 @@ impl crate::ImageApp {
         }
         if act_import_folders {
             if let Some(root) = rfd::FileDialog::new().set_title("Folder whose subfolders are people (hand-sorted crops)").pick_folder() {
+                let _busy = crate::BusyCursor::new();
                 let imported: Option<(usize, usize)> = self.face_store.clone().and_then(|sa| sa.lock().ok().and_then(|st| {
                     let r = st.import_people_from_folders(&root).ok()?;
                     let settings = st.settings();
@@ -6003,6 +6560,7 @@ impl crate::ImageApp {
             }
         }
         if act_read_xmp {
+            let _busy = crate::BusyCursor::new();
             let mut total = 0usize;
             let paths: Vec<PathBuf> = self.photos.iter().map(|p| p.path.clone()).collect();
             if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() {
@@ -6020,12 +6578,14 @@ impl crate::ImageApp {
             ctx.request_repaint();
         }
         if act_write_xmp {
+            let _busy = crate::BusyCursor::new();
             match self.face_store.as_ref().and_then(|sa| sa.lock().ok().and_then(|st| st.write_xmp_sidecars().ok())) {
                 Some(n) => self.set_status(format!("Wrote XMP sidecars for {n} photo(s).")),
                 None => self.set_status("XMP write-back failed (see above) — the face database is unchanged.".to_string()),
             }
         }
         if act_delete_all {
+            let _busy = crate::BusyCursor::new();
             if let Some(sa) = &self.face_store { if let Ok(st) = sa.lock() { let _ = st.delete_all(); } }
             self.face_ui.tex_cache.clear();
             self.face_ui.confirm_delete_all = false;
@@ -6776,6 +7336,40 @@ mod tests {
     }
 
     #[test]
+    fn someone_else_applies_only_the_clicked_face() {
+        let db = tmp_db("someone_else_one_face");
+        let store = FaceStore::open_at(db.clone()).unwrap();
+        let brenda = store.add_person("Brenda", None).unwrap();
+        let chris = store.add_person("Chris", None).unwrap();
+        let dir = std::env::temp_dir().join(format!("thundercraft-someone-else-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("two.jpg");
+        let img = utf_image(300, 200, |_, _| image::Rgb([120, 120, 120]));
+        img.save(&path).unwrap();
+        let capture = year_str_to_secs(2020).unwrap();
+        store.index_image(&path, Some(capture), true, true).unwrap();
+        let faces = store.faces_for_image_path(&path);
+        let (first, second) = if faces.len() >= 2 {
+            (faces[0].id, faces[1].id)
+        } else {
+            let image_id = store.image_id_by_path(&path).unwrap();
+            store.conn.execute("INSERT INTO faces(image_id,x,y,w,h,status,suggested_person_id,suggested_score,model_id) VALUES(?1,0.1,0.1,0.2,0.3,'suggested',?2,0.8,?3)", params![image_id, brenda, MODEL_ID]).unwrap();
+            let first = store.conn.last_insert_rowid();
+            store.conn.execute("INSERT INTO faces(image_id,x,y,w,h,status,suggested_person_id,suggested_score,model_id) VALUES(?1,0.6,0.1,0.2,0.3,'suggested',?2,0.8,?3)", params![image_id, brenda, MODEL_ID]).unwrap();
+            (first, store.conn.last_insert_rowid())
+        };
+        store.confirm_face(first, chris, None).unwrap();
+        let first_after = store.face_by_id(first).unwrap().unwrap();
+        let second_after = store.face_by_id(second).unwrap().unwrap();
+        assert_eq!(first_after.status, "confirmed");
+        assert_eq!(first_after.person_id, Some(chris));
+        assert_ne!(second_after.status, "confirmed", "assigning one face must not confirm the other");
+        assert_ne!(second_after.person_id, Some(chris), "assigning one face must not move the other");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&db);
+    }
+
+    #[test]
     fn matching_keeps_other_suggestions_after_one_face_in_a_group_photo_is_confirmed() {
         // Regression: confirming one face re-runs matching for the
         // whole library. Previously suggested faces were reset to
@@ -6915,6 +7509,7 @@ mod tests {
         assert_eq!(FaceUiState::review_starting_picks(ReviewAction::Correct, &ids), ids.iter().copied().collect::<HashSet<i64>>());
         assert!(FaceUiState::review_starting_picks(ReviewAction::Stranger, &ids).is_empty());
         assert!(FaceUiState::review_starting_picks(ReviewAction::SomeoneElse, &ids).is_empty());
+        assert!(FaceUiState::review_starting_picks(ReviewAction::NotAFace, &ids).is_empty());
 
         let mut ui = FaceUiState::new(PathBuf::from("faces.db"));
         ui.set_review_action(ReviewAction::Correct, &ids);
@@ -6928,6 +7523,139 @@ mod tests {
         assert!(ui.review_picks.is_empty(), "switching to Someone else clears the Stranger ticks");
         ui.set_review_action(ReviewAction::Correct, &ids);
         assert_eq!(ui.review_picks.len(), 3, "back to Correct ticks every suggestion again");
+        ui.review_inited_for = Some(42);
+        ui.review_picks.remove(&2);
+        ui.set_review_action(ReviewAction::Correct, &ids);
+        assert_eq!(ui.review_picks, [1, 3].into_iter().collect(), "clicking the current action does not reset ticks");
+    }
+
+    #[test]
+    fn people_person_details_dates_and_era_axis() {
+        let mut person = Person { id: 1, name: "Chris".to_string(), birth_date: Some("2011-05-12".to_string()), active_from: Some("2011".to_string()), active_to: Some("2025".to_string()), representative_face_id: None, calibrated_threshold: None, hidden: true };
+        assert_eq!(face_person_summary(&person, 266), "266 confirmed · Born 2011 · Active 2011–2025 · Hidden");
+        assert_eq!(face_date_edit(" 2011-05-12 ").unwrap().as_deref(), Some("2011-05-12"));
+        assert_eq!(face_date_edit(" ").unwrap(), None);
+        assert!(face_date_edit("2011-02-30").is_err());
+        assert!(face_date_edit("not a year").is_err());
+        assert!(face_era_dates("2020", "2011").is_err());
+        assert_eq!(face_era_dates("2011", "").unwrap(), (Some("2011".to_string()), None));
+        let mut era = Era { id: 2, person_id: 1, label: "Child".to_string(), start_date: Some("2012".to_string()), end_date: Some("2016".to_string()), origin: "user".to_string(), calibrated_threshold: None, representative_face_id: None, sort_order: 0 };
+        assert_eq!(face_timeline_bounds(&person, &[(2014, 4), (2020, 2)], &[era.clone()]), Some((2011, 2020)));
+        assert_eq!(face_timeline_bounds(&person, &[], &[]), Some((2011, 2012)));
+        person.birth_date = None;
+        assert_eq!(face_timeline_bounds(&person, &[], &[]), None);
+        assert_eq!(face_era_range(&era), "2012–2016");
+        era.start_date = None;
+        assert_eq!(face_era_range(&era), "through 2016");
+        let mut ui = FaceUiState::new(PathBuf::from("faces.db"));
+        ui.edit_era(&era);
+        assert_eq!(ui.era_editing, Some(2));
+        assert_eq!(ui.era_label, "Child");
+        assert!(ui.open_era_editor);
+        ui.clear_era_editor();
+        assert_eq!(ui.era_editing, None);
+        assert!(ui.era_label.is_empty());
+    }
+
+    #[test]
+    fn people_era_proposals_are_saved_only_when_accepted() {
+        let db = tmp_db("ui-era-proposals");
+        let store = FaceStore::open_at(db.clone()).unwrap();
+        let person = store.add_person("Chris", Some("2011")).unwrap();
+        let proposals = store.propose_eras(&store.person(person).unwrap());
+        assert!(!proposals.is_empty());
+        assert!(store.eras_for(person).is_empty());
+        store.accept_proposed_eras(person, &proposals).unwrap();
+        assert_eq!(store.eras_for(person).len(), proposals.len());
+        assert!(store.eras_for(person).iter().all(|e| e.origin == "proposed"));
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn people_gallery_orders_newest_first_with_undated_faces_last() {
+        let mut faces = vec![(None, 12), (Some(2020), 3), (Some(2025), 2), (None, 15), (Some(2025), 8), (Some(2011), 20)];
+        faces.sort_by(|a, b| face_gallery_order(*a, *b));
+        assert_eq!(faces, vec![(Some(2025), 8), (Some(2025), 2), (Some(2020), 3), (Some(2011), 20), (None, 15), (None, 12)]);
+    }
+
+    #[test]
+    fn people_page_renders_details_eras_and_fixed_review_commit() {
+        let root = std::env::temp_dir().join(format!("thundercraft-people-ui-{}-{}", std::process::id(), now_secs()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("cache.db");
+        let mut app = crate::ImageApp::new_with_cache_path(Some(root.clone()), None, None, Some(crate::Mode::People), db);
+        let person = {
+            let sa = app.face_store.as_ref().unwrap();
+            let st = sa.lock().unwrap();
+            st.save_settings(&FaceSettings { enabled: true, ..Default::default() }).unwrap();
+            let person = st.add_person("Chris", Some("2011")).unwrap();
+            st.add_era(person, "Child", Some("2011"), Some("2020"), "user").unwrap();
+            let path = root.join("photo.png");
+            image::RgbImage::from_pixel(40, 40, image::Rgb([120, 120, 120])).save(&path).unwrap();
+            st.conn.execute("INSERT INTO images(path,capture_time,date_reliable) VALUES(?1,?2,1)", params![path.to_string_lossy(), year_str_to_secs(2014).unwrap()]).unwrap();
+            let image_id = st.image_id_by_path(&path).unwrap();
+            st.conn.execute("INSERT INTO faces(image_id,x,y,w,h,status,suggested_person_id,suggested_score,model_id) VALUES(?1,0.1,0.1,0.5,0.5,'suggested',?2,0.8,?3)", params![image_id, person, MODEL_ID]).unwrap();
+            person
+        };
+        app.face_ui.selected_person = Some(person);
+        app.face_refresh();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 650.0));
+        let frame = |app: &mut crate::ImageApp, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.events = events;
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.people_view(ui, ctx));
+            })
+        };
+        let texts = |output: &egui::FullOutput| output.shapes.iter().filter_map(|shape| {
+            if let egui::Shape::Text(text) = &shape.shape { Some((text.galley.text().to_string(), text.pos)) } else { None }
+        }).collect::<Vec<_>>();
+        let output = frame(&mut app, vec![]);
+        let gallery = texts(&output);
+        assert!(gallery.iter().any(|(text, _)| text == "Person details"));
+        assert!(gallery.iter().any(|(text, _)| text == "Manage eras (1)"));
+        assert!(gallery.iter().any(|(text, _)| text == "Filter by era:"));
+        assert!(!gallery.iter().any(|(text, _)| text == "Birth year"), "person editing stays collapsed");
+        {
+            let st = app.face_store.as_ref().unwrap().lock().unwrap();
+            st.add_person("Stacey", None).unwrap();
+        }
+        app.face_refresh();
+        app.face_ui.moving_faces = true;
+        app.face_ui.gallery_action = GalleryAction::Move;
+        let output = frame(&mut app, vec![]);
+        let move_mode = texts(&output);
+        assert!(move_mode.iter().any(|(text, _)| text == "Gallery action"));
+        assert!(move_mode.iter().any(|(text, _)| text == "Done"));
+        assert!(move_mode.iter().any(|(text, _)| text == "Unknown"));
+        assert!(move_mode.iter().any(|(text, _)| text == "Not a face"));
+        app.face_ui.moving_faces = false;
+        app.face_ui.review_tab = true;
+        let output = frame(&mut app, vec![]);
+        let review = texts(&output);
+        assert!(review.iter().any(|(text, _)| text == "Review action"));
+        assert!(review.iter().any(|(text, _)| text == "1 in this person’s queue"));
+        assert!(review.iter().any(|(text, pos)| text == "Apply to all (1)" && pos.x > 620.0), "Apply to all stays in the right panel");
+        assert!(!review.iter().any(|(text, _)| text == "Filter by era:"), "the gallery filter is absent from review");
+        app.face_ui.set_review_action(ReviewAction::NotAFace, &[]);
+        let face = {
+            let st = app.face_store.as_ref().unwrap().lock().unwrap();
+            st.suggestions_for_person(person)[0].id
+        };
+        app.face_ui.review_picks.insert(face);
+        let (person_record, suggestions) = {
+            let st = app.face_store.as_ref().unwrap().lock().unwrap();
+            (st.person(person).unwrap(), st.suggestions_for_person(person))
+        };
+        app.face_review_commit(&person_record, &suggestions);
+        assert_eq!(app.face_store.as_ref().unwrap().lock().unwrap().face_by_id(face).unwrap().unwrap().status, "not_a_face");
+        assert_eq!(app.face_ui.undo.as_ref().unwrap().status, "suggested");
+        app.face_do_undo();
+        assert_ne!(app.face_store.as_ref().unwrap().lock().unwrap().face_by_id(face).unwrap().unwrap().status, "not_a_face");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
