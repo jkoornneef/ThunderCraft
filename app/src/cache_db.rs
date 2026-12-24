@@ -1,6 +1,6 @@
-//! Local file-based photo cache (SQLite): one row per photo with its
-//! cached thumbnail (JPEG blob) and the basic metadata the person
-//! asked for — file name/path, width/height, taken and edited dates,
+//! Local file-based photo cache (SQLite): one row per photo with the
+//! basic metadata the person asked for — file name/path, width/height,
+//! taken and edited dates,
 //! ISO, GPS + altitude, city/province/country, EXIF orientation, a
 //! SHA-256 file hash, and text description. The description and
 //! the blurry / subjectless scores come from the photo's
@@ -24,6 +24,14 @@
 //! and every move / delete / rename / convert / resize path in the
 //! app updates the rows. The same hash is stored per photo so a future
 //! duplicate finder can group identical files by it (not built yet).
+//!
+//! Thumbnails are stored once per file fingerprint in a separate
+//! `thumbs(hash, jpeg)` table: identical copies (backups, duplicates)
+//! share one JPEG blob. Older databases that keep `photos.thumb_jpeg`
+//! are migrated lazily on first read; `gc_thumbs` drops shared rows
+//! no photo row references any more. Each photo also carries a
+//! normalised `path_key` column (indexed) so branch operations
+//! (prune, clear, rename) scan only the branch, not every row.
 //!
 //! The database file defaults to the per-user app-data folder
 //! (`thundercraft/photo_cache.db`). Its location is changeable:
@@ -438,12 +446,35 @@ CREATE TABLE IF NOT EXISTS photos(
     cached_at_secs INTEGER,
     description_path TEXT,
     description_nanos INTEGER,
-    description_size INTEGER
+    description_size INTEGER,
+    path_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_photos_folder ON photos(folder);
+CREATE TABLE IF NOT EXISTS thumbs(
+    hash TEXT PRIMARY KEY,
+    jpeg BLOB NOT NULL,
+    cached_at_secs INTEGER
+);
 CREATE TABLE IF NOT EXISTS excluded_folders(path TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 ";
+
+/// SQL range for a normalised branch key (`norm_key` form). Every
+/// stored `path_key` inside the branch is either the branch itself
+/// or starts with `branch\`; for a drive root (`c:\`) it starts
+/// with the branch as stored. The last byte of the prefix is always
+/// `\` (0x5C), so replacing it with `]` (0x5D) gives an exclusive
+/// upper bound for every name under it. Returns (prefix, upper).
+fn branch_sql_range(branch: &str) -> Option<(String, String)> {
+    if branch.is_empty() {
+        return None;
+    }
+    let prefix = if branch.ends_with('\\') { branch.to_string() } else { format!("{}\\", branch) };
+    let mut upper = prefix.clone();
+    upper.pop();
+    upper.push(']');
+    Some((prefix, upper))
+}
 
 impl PhotoCache {
     pub fn open_default() -> Result<Self, String> {
@@ -456,6 +487,11 @@ impl PhotoCache {
         }
         let conn = Connection::open(&path).map_err(|e| format!("open cache {}: {}", path.display(), e))?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+        // Keep hot database pages in memory: a cache covering several
+        // backup drives can be many GB, and SQLite's default page
+        // cache is only about 2 MB. Negative = KiB (64 MiB here).
+        conn.execute_batch("PRAGMA cache_size = -65536")
+            .map_err(|e| format!("cache pragma: {}", e))?;
         conn.execute_batch(SCHEMA).map_err(|e| format!("cache schema: {}", e))?;
         // v2: the description sidecar's path + stamp columns, added
         // to databases created before descriptions were stored
@@ -471,18 +507,53 @@ impl PhotoCache {
                 ("description_path", "ALTER TABLE photos ADD COLUMN description_path TEXT"),
                 ("description_nanos", "ALTER TABLE photos ADD COLUMN description_nanos INTEGER"),
                 ("description_size", "ALTER TABLE photos ADD COLUMN description_size INTEGER"),
+                ("path_key", "ALTER TABLE photos ADD COLUMN path_key TEXT"),
             ] {
                 if !cols.iter().any(|c| c == name) {
-                    conn.execute(ddl, []).map_err(|e| format!("cache schema v2: {}", e))?;
+                    conn.execute(ddl, []).map_err(|e| format!("cache schema migration: {}", e))?;
                 }
             }
         }
+        // v3 backfill: normalised path keys for the indexed branch
+        // queries. Runs once for databases created before path_key
+        // existed; one transaction so a large cache is not fsynced
+        // row by row.
+        {
+            let rows: Vec<(i64, String)> = match conn.prepare(
+                "SELECT rowid, path FROM photos WHERE path_key IS NULL OR path_key = ''",
+            ) {
+                Ok(mut stmt) => stmt
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                    .ok()
+                    .map(|it| it.filter_map(|r| r.ok()).collect())
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            if !rows.is_empty() {
+                let tx = conn.unchecked_transaction().map_err(|e| format!("cache schema v3: {}", e))?;
+                for (rowid, p) in rows {
+                    tx.execute(
+                        "UPDATE photos SET path_key = ?1 WHERE rowid = ?2",
+                        params![norm_key(&p), rowid],
+                    )
+                    .map_err(|e| format!("cache schema v3 backfill: {}", e))?;
+                }
+                tx.commit().map_err(|e| format!("cache schema v3 commit: {}", e))?;
+            }
+        }
+        // Branch prefix scans (path_key) and shared-thumbnail garbage
+        // collection (file_hash). Created after the backfill so a large
+        // migration builds each index once.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_photos_path_key ON photos(path_key);\n             CREATE INDEX IF NOT EXISTS idx_photos_file_hash ON photos(file_hash);",
+        )
+        .map_err(|e| format!("cache schema v3 index: {}", e))?;
         conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES('version', '2')",
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('version', '3')",
             [],
         )
         .map_err(|e| e.to_string())?;
-        conn.execute("UPDATE meta SET value = '2' WHERE key = 'version'", [])
+        conn.execute("UPDATE meta SET value = '3' WHERE key = 'version'", [])
             .map_err(|e| e.to_string())?;
         let mut cache = Self { conn, path, exclusions: Vec::new() };
         cache.exclusions = cache.load_exclusions()?;
@@ -508,16 +579,22 @@ impl PhotoCache {
     }
 
     pub fn stats(&self) -> CacheStats {
-        let (photos, thumb_bytes) = self
+        let photos = self
             .conn
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(LENGTH(thumb_jpeg)), 0) FROM photos",
-                [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-            )
-            .unwrap_or((0, 0));
+            .query_row("SELECT COUNT(*) FROM photos", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+        // Shared thumbnails plus any inline legacy blobs that have not
+        // been migrated yet.
+        let shared = self
+            .conn
+            .query_row("SELECT COALESCE(SUM(LENGTH(jpeg)), 0) FROM thumbs", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+        let legacy = self
+            .conn
+            .query_row("SELECT COALESCE(SUM(LENGTH(thumb_jpeg)), 0) FROM photos", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0);
         let db_bytes = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        CacheStats { photos, thumb_bytes, db_bytes }
+        CacheStats { photos, thumb_bytes: shared + legacy, db_bytes }
     }
 
     fn row_to_cached(row: &rusqlite::Row) -> rusqlite::Result<CachedPhoto> {
@@ -558,15 +635,83 @@ impl PhotoCache {
         self.conn.query_row(&sql, params![path.display().to_string()], Self::row_to_cached).ok()
     }
 
+    /// The cached thumbnail for a photo: looked up by the row's file
+    /// fingerprint in the shared `thumbs` table, so identical copies
+    /// share one blob. An older database's inline `photos.thumb_jpeg`
+    /// blob (full hash rows) is moved into the shared table on first
+    /// read (lazy migration) and returned. Rows without a full
+    /// fingerprint keep their inline blob until they are rebuilt.
     pub fn thumbnail_jpeg(&self, path: &Path) -> Option<Vec<u8>> {
-        self.conn
+        let key = path.display().to_string();
+        let (hash, legacy): (String, Option<Vec<u8>>) = self
+            .conn
             .query_row(
-                "SELECT thumb_jpeg FROM photos WHERE path = ?1",
-                params![path.display().to_string()],
-                |r| r.get::<_, Option<Vec<u8>>>(0),
+                "SELECT COALESCE(file_hash, ''), thumb_jpeg FROM photos WHERE path = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        if hash.len() != 64 {
+            return legacy.filter(|b| !b.is_empty());
+        }
+        let shared: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT jpeg FROM thumbs WHERE hash = ?1",
+                params![hash],
+                |r| r.get::<_, Vec<u8>>(0),
             )
             .ok()
-            .flatten()
+            .filter(|b| !b.is_empty());
+        if shared.is_some() {
+            // The row may also still carry a stale inline copy (e.g. a
+            // database that was only partly migrated): drop it.
+            if legacy.is_some() {
+                let _ = self.conn.execute(
+                    "UPDATE photos SET thumb_jpeg = NULL WHERE path = ?1",
+                    params![key],
+                );
+            }
+            return shared;
+        }
+        let old = legacy.filter(|b| !b.is_empty())?;
+        let now = now_secs();
+        let _ = self.conn.execute(
+            "INSERT OR IGNORE INTO thumbs(hash, jpeg, cached_at_secs) VALUES(?1, ?2, ?3)",
+            params![hash, old.as_slice(), now],
+        );
+        let _ = self.conn.execute(
+            "UPDATE photos SET thumb_jpeg = NULL WHERE path = ?1",
+            params![key],
+        );
+        Some(old)
+    }
+
+    /// Drop one shared thumbnail when no photo row references its
+    /// hash any more (used after a single-row delete or hash change).
+    fn gc_thumb_for_hash(&self, hash: &str) -> usize {
+        if hash.len() != 64 {
+            return 0;
+        }
+        self.conn
+            .execute(
+                "DELETE FROM thumbs WHERE hash = ?1 AND NOT EXISTS (SELECT 1 FROM photos WHERE file_hash = ?1)",
+                params![hash],
+            )
+            .unwrap_or(0)
+    }
+
+    /// Drop every shared thumbnail that no photo row references any
+    /// more. Called after bulk row removals and at startup/compact,
+    /// so orphans (a crash between the two deletes, or a hash change
+    /// on refresh) live only until the next run.
+    pub fn gc_thumbs(&self) -> usize {
+        self.conn
+            .execute(
+                "DELETE FROM thumbs WHERE NOT EXISTS (SELECT 1 FROM photos WHERE photos.file_hash = thumbs.hash)",
+                [],
+            )
+            .unwrap_or(0)
     }
 
     pub fn has_thumbnail(&self, path: &Path) -> bool {
@@ -579,10 +724,11 @@ impl PhotoCache {
     /// separately once the thumbnail workers render it.
     pub fn put_metadata(&self, e: &CachedPhoto) -> Result<(), String> {
         let now = now_secs();
+        let path_key = norm_key(&e.path);
         self.conn
             .execute(
-                "INSERT INTO photos(path, filename, folder, width, height, taken_secs, modified_secs, modified_nanos, file_size, iso, orientation, lat, lon, alt, city, province, country, description, blurry, subjectless, people, file_hash, meta_kv, thumb_jpeg, cached_at_secs, description_path, description_nanos, description_size)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,NULL,?24,?25,?26,?27)
+                "INSERT INTO photos(path, filename, folder, width, height, taken_secs, modified_secs, modified_nanos, file_size, iso, orientation, lat, lon, alt, city, province, country, description, blurry, subjectless, people, file_hash, meta_kv, thumb_jpeg, cached_at_secs, description_path, description_nanos, description_size, path_key)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,NULL,?24,?25,?26,?27,?28)
                  ON CONFLICT(path) DO UPDATE SET
                    filename=excluded.filename, folder=excluded.folder, width=excluded.width, height=excluded.height,
                    taken_secs=excluded.taken_secs, modified_secs=excluded.modified_secs, modified_nanos=excluded.modified_nanos,
@@ -593,12 +739,13 @@ impl PhotoCache {
                    file_hash=excluded.file_hash, meta_kv=excluded.meta_kv, thumb_jpeg=NULL,
                    cached_at_secs=excluded.cached_at_secs,
                    description_path=excluded.description_path, description_nanos=excluded.description_nanos,
-                   description_size=excluded.description_size",
+                   description_size=excluded.description_size, path_key=excluded.path_key",
                 params![
                     e.path, e.filename, e.folder, e.width, e.height, e.taken_secs, e.modified_secs,
                     e.modified_nanos, e.file_size, e.iso, e.orientation, e.lat, e.lon, e.alt, e.city,
                     e.province, e.country, e.description, e.blurry, e.subjectless, e.people,
-                    e.file_hash, e.meta_kv, now, e.description_path, e.description_nanos, e.description_size
+                    e.file_hash, e.meta_kv, now, e.description_path, e.description_nanos, e.description_size,
+                    path_key
                 ],
             )
             .map_err(|x| x.to_string())?;
@@ -636,37 +783,83 @@ impl PhotoCache {
     }
 
     /// Store (or replace) the cached thumbnail JPEG for a photo.
+    /// With a full file fingerprint the blob goes into the shared
+    /// `thumbs` table keyed by that hash (so identical copies share
+    /// one blob); a row without one keeps the inline legacy blob.
     /// Creates a minimal row when the metadata row is not there yet
     /// (a refined thumbnail can land before any metadata write).
     pub fn put_thumbnail(&self, path: &Path, jpeg: &[u8]) -> Result<(), String> {
         let key = path.display().to_string();
         let now = now_secs();
-        let n = self
+        let hash: Option<String> = self
             .conn
-            .execute(
-                "UPDATE photos SET thumb_jpeg = ?1, cached_at_secs = ?2 WHERE path = ?3",
-                params![jpeg, now, key],
+            .query_row(
+                "SELECT COALESCE(file_hash, '') FROM photos WHERE path = ?1",
+                params![key],
+                |r| r.get(0),
             )
-            .map_err(|e| e.to_string())?;
-        if n == 0 {
-            let filename = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
-            let (nanos, size) = fs_stamp(path).unwrap_or((0, 0));
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO photos(path, filename, folder, width, height, taken_secs, modified_secs, modified_nanos, file_size, iso, orientation, lat, lon, alt, city, province, country, description, people, file_hash, meta_kv, thumb_jpeg, cached_at_secs, description_path, description_nanos, description_size)
-                     VALUES(?1,?2,?3,0,0,0,?4,?5,?6,NULL,1,NULL,NULL,NULL,'','','', '', '', '', '', ?7, ?8, '', 0, 0)",
-                    params![key, filename, folder, nanos / 1_000_000_000, nanos, size, jpeg, now],
-                )
-                .map_err(|e| e.to_string())?;
+            .ok();
+        match hash {
+            Some(h) if h.len() == 64 => {
+                self.conn
+                    .execute(
+                        "INSERT INTO thumbs(hash, jpeg, cached_at_secs) VALUES(?1, ?2, ?3)
+                         ON CONFLICT(hash) DO UPDATE SET jpeg = excluded.jpeg, cached_at_secs = excluded.cached_at_secs",
+                        params![h, jpeg, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                self.conn
+                    .execute(
+                        "UPDATE photos SET thumb_jpeg = NULL, cached_at_secs = ?1 WHERE path = ?2",
+                        params![now, key],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            Some(_) => {
+                self.conn
+                    .execute(
+                        "UPDATE photos SET thumb_jpeg = ?1, cached_at_secs = ?2 WHERE path = ?3",
+                        params![jpeg, now, key],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+            None => {
+                let filename = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                let (nanos, size) = fs_stamp(path).unwrap_or((0, 0));
+                self.conn
+                    .execute(
+                        "INSERT OR IGNORE INTO photos(path, path_key, filename, folder, width, height, taken_secs, modified_secs, modified_nanos, file_size, iso, orientation, lat, lon, alt, city, province, country, description, people, file_hash, meta_kv, thumb_jpeg, cached_at_secs, description_path, description_nanos, description_size)
+                         VALUES(?1,?2,?3,?4,0,0,0,?5,?6,?7,NULL,1,NULL,NULL,NULL,'','','', '', '', '', '', ?8, ?9, '', 0, 0)",
+                        params![key, norm_key(&key), filename, folder, nanos / 1_000_000_000, nanos, size, jpeg, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }
 
     pub fn remove(&self, path: &Path) -> usize {
-        self.conn
-            .execute("DELETE FROM photos WHERE path = ?1", params![path.display().to_string()])
-            .unwrap_or(0)
+        let key = path.display().to_string();
+        let hash: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(file_hash, '') FROM photos WHERE path = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .ok();
+        let n = self
+            .conn
+            .execute("DELETE FROM photos WHERE path = ?1", params![key])
+            .unwrap_or(0);
+        if n > 0 {
+            if let Some(h) = hash {
+                // Only this row's hash can have become unreferenced.
+                self.gc_thumb_for_hash(&h);
+            }
+        }
+        n
     }
 
     fn all_paths(&self) -> Vec<String> {
@@ -681,31 +874,57 @@ impl PhotoCache {
         rows.filter_map(|r| r.ok()).collect()
     }
 
+    /// Cached photo paths in or under a normalised branch key, using
+    /// the `path_key` index (prefix range) instead of scanning every
+    /// row in the database.
+    fn paths_under(&self, branch: &str, prefix: &str, upper: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT path FROM photos WHERE path_key = ?1 OR (path_key >= ?2 AND path_key < ?3)",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(params![branch, prefix, upper], |r| r.get::<_, String>(0)) {
+            out = rows.filter_map(|r| r.ok()).collect();
+        }
+        out
+    }
+
     /// Remove every cached photo in or under `folder` (a branch).
     pub fn clear_branch(&self, folder: &Path) -> usize {
         let branch = path_key(folder);
-        let mut removed = 0usize;
-        for p in self.all_paths() {
-            if is_same_or_under(&norm_key(&p), &branch) {
-                removed += self.conn.execute("DELETE FROM photos WHERE path = ?1", params![p]).unwrap_or(0);
-            }
+        let Some((prefix, upper)) = branch_sql_range(&branch) else { return 0 };
+        let removed = self
+            .conn
+            .execute(
+                "DELETE FROM photos WHERE path_key = ?1 OR (path_key >= ?2 AND path_key < ?3)",
+                params![branch, prefix, upper],
+            )
+            .unwrap_or(0);
+        if removed > 0 {
+            self.gc_thumbs();
         }
         removed
     }
 
     /// Entering a folder: drop rows for files that were in this
     /// folder but no longer exist there (present = the image paths
-    /// the folder actually contains now).
+    /// the folder actually contains now). Only rows under the branch
+    /// are read (indexed prefix range).
     pub fn prune_missing_in_folder(&self, folder: &Path, present: &HashSet<PathBuf>) -> usize {
         let branch = norm_key(&folder.display().to_string());
         let present_keys: HashSet<String> = present.iter().map(|p| path_key(p)).collect();
+        let Some((prefix, upper)) = branch_sql_range(&branch) else { return 0 };
         let mut removed = 0usize;
-        for p in self.all_paths() {
+        for p in self.paths_under(&branch, &prefix, &upper) {
             let key = norm_key(&p);
             let parent = Path::new(&p).parent().map(|x| norm_key(&x.display().to_string())).unwrap_or_default();
             if parent == branch && !present_keys.contains(&key) {
                 removed += self.conn.execute("DELETE FROM photos WHERE path = ?1", params![p]).unwrap_or(0);
             }
+        }
+        if removed > 0 {
+            self.gc_thumbs();
         }
         removed
     }
@@ -723,11 +942,15 @@ impl PhotoCache {
             return 0;
         }
         let branch = path_key(root);
+        let Some((prefix, upper)) = branch_sql_range(&branch) else { return 0 };
         let mut removed = 0usize;
-        for p in self.all_paths() {
-            if is_same_or_under(&norm_key(&p), &branch) && !Path::new(&p).exists() {
+        for p in self.paths_under(&branch, &prefix, &upper) {
+            if !Path::new(&p).exists() {
                 removed += self.conn.execute("DELETE FROM photos WHERE path = ?1", params![p]).unwrap_or(0);
             }
+        }
+        if removed > 0 {
+            self.gc_thumbs();
         }
         removed
     }
@@ -746,6 +969,9 @@ impl PhotoCache {
             if !path.exists() && path.parent().map(|par| par.exists()).unwrap_or(false) {
                 removed += self.conn.execute("DELETE FROM photos WHERE path = ?1", params![p]).unwrap_or(0);
             }
+        }
+        if removed > 0 {
+            self.gc_thumbs();
         }
         removed
     }
@@ -841,6 +1067,7 @@ impl PhotoCache {
         } else {
             stamp_changed
         };
+        let old_hash = e.file_hash.clone();
         e.path = new.display().to_string();
         e.filename = new.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         e.folder = new.parent().map(|p| p.display().to_string()).unwrap_or_default();
@@ -850,19 +1077,20 @@ impl PhotoCache {
             e.file_size = size;
         }
         Self::refresh_desc_origin(&mut e, new);
-        // put_metadata clears the thumbnail, so only use it when the
-        // stamps changed; otherwise update the identity columns and
-        // keep the blob.
+        // put_metadata clears the inline thumbnail, so only use it when
+        // the content changed; otherwise update the identity columns
+        // and keep the thumbnail (shared by hash, so it is unchanged).
         if changed {
             let _ = self.put_metadata(&e);
             if e.path != old.display().to_string() {
                 let _ = self.remove(old);
             }
+            self.gc_thumb_for_hash(&old_hash);
         } else {
             let _ = self.conn.execute(
-                "UPDATE photos SET path=?1, filename=?2, folder=?3, modified_nanos=?4, modified_secs=?5, file_size=?6, description_path=?7, description_nanos=?8, description_size=?9, description=?10, blurry=?11, subjectless=?12 WHERE path=?13",
+                "UPDATE photos SET path=?1, path_key=?2, filename=?3, folder=?4, modified_nanos=?5, modified_secs=?6, file_size=?7, description_path=?8, description_nanos=?9, description_size=?10, description=?11, blurry=?12, subjectless=?13 WHERE path=?14",
                 params![
-                    e.path, e.filename, e.folder, e.modified_nanos, e.modified_secs, e.file_size,
+                    e.path, norm_key(&e.path), e.filename, e.folder, e.modified_nanos, e.modified_secs, e.file_size,
                     e.description_path, e.description_nanos, e.description_size, e.description,
                     e.blurry, e.subjectless, old.display().to_string()
                 ],
@@ -873,12 +1101,28 @@ impl PhotoCache {
 
     /// A whole folder moved/renamed: every row under the old branch
     /// gets the new prefix (thumbnails stay — the files only moved).
+    /// Only rows under the old branch are read (indexed prefix range);
+    /// hashes do not change, so shared thumbnails are untouched.
     pub fn rename_branch(&self, old: &Path, new: &Path) -> usize {
         let old_key = norm_key(&old.display().to_string());
         let new_display = new.display().to_string().trim_end_matches(['\\', '/']).to_string();
+        let Some((prefix, upper)) = branch_sql_range(&old_key) else { return 0 };
+        let rows: Vec<(String, String)> = {
+            let mut out = Vec::new();
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT path, COALESCE(path_key, '') FROM photos WHERE path_key = ?1 OR (path_key >= ?2 AND path_key < ?3)",
+            ) {
+                if let Ok(q) = stmt.query_map(params![old_key, prefix, upper], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                }) {
+                    out = q.filter_map(|r| r.ok()).collect();
+                }
+            }
+            out
+        };
         let mut moved = 0usize;
-        for p in self.all_paths() {
-            let key = norm_key(&p);
+        for (p, stored_key) in rows {
+            let key = if stored_key.is_empty() { norm_key(&p) } else { stored_key };
             if !is_same_or_under(&key, &old_key) {
                 continue;
             }
@@ -893,8 +1137,8 @@ impl PhotoCache {
             moved += self
                 .conn
                 .execute(
-                    "UPDATE photos SET path=?1, filename=?2, folder=?3 WHERE path=?4",
-                    params![np, filename, folder, p],
+                    "UPDATE photos SET path=?1, path_key=?2, filename=?3, folder=?4 WHERE path=?5",
+                    params![np, norm_key(&np), filename, folder, p],
                 )
                 .unwrap_or(0);
         }
@@ -1054,6 +1298,9 @@ impl PhotoCache {
     /// of removed rows/thumbnails. Returns (bytes before, after).
     pub fn compact(&self) -> Result<(u64, u64), String> {
         let before = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        // Drop unreferenced shared thumbnails first so VACUUM can
+        // reclaim their pages too.
+        let _ = self.gc_thumbs();
         self.conn.execute_batch("VACUUM").map_err(|e| format!("compact: {}", e))?;
         let after = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         Ok((before, after))
@@ -1061,7 +1308,9 @@ impl PhotoCache {
 
     /// Clear everything (the maintenance window's nuclear option).
     pub fn clear_all(&self) -> usize {
-        self.conn.execute("DELETE FROM photos", []).unwrap_or(0)
+        let n = self.conn.execute("DELETE FROM photos", []).unwrap_or(0);
+        let _ = self.conn.execute("DELETE FROM thumbs", []);
+        n
     }
 }
 
@@ -1657,6 +1906,167 @@ mod tests {
         let holiday = photos.children.iter().find(|n| n.folder == PathBuf::from(r"C:\Photos\Holiday")).unwrap();
         assert_eq!((holiday.direct, holiday.total), (3, 3));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_thumbnail_is_one_blob_and_gc_removes_it_with_last_reference() {
+        let db = temp_db("sharedthumb");
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        let hash = "a".repeat(64);
+        let drive_c = r"C:\Photos\Holiday\a.jpg";
+        let drive_d = r"D:\Backup\Holiday\a.jpg";
+        let mut ea = sample(drive_c);
+        ea.file_hash = hash.clone();
+        let mut ed = sample(drive_d);
+        ed.file_hash = hash.clone();
+        cache.put_metadata(&ea).unwrap();
+        cache.put_metadata(&ed).unwrap();
+
+        // Render once for the C: copy: the D: copy reads the same blob
+        // without the thumbnail workers doing any work.
+        cache.put_thumbnail(Path::new(drive_c), b"SHAREDTHUMB").unwrap();
+        assert_eq!(cache.thumbnail_jpeg(Path::new(drive_c)).unwrap(), b"SHAREDTHUMB");
+        assert_eq!(cache.thumbnail_jpeg(Path::new(drive_d)).unwrap(), b"SHAREDTHUMB");
+        let rows: i64 = cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM thumbs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "one shared blob for two identical photos");
+        assert_eq!(cache.stats().thumb_bytes, b"SHAREDTHUMB".len() as i64);
+
+        // Deleting the first copy keeps the shared blob for the second.
+        assert_eq!(cache.remove(Path::new(drive_c)), 1);
+        assert_eq!(cache.thumbnail_jpeg(Path::new(drive_d)).unwrap(), b"SHAREDTHUMB");
+        assert_eq!(cache.stats().thumb_bytes, b"SHAREDTHUMB".len() as i64);
+
+        // Deleting the last reference removes the shared blob too.
+        assert_eq!(cache.remove(Path::new(drive_d)), 1);
+        let rows: i64 = cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM thumbs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "no orphan left after the last reference goes");
+        assert_eq!(cache.stats().thumb_bytes, 0);
+
+        // Bulk removals (clear_branch) also garbage-collect shared blobs.
+        cache.put_metadata(&ea).unwrap();
+        cache.put_thumbnail(Path::new(drive_c), b"OTHER").unwrap();
+        assert_eq!(cache.clear_branch(Path::new(r"C:\Photos")), 1);
+        assert_eq!(cache.stats().thumb_bytes, 0, "branch clear leaves no orphan thumbnail");
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_inline_thumbnail_migrates_lazily_on_first_read() {
+        let db = temp_db("lazy");
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        let hash = "b".repeat(64);
+        let a = r"C:\Photos\a.jpg";
+        let b = r"D:\Backup\a.jpg";
+        let mut ea = sample(a);
+        ea.file_hash = hash.clone();
+        let mut eb = sample(b);
+        eb.file_hash = hash.clone();
+        cache.put_metadata(&ea).unwrap();
+        cache.put_metadata(&eb).unwrap();
+        // Simulate an older database: the blob sits inline in photos.
+        cache
+            .conn
+            .execute(
+                "UPDATE photos SET thumb_jpeg = ?1 WHERE path = ?2",
+                params![b"LEGACYBLOB".as_slice(), a],
+            )
+            .unwrap();
+        let thumbs_before: i64 = cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM thumbs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(thumbs_before, 0);
+
+        // First read moves it into the shared table and clears the
+        // inline column; the identical copy now sees it too.
+        assert_eq!(cache.thumbnail_jpeg(Path::new(a)).unwrap(), b"LEGACYBLOB");
+        let inline: Option<Vec<u8>> = cache
+            .conn
+            .query_row("SELECT thumb_jpeg FROM photos WHERE path = ?1", params![a], |r| r.get(0))
+            .unwrap();
+        assert!(inline.is_none(), "inline legacy blob cleared after migration");
+        let thumbs_after: i64 = cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM thumbs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(thumbs_after, 1);
+        assert_eq!(cache.thumbnail_jpeg(Path::new(b)).unwrap(), b"LEGACYBLOB");
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn branch_prefix_queries_stay_inside_the_branch_and_backfill_path_key() {
+        // Range helper: a sibling folder with the same name prefix
+        // (`C:\Photos2`) is outside `C:\Photos`, and a drive root
+        // covers every path on that drive.
+        let (prefix, upper) = branch_sql_range(r"c:\photos").unwrap();
+        assert_eq!(prefix, r"c:\photos\");
+        assert!(r"c:\photos\a.jpg" >= prefix.as_str() && r"c:\photos\a.jpg" < upper.as_str());
+        assert!(r"c:\photos\sub\a.jpg" < upper.as_str());
+        assert!(r"c:\photos2\a.jpg" < prefix.as_str(), "sibling prefix folder sits below the range");
+        let (p_root, u_root) = branch_sql_range(r"c:\").unwrap();
+        assert_eq!((p_root.as_str(), u_root.as_str()), (r"c:\", r"c:]"));
+        assert!(r"c:\z\a.jpg" < u_root.as_str(), "drive root covers names up to z");
+
+        let db = temp_db("prefix");
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        for p in [
+            r"C:\Photos\a.jpg",
+            r"C:\Photos\sub\b.jpg",
+            r"C:\Photos2\c.jpg",
+            r"C:\Other\d.jpg",
+            r"D:\Photos\e.jpg",
+        ] {
+            cache.put_metadata(&sample(p)).unwrap();
+            cache.put_thumbnail(Path::new(p), b"T").unwrap();
+        }
+
+        // rename_branch re-keys the moved rows and keeps the sibling.
+        assert_eq!(cache.rename_branch(Path::new(r"C:\Photos"), Path::new(r"D:\Moved")), 2);
+        assert!(cache.get(Path::new(r"D:\Moved\a.jpg")).is_some());
+        assert!(cache.get(Path::new(r"D:\Moved\sub\b.jpg")).is_some());
+        assert!(cache.get(Path::new(r"C:\Photos2\c.jpg")).is_some(), "sibling prefix untouched");
+        let key: String = cache
+            .conn
+            .query_row(
+                "SELECT path_key FROM photos WHERE path = ?1",
+                params![r"D:\Moved\a.jpg"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(key, r"d:\moved\a.jpg", "renamed row got its new path_key");
+
+        // Case-insensitive branch clear (entered folder case differs).
+        assert_eq!(cache.clear_branch(Path::new(r"d:\moved")), 2);
+        assert!(cache.get(Path::new(r"C:\Photos2\c.jpg")).is_some());
+        assert!(cache.get(Path::new(r"D:\Photos\e.jpg")).is_some());
+
+        // Simulate a pre-v3 database (path_key empty), reopen: the
+        // open-time backfill rebuilds the keys and prefix queries work.
+        cache
+            .conn
+            .execute("UPDATE photos SET path_key = ''", [])
+            .unwrap();
+        drop(cache);
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        let missing: i64 = cache
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM photos WHERE path_key IS NULL OR path_key = ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(missing, 0, "path_key backfilled on open");
+        assert_eq!(cache.clear_branch(Path::new(r"C:\")), 2, "drive root clears only C:");
+        assert!(cache.get(Path::new(r"D:\Photos\e.jpg")).is_some(), "D: untouched");
+        let _ = fs::remove_dir_all(db.parent().unwrap());
     }
 
     #[test]

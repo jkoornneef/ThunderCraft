@@ -1669,39 +1669,222 @@ fn crop_golden_spiral_points_oriented(r: egui::Rect, flip_x: bool, flip_y: bool)
 const DEFAULT_VIEWER_EXTS: [&str; 10] = ["jpg", "jpeg", "jpe", "jfif", "png", "bmp", "gif", "webp", "tif", "tiff"];
 const DEFAULT_VIEWER_PROGID: &str = "ThunderCraftPhoto";
 
-/// The `reg add …` argument lists that register `exe` as the
-/// picture-opening app. Pure (no registry touched) so it is
-/// testable and can be printed with `--default-viewer-commands`.
-fn default_viewer_reg_commands(exe: &Path) -> Vec<Vec<String>> {
+/// Keep only the supported picture extensions, lower-case and
+/// without duplicates, in the supported list's order.
+fn normalized_viewer_exts(exts: &[String]) -> Vec<String> {
+    let wanted: Vec<String> = exts.iter().map(|e| e.trim().trim_start_matches('.').to_lowercase()).collect();
+    DEFAULT_VIEWER_EXTS.iter().filter(|e| wanted.iter().any(|w| w == *e)).map(|e| e.to_string()).collect()
+}
+
+/// The `reg add …` argument lists for the ProgId and the chosen
+/// extension types. Pure (no registry touched) so it is testable
+/// and can be printed with `--default-viewer-commands`.
+fn viewer_assoc_add_commands(exe: &Path, exts: &[String]) -> Vec<Vec<String>> {
+    let exts = normalized_viewer_exts(exts);
+    if exts.is_empty() { return Vec::new(); }
     let exe_txt = exe.display().to_string().replace('"', "");
     let mut cmds: Vec<Vec<String>> = Vec::new();
-    let mut add = |key: &str, value: String| {
+    let add = |cmds: &mut Vec<Vec<String>>, key: &str, value: String| {
         cmds.push(vec!["add".to_string(), key.to_string(), "/ve".to_string(), "/t".to_string(),
             "REG_SZ".to_string(), "/d".to_string(), value, "/f".to_string()]);
     };
     let prog = format!(r"HKCU\Software\Classes\{DEFAULT_VIEWER_PROGID}");
-    add(&prog, "ThunderCraft Photo".to_string());
-    add(&format!(r"{prog}\DefaultIcon"), format!(r#""{exe_txt}",0"#));
-    add(&format!(r"{prog}\shell\open\command"), format!(r#""{exe_txt}" "%1""#));
-    for ext in DEFAULT_VIEWER_EXTS {
-        add(&format!(r"HKCU\Software\Classes\.{ext}"), DEFAULT_VIEWER_PROGID.to_string());
+    add(&mut cmds, &prog, "ThunderCraft Photo".to_string());
+    add(&mut cmds, &format!(r"{prog}\DefaultIcon"), format!(r#""{exe_txt}",0"#));
+    add(&mut cmds, &format!(r"{prog}\shell\open\command"), format!(r#""{exe_txt}" "%1""#));
+    for ext in &exts {
+        add(&mut cmds, &format!(r"HKCU\Software\Classes\.{ext}"), DEFAULT_VIEWER_PROGID.to_string());
+        // Also list the ProgId under Open with, so ThunderCraft can
+        // be picked there even when Windows keeps its own default.
+        cmds.push(vec!["add".to_string(), format!(r"HKCU\Software\Classes\.{ext}\OpenWithProgids"),
+            "/v".to_string(), DEFAULT_VIEWER_PROGID.to_string(), "/t".to_string(), "REG_SZ".to_string(),
+            "/d".to_string(), String::new(), "/f".to_string()]);
     }
     cmds
 }
+/// The `reg delete …` lists that take the chosen types back out of
+/// Open with. Removing the extension's default value is guarded at
+/// run time (only when it still points at ThunderCraft).
+#[cfg(test)]
+fn viewer_assoc_remove_commands(exts: &[String]) -> Vec<Vec<String>> {
+    normalized_viewer_exts(exts).into_iter().map(|ext| vec![
+        "delete".to_string(), format!(r"HKCU\Software\Classes\.{ext}\OpenWithProgids"),
+        "/v".to_string(), DEFAULT_VIEWER_PROGID.to_string(), "/f".to_string(),
+    ]).collect()
+}
+#[cfg(test)]
+fn viewer_assoc_default_clear_command(ext: &str) -> Vec<String> {
+    vec!["delete".to_string(), format!(r"HKCU\Software\Classes\.{ext}"), "/ve".to_string(), "/f".to_string()]
+}
+/// The `reg add …` lists that register every supported picture
+/// type at once (File > Set as Default Image Viewer and the
+/// `--default-viewer-commands` switch).
+fn default_viewer_reg_commands(exe: &Path) -> Vec<Vec<String>> {
+    let all: Vec<String> = DEFAULT_VIEWER_EXTS.iter().map(|e| e.to_string()).collect();
+    viewer_assoc_add_commands(exe, &all)
+}
 
-/// Register this exe as the default picture opener (Windows).
-/// Returns the status message to show the person.
+#[cfg(target_os = "windows")]
+#[link(name = "shell32")]
+extern "system" {
+    fn SHChangeNotify(event: i32, flags: u32, item1: *const std::ffi::c_void, item2: *const std::ffi::c_void);
+}
+#[cfg(target_os = "windows")]
+fn notify_shell_assoc_changed() {
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    const SHCNF_IDLIST: u32 = 0;
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, std::ptr::null(), std::ptr::null()); }
+}
+
+// Direct Win32 registry calls (advapi32) for file associations. The
+// `reg.exe` tool does the same work, but each run opens a console
+// window and starts a new process. A dozen or more of those made the
+// step slow and flashed console windows over the app.
+#[cfg(target_os = "windows")]
+type RegHkey = *mut core::ffi::c_void;
+#[cfg(target_os = "windows")]
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegCreateKeyExW(hkey: RegHkey, subkey: *const u16, reserved: u32, class: *mut u16, options: u32, sam: u32, security: *const core::ffi::c_void, result: *mut RegHkey, disposition: *mut u32) -> i32;
+    fn RegOpenKeyExW(hkey: RegHkey, subkey: *const u16, options: u32, sam: u32, result: *mut RegHkey) -> i32;
+    fn RegSetValueExW(hkey: RegHkey, name: *const u16, reserved: u32, typ: u32, data: *const u8, len: u32) -> i32;
+    fn RegDeleteValueW(hkey: RegHkey, name: *const u16) -> i32;
+    fn RegQueryValueExW(hkey: RegHkey, name: *const u16, reserved: *mut u32, typ: *mut u32, data: *mut u8, len: *mut u32) -> i32;
+    fn RegCloseKey(hkey: RegHkey) -> i32;
+}
+#[cfg(target_os = "windows")]
+fn reg_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+#[cfg(target_os = "windows")]
+fn reg_hkcu() -> RegHkey {
+    // HKEY_CURRENT_USER is the sign-extended pseudo handle -2147483647.
+    (-2147483647i32) as isize as RegHkey
+}
+/// Set one REG_SZ value under HKEY_CURRENT_USER, creating the key if needed.
+#[cfg(target_os = "windows")]
+fn reg_set_sz(subkey: &str, name: Option<&str>, value: &str) -> Result<(), String> {
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    let sub = reg_wide(subkey);
+    let mut key: RegHkey = core::ptr::null_mut();
+    // SAFETY: all pointers are valid NUL-terminated UTF-16 buffers that
+    // outlive the call; key is closed before this function returns.
+    let rc = unsafe {
+        RegCreateKeyExW(reg_hkcu(), sub.as_ptr(), 0, core::ptr::null_mut(), 0, KEY_SET_VALUE,
+            core::ptr::null(), &mut key, core::ptr::null_mut())
+    };
+    if rc != 0 { return Err(format!("Windows could not open the registry key {subkey} (code {rc}).")); }
+    let name_w = name.map(reg_wide);
+    let val_w = reg_wide(value);
+    // SAFETY: key is open; REG_SZ data includes its final NUL character.
+    let rc = unsafe {
+        RegSetValueExW(key, name_w.as_ref().map_or(core::ptr::null(), |v| v.as_ptr()), 0, REG_SZ,
+            val_w.as_ptr() as *const u8, (val_w.len() * 2) as u32)
+    };
+    // SAFETY: closes the handle opened above.
+    unsafe { RegCloseKey(key); }
+    if rc != 0 { return Err(format!("Windows could not write a registry value under {subkey} (code {rc}).")); }
+    Ok(())
+}
+/// Delete one value under HKEY_CURRENT_USER. A missing key or value is not an error.
+#[cfg(target_os = "windows")]
+fn reg_delete_value(subkey: &str, name: Option<&str>) {
+    const KEY_SET_VALUE: u32 = 0x0002;
+    let sub = reg_wide(subkey);
+    let mut key: RegHkey = core::ptr::null_mut();
+    // SAFETY: sub is a valid NUL-terminated UTF-16 buffer.
+    let rc = unsafe { RegOpenKeyExW(reg_hkcu(), sub.as_ptr(), 0, KEY_SET_VALUE, &mut key) };
+    if rc != 0 { return; }
+    let name_w = name.map(reg_wide);
+    // SAFETY: key is open; the name pointer is null or a valid buffer.
+    unsafe {
+        RegDeleteValueW(key, name_w.as_ref().map_or(core::ptr::null(), |v| v.as_ptr()));
+        RegCloseKey(key);
+    }
+}
+/// Read the default string value of a key under HKEY_CURRENT_USER.
+#[cfg(target_os = "windows")]
+fn reg_query_default(subkey: &str) -> Option<String> {
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    let sub = reg_wide(subkey);
+    let mut key: RegHkey = core::ptr::null_mut();
+    // SAFETY: sub is a valid NUL-terminated UTF-16 buffer.
+    let rc = unsafe { RegOpenKeyExW(reg_hkcu(), sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) };
+    if rc != 0 { return None; }
+    let mut typ: u32 = 0;
+    let mut buf = [0u16; 1024];
+    let mut len: u32 = (buf.len() * 2) as u32;
+    // SAFETY: key is open; buf and len are valid for the call.
+    let rc = unsafe {
+        RegQueryValueExW(key, core::ptr::null(), core::ptr::null_mut(), &mut typ,
+            buf.as_mut_ptr() as *mut u8, &mut len)
+    };
+    // SAFETY: closes the handle opened above.
+    unsafe { RegCloseKey(key); }
+    if rc != 0 || (typ != REG_SZ && typ != REG_EXPAND_SZ) { return None; }
+    let chars = (len as usize / 2).min(buf.len());
+    let end = buf[..chars].iter().position(|&c| c == 0).unwrap_or(chars);
+    Some(String::from_utf16_lossy(&buf[..end]))
+}
+/// Register `selected` types for `exe` and remove the other
+/// supported types (Windows). Each type is independent.
+#[cfg(target_os = "windows")]
+fn apply_viewer_associations(exe: &Path, selected: &[String]) -> Result<String, String> {
+    let _busy = BusyCursor::new();
+    let selected = normalized_viewer_exts(selected);
+    let exe_txt = exe.display().to_string().replace('"', "");
+    let prog = format!(r"Software\Classes\{DEFAULT_VIEWER_PROGID}");
+    let writes: Vec<(String, String)> = vec![
+        (prog.clone(), "ThunderCraft Photo".to_string()),
+        (format!(r"{prog}\DefaultIcon"), format!(r#""{exe_txt}",0"#)),
+        (format!(r"{prog}\shell\open\command"), format!(r#""{exe_txt}" "%1""#)),
+    ];
+    for (sub, val) in &writes {
+        reg_set_sz(sub, None, val).map_err(|e| format!("{e} Nothing else was changed after that step."))?;
+    }
+    let ext_sub = |ext: &str| format!(r"Software\Classes\.{ext}");
+    for ext in &selected {
+        let base = ext_sub(ext);
+        reg_set_sz(&base, None, DEFAULT_VIEWER_PROGID)
+            .map_err(|e| format!("{e} Nothing else was changed after that step."))?;
+        // Also list the ProgId under Open with, so ThunderCraft can
+        // be picked there even when Windows keeps its own default.
+        reg_set_sz(&format!(r"{base}\OpenWithProgids"), Some(DEFAULT_VIEWER_PROGID), "")
+            .map_err(|e| format!("{e} Nothing else was changed after that step."))?;
+    }
+    let unselected: Vec<String> = DEFAULT_VIEWER_EXTS.iter()
+        .filter(|e| !selected.iter().any(|s| s == *e)).map(|e| e.to_string()).collect();
+    for ext in &unselected {
+        let base = ext_sub(ext);
+        reg_delete_value(&format!(r"{base}\OpenWithProgids"), Some(DEFAULT_VIEWER_PROGID));
+        // Clear the extension's default only when it is still ours,
+        // so another app's association is never removed.
+        if reg_query_default(&base).map_or(false, |v| v.contains(DEFAULT_VIEWER_PROGID)) {
+            reg_delete_value(&base, None);
+        }
+    }
+    if !selected.is_empty() || !unselected.is_empty() { notify_shell_assoc_changed(); }
+    if selected.is_empty() {
+        Ok("ThunderCraft is no longer associated with any image types in File Explorer.".to_string())
+    } else {
+        let list: Vec<String> = selected.iter().map(|e| e.to_uppercase()).collect();
+        Ok(format!("ThunderCraft is now associated with: {}. If Windows still opens another app for a type, choose ThunderCraft once in Windows Settings > Default apps. If you move this program, set it again from its new home.", list.join(", ")))
+    }
+}
+/// Register this exe as the opener for all supported picture types
+/// (Windows). Returns the status message to show the person.
 #[cfg(target_os = "windows")]
 fn register_default_viewer() -> Result<String, String> {
     let exe = env::current_exe().map_err(|e| format!("Could not find this program's own file: {e}"))?;
-    for args in default_viewer_reg_commands(&exe) {
-        let st = std::process::Command::new("reg").args(&args).status()
-            .map_err(|e| format!("Could not run the Windows registry tool: {e}"))?;
-        if !st.success() {
-            return Err(format!("Windows refused one registration step ({} …). Nothing else was changed after that step.", args.get(1).map(|s| s.as_str()).unwrap_or("reg add")));
-        }
-    }
-    Ok("ThunderCraft is now registered to open JPG, PNG, BMP, GIF and WEBP pictures. If Windows still opens another app for a picture, choose ThunderCraft once in Windows Settings > Default apps. If you move this program, run this again from its new home.".to_string())
+    let all: Vec<String> = DEFAULT_VIEWER_EXTS.iter().map(|e| e.to_string()).collect();
+    apply_viewer_associations(&exe, &all)
+}
+#[cfg(not(target_os = "windows"))]
+fn apply_viewer_associations(_exe: &Path, _selected: &[String]) -> Result<String, String> {
+    Err("File associations are a Windows setting, so they are only offered on Windows.".to_string())
 }
 #[cfg(not(target_os = "windows"))]
 fn register_default_viewer() -> Result<String, String> {
@@ -2195,6 +2378,12 @@ struct AppSettings {
     /// Ollama or an OpenAI-compatible endpoint, its address,
     /// model and key.
     describe: autodescribe::DescribeSettings,
+    /// Whether the first-run file association question has been
+    /// answered (shown once on a new install).
+    file_assoc_prompted: bool,
+    /// Picture extensions registered to open in ThunderCraft (each
+    /// type is chosen on its own, e.g. jpg on and png off).
+    viewer_exts: Vec<String>,
 }
 impl Default for AppSettings {
     fn default() -> Self {
@@ -2204,6 +2393,8 @@ impl Default for AppSettings {
             show_view_description: false,
             slideshow_secs_per_slide: SLIDESHOW_SECS_DEFAULT,
             describe: autodescribe::DescribeSettings::default(),
+            file_assoc_prompted: false,
+            viewer_exts: Vec::new(),
         }
     }
 }
@@ -2234,6 +2425,10 @@ fn parse_app_settings(txt: &str) -> AppSettings {
                     o.describe.timeout_secs = n.clamp(10, 3600);
                 }
             }
+            ("file_assoc_prompted", v) => o.file_assoc_prompted = v.trim() != "0",
+            ("viewer_exts", v) => {
+                o.viewer_exts = normalized_viewer_exts(&v.split(',').map(|s| s.trim().to_string()).collect::<Vec<_>>());
+            }
             _ => {}
         }
     }
@@ -2249,7 +2444,7 @@ fn save_app_settings(o: &AppSettings) {
     if let Some(par) = p.parent() { let _ = fs::create_dir_all(par); }
     let one_line = |s: &str| s.replace(['\n', '\r'], " ");
     let txt = format!(
-        "show_blurry_nudges={}\nshow_subjectless_nudges={}\nshow_view_description={}\nslideshow_secs_per_slide={}\ndescribe_openai={}\ndescribe_ollama_url={}\ndescribe_ollama_model={}\ndescribe_openai_url={}\ndescribe_openai_model={}\ndescribe_openai_key={}\ndescribe_timeout_secs={}\n",
+        "show_blurry_nudges={}\nshow_subjectless_nudges={}\nshow_view_description={}\nslideshow_secs_per_slide={}\ndescribe_openai={}\ndescribe_ollama_url={}\ndescribe_ollama_model={}\ndescribe_openai_url={}\ndescribe_openai_model={}\ndescribe_openai_key={}\ndescribe_timeout_secs={}\nfile_assoc_prompted={}\nviewer_exts={}\n",
         o.show_blurry_nudges as u8,
         o.show_subjectless_nudges as u8,
         o.show_view_description as u8,
@@ -2261,6 +2456,8 @@ fn save_app_settings(o: &AppSettings) {
         one_line(&o.describe.openai_model),
         one_line(&o.describe.openai_key),
         o.describe.timeout_secs.clamp(10, 3600),
+        o.file_assoc_prompted as u8,
+        normalized_viewer_exts(&o.viewer_exts).join(","),
     );
     let _ = fs::write(&p, txt);
 }
@@ -4994,6 +5191,13 @@ struct ImageApp {
     // whether the blurry/subjectless nudges (badges) are shown.
     show_settings: bool,
     settings: AppSettings,
+    /// First-run file association question and its ticked types.
+    show_assoc_prompt: bool,
+    assoc_prompt_sel: Vec<String>,
+    /// Scroll the Manage grid to the selected photo after arriving
+    /// from the big View, so the opened photo is selected and on screen.
+    reveal_selected_in_manage: bool,
+    last_mode: Mode,
     control_snapshot: Option<Arc<Mutex<automation::Json>>>,
     mode: Mode,
     sort_by: SortKind,
@@ -5869,13 +6073,19 @@ impl ImageApp {
         faces::FaceStore::migrate_legacy_db(&face_db_path);
         let face_store = faces::FaceStore::open_at(face_db_path.clone()).ok().map(|s| Arc::new(Mutex::new(s)));
         let face_ui = faces::FaceUiState::new(face_db_path.clone());
+        let settings = load_app_settings();
+        let show_assoc_prompt = !cfg!(test) && !screenshot && cfg!(target_os = "windows") && !settings.file_assoc_prompted;
+        let assoc_prompt_sel: Vec<String> = DEFAULT_VIEWER_EXTS.iter().map(|e| e.to_string()).collect();
+        let initial_mode_val = if initial_file.is_some() { Mode::View } else { initial_mode.unwrap_or(Mode::Manage) };
         let mut app = Self {
             folder: folder.clone(), folders: Vec::new(), folder_previews: HashMap::new(),
             photos: Vec::new(), selected: Vec::new(), selected_folders: Vec::new(), focused: None, last_clicked: None,
             basket: Vec::new(), show_automation: false,
-        show_settings: false, settings: load_app_settings(),
+        show_settings: false, settings,
+        show_assoc_prompt, assoc_prompt_sel,
+        reveal_selected_in_manage: false, last_mode: initial_mode_val,
         control_snapshot: None,
-            mode: if initial_file.is_some() { Mode::View } else { initial_mode.unwrap_or(Mode::Manage) },
+            mode: initial_mode_val,
             sort_by: SortKind::Name, sort_desc: false, group_by: "None".to_string(),
             filter: String::new(), ext_filter: String::new(), cell_w: 215.0, manage_preview_height: 134.0, basket_panel_height: 188.0,
             status_msg: String::new(), view_zoom: None, view_zoom_mode: ZoomMode::FitImage,
@@ -8882,6 +9092,30 @@ impl ImageApp {
         Some(h)
     }
 
+    /// Apply the saved per-type file associations to Windows.
+    fn apply_viewer_assoc_from_settings(&mut self) {
+        #[cfg(target_os = "windows")]
+        {
+            let sel = normalized_viewer_exts(&self.settings.viewer_exts);
+            let msg = match env::current_exe() {
+                Ok(exe) => apply_viewer_associations(&exe, &sel),
+                Err(e) => Err(format!("Could not find this program's own file: {e}")),
+            };
+            match msg { Ok(m) => self.set_status(m), Err(m) => self.set_status(m) }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.set_status("File associations are a Windows setting.".to_string());
+        }
+    }
+    /// When leaving the big View for Manage, mark the selected photo
+    /// so the grid scrolls it into view.
+    fn note_mode_transition(&mut self) {
+        if self.last_mode == Mode::View && self.mode == Mode::Manage {
+            self.reveal_selected_in_manage = true;
+        }
+        self.last_mode = self.mode;
+    }
     fn open_in_view(&mut self, idx: usize) {
         if self.photos.get(idx).is_none() { return; }
         self.crop = None;
@@ -9036,7 +9270,12 @@ impl ImageApp {
                     if ui.button("Open Containing Folder").clicked() { self.open_containing(); ui.close_menu(); }
                     if ui.button("Set as Default Image Viewer...").clicked() {
                         match register_default_viewer() {
-                            Ok(m) => self.set_status(m),
+                            Ok(m) => {
+                                self.settings.viewer_exts = DEFAULT_VIEWER_EXTS.iter().map(|e| e.to_string()).collect();
+                                self.settings.file_assoc_prompted = true;
+                                save_app_settings(&self.settings);
+                                self.set_status(m);
+                            }
                             Err(m) => self.set_status(m),
                         }
                         ui.close_menu();
@@ -10401,6 +10640,8 @@ impl ImageApp {
     }
 
     // ======================= gallery =======================
+    /// Vertical scroll offset that puts `row` near the middle of a
+    /// Manage grid viewport `view_h` tall.
     fn folder_tile(&mut self, ui: &mut egui::Ui, path: PathBuf, w: f32, h: f32) -> egui::Response {
         // This tile is on screen, so its 4 preview pictures are reported
         // as *folder* previews (their own track in the loader): each is
@@ -10687,7 +10928,11 @@ impl ImageApp {
             // Blank space behind the grouped tiles: right-click
             // menu (Paste/New Folder) + drop-into-this-folder.
             let blank = self.gallery_blank_response(ui, avail, content_h);
-            self.gallery_grouped(ui, &folders, &indices, cols, cell_w, thumb_h, content_h);
+            let reveal_idx = if self.reveal_selected_in_manage && !self.folder_loading {
+                self.reveal_selected_in_manage = false;
+                self.focused.or_else(|| self.selected.first().copied())
+            } else { None };
+            self.gallery_grouped(ui, &folders, &indices, cols, cell_w, thumb_h, content_h, reveal_idx);
             self.finish_blank_drop(ui, &blank);
             self.gallery_bottom_toolbar(ui);
             // Same deferred folder opening as the flat grid below.
@@ -10733,6 +10978,20 @@ impl ImageApp {
             .max_height(scroll_h)
             .auto_shrink([false, false]);
         if scroll_reset { gallery_sa = gallery_sa.vertical_scroll_offset(0.0); }
+        // After leaving the big View, scroll the selected photo's row
+        // into the middle of the grid so it is visible.
+        if self.reveal_selected_in_manage && !self.folder_loading {
+            self.reveal_selected_in_manage = false;
+            if let Some(foc) = self.focused.or_else(|| self.selected.first().copied()) {
+                if let Some(k) = items.iter().position(|it| matches!(it, Item::Photo(i) if *i == foc)) {
+                    let row = k / cols;
+                    let row_h = thumb_h + 4.0;
+                    gallery_sa = gallery_sa
+                        .vertical_scroll_offset(reveal_scroll_offset(row, row_h, scroll_h))
+                        .horizontal_scroll_offset((k % cols) as f32 * (cell_w + 4.0));
+                }
+            }
+        }
         gallery_sa.show_rows(ui, thumb_h + 4.0, rows, |ui, row_range| {
             for r in row_range {
                 ui.horizontal(|ui| {
@@ -11207,7 +11466,7 @@ impl ImageApp {
             _ => p.type_label(),
         }
     }
-    fn gallery_grouped(&mut self, ui: &mut egui::Ui, folders: &[PathBuf], indices: &[usize], cols: usize, cell_w: f32, thumb_h: f32, max_h: f32) {
+    fn gallery_grouped(&mut self, ui: &mut egui::Ui, folders: &[PathBuf], indices: &[usize], cols: usize, cell_w: f32, thumb_h: f32, max_h: f32, reveal_idx: Option<usize>) {
         // auto_shrink OFF + capped at the reserved content height,
         // like the flat grid: a short grouped folder keeps its
         // blank space inside the scroll area (above the bottom
@@ -11254,6 +11513,9 @@ impl ImageApp {
                 if col == 0 { ui.horizontal(|ui| { ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0); }); row_open = true; }
                 // render tile inline (horizontal scope is awkward; use allocate in current ui)
                 let resp = self.photo_tile(ui, idx, cell_w, thumb_h);
+                if reveal_idx == Some(idx) {
+                    ui.scroll_to_rect(resp.rect, Some(egui::Align::Center));
+                }
                 self.handle_tile_click(ui, resp, idx);
                 col += 1;
                 if col >= cols { col = 0; row_open = false; }
@@ -13543,6 +13805,7 @@ impl ImageApp {
             // badges change everywhere as soon as it is unticked.
             let mut close_settings = false;
             let mut changed = false;
+            let mut assoc_changed = false;
             egui::Window::new("Settings")
                 .collapsible(false)
                 .resizable(false)
@@ -13593,6 +13856,31 @@ impl ImageApp {
                     });
                     ui.label(RichText::new("The choice is remembered for next time. Changing it while a slideshow is running applies from the photo on screen.").size(11.5).color(MUTED));
                     ui.separator();
+                    // ---- File associations (per type) ----
+                    ui.label(RichText::new("Open image files with ThunderCraft").strong().color(TXT));
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Tick the image types that should open in ThunderCraft when you double-click them in File Explorer. Each type is separate: you can keep JPG on and PNG off, for example.").color(MUTED));
+                    if !cfg!(target_os = "windows") {
+                        ui.label(RichText::new("This setting is for Windows only.").size(11.5).color(MUTED));
+                    }
+                    ui.add_space(4.0);
+                    let mut sel = normalized_viewer_exts(&self.settings.viewer_exts);
+                    let mut toggle: Option<(String, bool)> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for ext in DEFAULT_VIEWER_EXTS {
+                            let mut on = sel.iter().any(|s| s == ext);
+                            let resp = ui.add_enabled(cfg!(target_os = "windows"), egui::Checkbox::new(&mut on, format!(".{ext}")));
+                            if resp.changed() { toggle = Some((ext.to_string(), on)); }
+                        }
+                    });
+                    if let Some((ext, on)) = toggle {
+                        if on { sel.push(ext); } else { sel.retain(|s| s != &ext); }
+                        self.settings.viewer_exts = normalized_viewer_exts(&sel);
+                        changed = true;
+                        assoc_changed = true;
+                    }
+                    ui.label(RichText::new("If Windows still opens another app for a type, choose ThunderCraft once in Windows Settings > Default apps.").size(11.5).color(MUTED));
+                    ui.separator();
                     // ---- Auto Describe service ----
                     ui.label(RichText::new("Auto Describe (Tools menu, Auto Describe)").strong().color(TXT));
                     ui.add_space(2.0);
@@ -13626,7 +13914,51 @@ impl ImageApp {
                     if ui.button("Close").clicked() { close_settings = true; }
                 });
             if changed { save_app_settings(&self.settings); }
+            if assoc_changed { self.apply_viewer_assoc_from_settings(); }
             if close_settings { self.show_settings = false; }
+        }
+        if self.show_assoc_prompt {
+            // First run: ask once which image types should open in
+            // ThunderCraft. Every type is ticked at first; the person
+            // can untick any type, or choose Not now.
+            let mut do_assoc = false;
+            let mut do_not_now = false;
+            egui::Window::new("Open image files with ThunderCraft?")
+                .collapsible(false)
+                .resizable(false)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
+                .show(ctx, |ui| {
+                    ui.set_min_width(430.0);
+                    ui.label(RichText::new("Do you want double-clicking these image types in File Explorer to open them in ThunderCraft? Choose each type below. You can change this later in Tools > Settings...").color(TXT));
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for ext in DEFAULT_VIEWER_EXTS {
+                            let mut on = self.assoc_prompt_sel.iter().any(|s| s == ext);
+                            if ui.checkbox(&mut on, format!(".{ext}")).changed() {
+                                if on { self.assoc_prompt_sel.push(ext.to_string()); }
+                                else { self.assoc_prompt_sel.retain(|s| s != ext); }
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("If Windows still opens another app for a type, choose ThunderCraft once in Windows Settings > Default apps.").size(11.5).color(MUTED));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Associate selected types").clicked() { do_assoc = true; }
+                        if ui.button("Not now").clicked() { do_not_now = true; }
+                    });
+                });
+            if do_assoc {
+                self.settings.viewer_exts = normalized_viewer_exts(&self.assoc_prompt_sel);
+                self.settings.file_assoc_prompted = true;
+                self.show_assoc_prompt = false;
+                save_app_settings(&self.settings);
+                self.apply_viewer_assoc_from_settings();
+            } else if do_not_now {
+                self.settings.file_assoc_prompted = true;
+                self.show_assoc_prompt = false;
+                save_app_settings(&self.settings);
+            }
         }
         if self.show_automation {
             // Automation (ArtCraft-style CLI + MCP): the same jobs as
@@ -13706,7 +14038,7 @@ impl ImageApp {
                             )).strong().color(TXT));
                             ui.label(RichText::new(format!("Database: {}", db_path.display())).size(11.0).color(MUTED));
                             ui.label(RichText::new(format!("Faces database: {}", self.face_ui.db_path.display())).size(11.0).color(MUTED));
-                            ui.label(RichText::new("Format: SQLite (a single photo_cache.db file) — one row per photo holding its cached thumbnail picture plus its details (name, folder, size, dates taken/edited, camera settings, GPS place, description and a file fingerprint); the remaining EXIF/IPTC details are kept as key/value text in the same file.").size(11.0).color(MUTED));
+                            ui.label(RichText::new("Format: SQLite (a single photo_cache.db file) — one row per photo with its details (name, folder, size, dates taken/edited, camera settings, GPS place, description and a file fingerprint); cached thumbnail pictures are kept once per file fingerprint and shared by identical copies; the remaining EXIF/IPTC details are kept as key/value text in the same file.").size(11.0).color(MUTED));
                             if !self.cache_maint_msg.is_empty() {
                                 ui.label(RichText::new(&self.cache_maint_msg).color(Color32::from_rgb(140, 210, 140)).size(12.0));
                             }
@@ -16137,6 +16469,11 @@ impl ImageApp {
             }
         }
         if escape {
+            if self.show_assoc_prompt {
+                self.show_assoc_prompt = false;
+                self.settings.file_assoc_prompted = true;
+                save_app_settings(&self.settings);
+            }
             self.show_resize = false; self.show_convert = false; self.show_bulk_rename = false; self.show_smart = false;
             self.show_resize_options = false; self.show_jpeg_options = false; self.show_resize_png_options = false; self.show_resize_format_generic = false; self.show_choose_props = false; self.show_cache_maintenance = false;
             self.show_convert_jpeg = false; self.show_convert_png = false; self.show_convert_generic = false; self.convert_pending = None;
@@ -16164,6 +16501,7 @@ impl eframe::App for ImageApp {
         // it runs so the folder fills in progressively (and the
         // window stays responsive) instead of arriving all at once.
         self.poll_folder_load();
+        self.note_mode_transition();
         // Background convert worker: fold in its progress/finish
         // events so the box paints while it encodes.
         self.poll_convert_worker();
@@ -16281,6 +16619,11 @@ impl eframe::App for ImageApp {
     }
 }
 
+/// Vertical scroll offset that puts `row` near the middle of a
+/// Manage grid viewport `view_h` tall.
+fn reveal_scroll_offset(target_row: usize, row_h: f32, view_h: f32) -> f32 {
+    (target_row as f32 * row_h - (view_h - row_h).max(0.0) / 2.0).max(0.0)
+}
 fn is_image(path: &Path) -> bool {
     // The Convert File Format list (picture-44) plus a few extra
     // picture files, so those files are shown in the folder
@@ -19653,6 +19996,57 @@ mod folder_selection_tests {
             assert!(joined.iter().any(|c| c.contains(&format!(r"HKCU\Software\Classes\.{ext}")) && c.contains(DEFAULT_VIEWER_PROGID)), ".{ext} points at the ProgId");
         }
         assert!(!joined.iter().any(|c| c.contains("HKLM")), "never writes HKLM (no admin): {joined:?}");
+    }
+
+    #[test]
+    fn viewer_associations_are_chosen_per_type_and_open_files_in_view_then_reveal_in_manage() {
+        // Settings remember the chosen types one by one; unsupported
+        // or odd names are dropped.
+        let s = parse_app_settings("file_assoc_prompted=1\nviewer_exts=jpg, PNG, exe, .jpg\n");
+        assert!(s.file_assoc_prompted, "prompt answered flag is kept");
+        assert_eq!(s.viewer_exts, vec!["jpg".to_string(), "png".to_string()], "jpg and png kept, exe dropped, no duplicates");
+
+        // Registering only jpg touches only .jpg, never .png.
+        let exe = PathBuf::from(r"C:\Photos\thundercraft.exe");
+        let jpg_only = vec!["jpg".to_string()];
+        let joined: Vec<String> = viewer_assoc_add_commands(&exe, &jpg_only).iter().map(|c| c.join(" ")).collect();
+        assert!(joined.iter().any(|c| c.contains(r"HKCU\Software\Classes\.jpg") && c.contains(DEFAULT_VIEWER_PROGID)), ".jpg points at ThunderCraft: {joined:?}");
+        assert!(!joined.iter().any(|c| c.contains(r"\.png")), "png is not touched: {joined:?}");
+        assert!(joined.iter().any(|c| c.contains(r#""C:\Photos\thundercraft.exe" "%1""#)), "open command passes the file");
+        // Removing png drops the Open with entry and names the guard
+        // step for its default value.
+        let png = vec!["png".to_string()];
+        let rem: Vec<String> = viewer_assoc_remove_commands(&png).iter().map(|c| c.join(" ")).collect();
+        assert!(rem.iter().any(|c| c.contains(r"HKCU\Software\Classes\.png\OpenWithProgids") && c.starts_with("delete")), "png removed from Open with: {rem:?}");
+
+        // Opening a file on start lands in the big View on that photo;
+        // switching to Manage marks it selected and ready to scroll
+        // into view.
+        let root = temp_root("assoc-open-file");
+        let first = root.join("a.png");
+        let target = root.join("z.png");
+        image::RgbImage::from_pixel(80, 60, image::Rgb([200, 120, 40])).save(&first).unwrap();
+        image::RgbImage::from_pixel(80, 60, image::Rgb([40, 120, 200])).save(&target).unwrap();
+        let db = env::temp_dir().join(format!(
+            "thundercraft-assoc-open-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
+        ));
+        let mut app = ImageApp::new_with_cache_path(Some(root.clone()), Some(target.clone()), None, None, db.clone());
+        poll_until_loaded(&mut app);
+        assert_eq!(app.mode, Mode::View, "a started file opens in the big View");
+        assert_eq!(app.folder, root, "the containing folder is loaded");
+        let idx = app.photos.iter().position(|p| p.path == target).expect("target listed");
+        assert_eq!(app.focused, Some(idx), "the opened photo is focused");
+        assert_eq!(app.selected, vec![idx], "the opened photo is selected");
+        app.mode = Mode::Manage;
+        app.note_mode_transition();
+        assert!(app.reveal_selected_in_manage, "leaving View for Manage asks the grid to show the photo");
+        assert_eq!(reveal_scroll_offset(0, 180.0, 600.0), 0.0, "first row starts at the top");
+        assert!(reveal_scroll_offset(10, 180.0, 600.0) > 1500.0, "later rows scroll down toward the middle");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_file(&db);
     }
 
     #[test]
