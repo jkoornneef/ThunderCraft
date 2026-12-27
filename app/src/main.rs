@@ -213,19 +213,36 @@ fn zoom_step_out(current: f32) -> f32 {
         .unwrap_or(base)
 }
 
-/// Mouse-wheel scrolling in View means next/previous photo (the person:
-/// "mouse scroll wheel is next/previous image"), NOT zoom. One wheel
-/// notch accumulates to about 50 units of egui scroll delta (the same
-/// threshold the map zoom uses), so trackpad trickles do not skip
-/// photos. Returns (steps, remaining accumulator): positive steps move
-/// forward (wheel down/towards = next photo, delta negative in egui),
-/// negative steps move back (wheel up/away = previous photo).
-fn wheel_step(acc: f32, delta: f32) -> (isize, f32) {
-    let mut acc = acc + delta;
+/// Count wheel steps from the raw mouse-wheel events of one frame
+/// (the person: a single wheel tick in View sometimes stepped nothing,
+/// sometimes two photos). The old code used egui's smoothed scroll
+/// delta, which spreads one notch over several frames at a speed that
+/// depends on frame timing — so one notch could wait for the next
+/// tick or be added to it and skip a photo. Raw events do not smooth:
+/// a normal wheel notch arrives as one `Line` event of ±1, so one tick
+/// is exactly one photo. Precision touchpads / high-resolution wheels
+/// send `Point` deltas; those accumulate to 50 points per step so a
+/// trackpad trickle does not skip photos. Returns (steps, remaining
+/// accumulator): positive steps move forward (wheel down/towards =
+/// next photo or zoom out, delta negative), negative steps move back
+/// (wheel up/away = previous photo or zoom in).
+fn wheel_steps_from_events(events: &[egui::Event], acc: &mut f32) -> isize {
+    for ev in events {
+        if let egui::Event::MouseWheel { unit, delta, modifiers } = ev {
+            // Ctrl+wheel is a zoom gesture (egui turns it into Zoom);
+            // Shift+wheel is horizontal scrolling. Neither steps photos.
+            if modifiers.ctrl || modifiers.command || modifiers.shift { continue; }
+            match unit {
+                egui::MouseWheelUnit::Line => *acc += delta.y,
+                egui::MouseWheelUnit::Point => *acc += delta.y / 50.0,
+                _ => {}
+            }
+        }
+    }
     let mut steps: isize = 0;
-    while acc <= -50.0 { steps += 1; acc += 50.0; }
-    while acc >= 50.0 { steps -= 1; acc -= 50.0; }
-    (steps, acc)
+    while *acc <= -1.0 { steps += 1; *acc += 1.0; }
+    while *acc >= 1.0 { steps -= 1; *acc -= 1.0; }
+    steps
 }
 
 /// Pan offset for a press-and-hold at 100% that keeps the image point
@@ -662,6 +679,26 @@ fn latlon_from_world(x: f64, y: f64, zoom: i32) -> (f64, f64) {
 fn index_after_delete(pos_before: Option<usize>, visible_len: usize) -> Option<usize> {
     if visible_len == 0 { return None; }
     Some(pos_before.unwrap_or(0).min(visible_len - 1))
+}
+
+/// New pan offset after a map zoom from `old_zoom` to `new_zoom` (the
+/// centre lat/lon stays the same), chosen so the point that was under
+/// `cursor` before the zoom is still under `cursor` after it. The
+/// cursor's world position at the old zoom is turned into lat/lon and
+/// projected back at the new zoom; the pan absorbs the difference.
+fn map_pan_after_zoom(center_ll: (f64, f64), old_zoom: i32, new_zoom: i32, old_pan: Vec2, cursor: egui::Pos2, rect: egui::Rect) -> Vec2 {
+    if old_zoom == new_zoom { return old_pan; }
+    let (clat, clon) = center_ll;
+    let (ccx, ccy) = world_xy(clat, clon, old_zoom);
+    let wx = ccx + (cursor.x - rect.center().x - old_pan.x) as f64;
+    let wy = ccy + (cursor.y - rect.center().y - old_pan.y) as f64;
+    let (lat, lon) = latlon_from_world(wx, wy, old_zoom);
+    let (wx2, wy2) = world_xy(lat, lon, new_zoom);
+    let (ccx2, ccy2) = world_xy(clat, clon, new_zoom);
+    Vec2::new(
+        cursor.x - rect.center().x - (wx2 - ccx2) as f32,
+        cursor.y - rect.center().y - (wy2 - ccy2) as f32,
+    )
 }
 
 fn latlon_to_tile(lat: f64, lon: f64, zoom: i32) -> (i64, i64) {
@@ -12488,10 +12525,8 @@ impl ImageApp {
         // zoom: wheel down/towards moves forward, wheel up/away back.
         // Zooming is the Num-pad keys and the Zoom menu. A half-finished
         // wheel gesture is forgotten when the pointer leaves the photo.
-        let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
-        if resp.hovered() && scroll.abs() > 0.01 && self.view_hold_saved.is_none() && !drawing_face {
-            let (steps, remaining) = wheel_step(self.view_wheel_acc, scroll);
-            self.view_wheel_acc = remaining;
+        if resp.hovered() && self.view_hold_saved.is_none() && !drawing_face {
+            let steps = ctx.input(|i| wheel_steps_from_events(&i.events, &mut self.view_wheel_acc));
             if steps != 0 {
                 let dir = if steps > 0 { 1isize } else { -1isize };
                 for _ in 0..steps.unsigned_abs() { self.step_photo(dir); }
@@ -12669,13 +12704,14 @@ impl ImageApp {
     fn map_view(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.poll_tiles(&ctx);
+        let mut header_zoom_delta: i32 = 0;
         ui.horizontal(|ui| {
             ui.heading(RichText::new("Map").color(TXT).size(18.0));
-            ui.label(RichText::new("Drag to pan · scroll to zoom · click a pin, Enter to view").color(MUTED).size(12.0));
+            ui.label(RichText::new("Drag to pan · scroll or double-click to zoom · click a pin, Enter to view").color(MUTED).size(12.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(RichText::new("-").color(TXT)).clicked() { self.map_tile_zoom = (self.map_tile_zoom - 1).clamp(3, 19); self.tile_failed.clear(); }
+                if ui.button(RichText::new("-").color(TXT)).clicked() { header_zoom_delta -= 1; }
                 ui.label(RichText::new(format!("Zoom {}", self.map_tile_zoom)).color(TXT));
-                if ui.button(RichText::new("+").color(TXT)).clicked() { self.map_tile_zoom = (self.map_tile_zoom + 1).clamp(3, 19); self.tile_failed.clear(); }
+                if ui.button(RichText::new("+").color(TXT)).clicked() { header_zoom_delta += 1; }
                 if ui.button(RichText::new("Fit").color(TXT)).clicked() { self.map_center_ll = None; self.map_pan = Vec2::ZERO; self.tile_failed.clear(); }
             });
         });
@@ -12696,18 +12732,36 @@ impl ImageApp {
             self.fit_map(size);
         }
         if resp.dragged() { self.map_pan += resp.drag_delta(); }
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if resp.hovered() && scroll.abs() > 0.01 {
-            self.map_wheel_acc += scroll;
-            while self.map_wheel_acc > 50.0 {
-                self.map_tile_zoom = (self.map_tile_zoom + 1).clamp(3, 19);
-                self.map_wheel_acc -= 50.0;
+        // Zoom changes keep the spot under the cursor (or the map
+        // centre for the + / - buttons) in the same place on screen,
+        // the way a map should zoom. Wheel ticks come from raw events,
+        // so one notch is exactly one zoom level.
+        let mut apply_zoom = |delta: i32, anchor: egui::Pos2, pan: &mut Vec2, zoom: &mut i32, center: Option<(f64, f64)>| {
+            let new_zoom = (*zoom + delta).clamp(3, 19);
+            if new_zoom != *zoom {
+                if let Some(c) = center {
+                    *pan = map_pan_after_zoom(c, *zoom, new_zoom, *pan, anchor, rect);
+                }
+                *zoom = new_zoom;
             }
-            while self.map_wheel_acc < -50.0 {
-                self.map_tile_zoom = (self.map_tile_zoom - 1).clamp(3, 19);
-                self.map_wheel_acc += 50.0;
+        };
+        let center_ll = self.map_center_ll;
+        if header_zoom_delta != 0 {
+            apply_zoom(header_zoom_delta, rect.center(), &mut self.map_pan, &mut self.map_tile_zoom, center_ll);
+            self.tile_failed.clear();
+        }
+        if resp.hovered() {
+            let wheel_steps = ui.input(|i| wheel_steps_from_events(&i.events, &mut self.map_wheel_acc));
+            if wheel_steps != 0 {
+                // Wheel up (steps negative) zooms in; wheel down zooms out.
+                let anchor = resp.hover_pos().unwrap_or_else(|| rect.center());
+                let old_zoom = self.map_tile_zoom;
+                apply_zoom(-(wheel_steps as i32), anchor, &mut self.map_pan, &mut self.map_tile_zoom, center_ll);
+                if self.map_tile_zoom != old_zoom { self.tile_failed.clear(); }
+                ctx.request_repaint();
             }
-            if scroll.abs() > 0.01 { ctx.request_repaint(); }
+        } else {
+            self.map_wheel_acc = 0.0;
         }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 6.0, Color32::from_rgb(242, 239, 233));
@@ -12836,7 +12890,14 @@ impl ImageApp {
             // single click selects; keep on map. Double-click opens view handled below via time check not needed:
         }
         if resp.double_clicked() {
-            if let Some(i) = hover_idx { self.open_in_view(i); }
+            if let Some(i) = hover_idx {
+                self.open_in_view(i);
+            } else if let Some(pos) = resp.interact_pointer_pos() {
+                // Double-click on empty map: zoom in one level at that point.
+                apply_zoom(1, pos, &mut self.map_pan, &mut self.map_tile_zoom, center_ll);
+                self.tile_failed.clear();
+                ctx.request_repaint();
+            }
         }
         if items.is_empty() {
             painter.text(rect.center(), Align2::CENTER_CENTER,
@@ -21907,15 +21968,51 @@ mod folder_selection_tests {
 
     #[test]
     fn wheel_steps_to_next_and_previous_photo_not_zoom() {
-        // Wheel down/towards (egui delta negative) = next photo (+1);
-        // wheel up/away (positive) = previous photo (-1). One notch
-        // (~50 units) is one photo; a trickle below that waits.
-        assert_eq!(wheel_step(0.0, -60.0), (1, -10.0));
-        assert_eq!(wheel_step(0.0, 60.0), (-1, 10.0));
-        assert_eq!(wheel_step(0.0, -40.0), (0, -40.0));
-        assert_eq!(wheel_step(-40.0, -40.0), (1, -30.0), "accumulated trickle steps once");
-        assert_eq!(wheel_step(30.0, -80.0), (1, 0.0), "reversal cancels the accumulator first");
-        assert_eq!(wheel_step(0.0, -160.0), (3, -10.0), "a big flick may step several photos");
+        use egui::{Event, Modifiers, MouseWheelUnit};
+        let line = |y: f32| Event::MouseWheel { unit: MouseWheelUnit::Line, delta: Vec2::new(0.0, y), modifiers: Modifiers::NONE };
+        let point = |y: f32| Event::MouseWheel { unit: MouseWheelUnit::Point, delta: Vec2::new(0.0, y), modifiers: Modifiers::NONE };
+        // Wheel down/towards (delta negative) = next photo (+1);
+        // wheel up/away (positive) = previous photo (-1).
+        let mut acc = 0.0;
+        assert_eq!(wheel_steps_from_events(&[line(-1.0)], &mut acc), 1);
+        assert_eq!(wheel_steps_from_events(&[line(1.0)], &mut acc), -1);
+        // One notch is always exactly one photo, one event per frame.
+        for _ in 0..5 { assert_eq!(wheel_steps_from_events(&[line(-1.0)], &mut acc), 1); }
+        assert_eq!(acc, 0.0);
+        // A fast spin that sends two lines at once steps two photos.
+        assert_eq!(wheel_steps_from_events(&[line(-2.0)], &mut acc), 2);
+        // A fine trackpad trickle waits until it adds up to 50 points.
+        assert_eq!(wheel_steps_from_events(&[point(-20.0)], &mut acc), 0);
+        assert_eq!(wheel_steps_from_events(&[point(-20.0)], &mut acc), 0);
+        assert_eq!(wheel_steps_from_events(&[point(-20.0)], &mut acc), 1);
+        // Ctrl+wheel is a zoom gesture, not a photo step.
+        let ctrl = Event::MouseWheel { unit: MouseWheelUnit::Line, delta: Vec2::new(0.0, -1.0), modifiers: Modifiers::CTRL };
+        assert_eq!(wheel_steps_from_events(&[ctrl], &mut acc), 0);
+    }
+
+    #[test]
+    fn map_zoom_keeps_the_point_under_the_cursor_in_place() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let center = (43.6532, -79.3832);
+        let cursor = egui::pos2(620.0, 140.0);
+        let old_pan = Vec2::new(35.0, -20.0);
+        let new_pan = map_pan_after_zoom(center, 15, 16, old_pan, cursor, rect);
+        // The lat/lon under the cursor at zoom 15 and at zoom 16 must
+        // land on the same screen point.
+        let under = |zoom: i32, pan: Vec2| {
+            let (ccx, ccy) = world_xy(center.0, center.1, zoom);
+            let wx = ccx + (cursor.x - rect.center().x - pan.x) as f64;
+            let wy = ccy + (cursor.y - rect.center().y - pan.y) as f64;
+            latlon_from_world(wx, wy, zoom)
+        };
+        let a = under(15, old_pan);
+        let b = under(16, new_pan);
+        assert!((a.0 - b.0).abs() < 1e-7, "lat {a:?} vs {b:?}");
+        assert!((a.1 - b.1).abs() < 1e-7, "lon {a:?} vs {b:?}");
+        // Zooming about the centre (the + / - buttons) leaves pan at zero
+        // and the centre point stays centred.
+        let c_pan = map_pan_after_zoom(center, 15, 16, Vec2::ZERO, rect.center(), rect);
+        assert!(c_pan.length() < 0.01, "centre pan {c_pan:?}");
     }
 
     fn two_photo_app(root: &Path) -> ImageApp {
