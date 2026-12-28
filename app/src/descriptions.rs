@@ -412,17 +412,6 @@ fn move_one(src: &Path, dst: &Path) -> bool {
     }
 }
 
-/// Delete every sidecar of `image`. Returns how many were removed.
-pub fn remove_companions(image: &Path) -> usize {
-    let mut n = 0;
-    for p in existing_sidecars(image) {
-        if fs::remove_file(&p).is_ok() {
-            n += 1;
-        }
-    }
-    n
-}
-
 /// A score threshold written after a search keyword, as in
 /// `blurry:8`, `blurry>=8` or `blurry8+` (no number = any score).
 /// Returns the minimum score the word asks for.
@@ -755,10 +744,6 @@ mod tests {
         assert!(dst_dir.join("IMG_0003.txt").exists());
         assert!(!src_dir.join("IMG_0001.txt").exists());
         assert!(src_dir.join("IMG_0001.md").exists(), ".md never travels");
-
-        // Delete: the photo's .txt goes with it.
-        assert_eq!(remove_companions(&moved), 1);
-        assert!(!dst_dir.join("IMG_0003.txt").exists());
 
         // Same-stem destination (JPG→PNG in place): the sidecar
         // already sits beside the result, so no pairs at all.

@@ -2426,12 +2426,10 @@ fn delete_images(params: &Json) -> Result<Json, String> {
             items.push(result_item(src, Some(src), None));
             continue;
         }
-        match fs::remove_file(src) {
-            Ok(()) => {
-                crate::descriptions::remove_companions(src);
-                items.push(result_item(src, Some(src), None));
-            }
-            Err(e) => items.push(result_item(src, None, Some(format!("cannot delete {}: {e}", src.display())))),
+        if crate::delete_path(src, false) {
+            items.push(result_item(src, Some(src), None));
+        } else {
+            items.push(result_item(src, None, Some(format!("cannot delete {}", src.display()))));
         }
     }
     Ok(op_result("thundercraft_delete_images", items, dry_run, vec![]))
@@ -2878,7 +2876,7 @@ pub fn tool_defs() -> Vec<Json> {
             ("dry_run", p_bool("Only report what would happen (default false)")),
         ], &[]), false, false));
     defs.push(tool("thundercraft_delete_images",
-        "Delete image files. Refuses unless confirm is true — this cannot be undone by ThunderCraft.",
+        "Delete image files (sent to the Windows Recycle Bin when available). Refuses unless confirm is true.",
         schema(vec![
             ("paths", p_paths("Files to delete")),
             ("folder", p_str("Folder whose images to delete")),

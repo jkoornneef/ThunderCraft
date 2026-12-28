@@ -4,6 +4,7 @@
 // builds keep a console so `cargo run` / test output stays visible.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod animation;
 mod autodescribe;
 mod automation;
 mod cache_db;
@@ -5163,7 +5164,7 @@ enum OpJob {
     // paints while a large encode would otherwise freeze the UI
     // thread for its whole duration.
     Duplicate { targets: Vec<PathBuf>, idx: usize, made: Vec<PathBuf> },
-    Delete { targets: Vec<PathBuf>, idx: usize, deleted: Vec<(PathBuf, bool)>, landing: Option<Option<usize>> },
+    Delete { targets: Vec<PathBuf>, idx: usize, deleted: Vec<(PathBuf, bool)>, landing: Option<Option<usize>>, permanent: bool },
     CopyTo { targets: Vec<PathBuf>, dest: PathBuf, idx: usize, n: usize, plan: Vec<PlannedDest>, skipped: usize },
     MoveTo { targets: Vec<PathBuf>, dest: PathBuf, idx: usize, n: usize, moved: Vec<(PathBuf, PathBuf)>, plan: Vec<PlannedDest>, skipped: usize },
     Paste { sources: Vec<PathBuf>, dest_folder: PathBuf, cut: bool, idx: usize, n: usize, label: String, plan: Vec<PlannedDest>, skipped: usize },
@@ -5353,6 +5354,7 @@ struct ImageApp {
     slideshow: bool,
     slideshow_last: Instant,
     view_cache: HashMap<PathBuf, TextureHandle>,
+    view_animation: Option<animation::View>,
     // Crop tool (single-image View): the active crop rectangle
     // for one photo (None = not cropping), the ratio last
     // applied with Accept (for the Last Applied ratio choice),
@@ -5397,6 +5399,9 @@ struct ImageApp {
     show_rename: bool,
     show_props: bool,
     show_delete: bool,
+    /// True when the Delete box was opened with Shift+Delete:
+    /// delete permanently and skip the Recycle Bin.
+    delete_permanent: bool,
     show_zoom_to: bool,
     zoom_to_text: String,
     zoom_to_focus: bool,
@@ -6258,7 +6263,7 @@ impl ImageApp {
             view_pan: Vec2::ZERO,
             view_scale_pct: 0, view_load_times: HashMap::new(),
             view_press_since: None, view_hold_saved: None, view_hold_pan: Vec2::ZERO,
-            slideshow: false, slideshow_last: Instant::now(), view_cache: HashMap::new(),
+            slideshow: false, slideshow_last: Instant::now(), view_cache: HashMap::new(), view_animation: None,
             crop: None, crop_last_ratio: None, crop_demo: false, crop_demo_helper: None, crop_demo_flip: None,
             straighten: None, straighten_demo: false, straighten_demo_mode: StraightenMode::Horizontal,
             map_tile_zoom: 15, map_center_ll: None, map_pan: Vec2::ZERO,
@@ -6266,7 +6271,7 @@ impl ImageApp {
             tile_tx, tile_rx, map_needed_tiles: HashSet::new(), map_wheel_acc: 0.0,
             tl_play: false, tl_index: 0, tl_last: Instant::now(),
             show_resize: false, show_convert: false, show_bulk_rename: false, show_rename: false,
-            show_props: false, show_delete: false,
+            show_props: false, show_delete: false, delete_permanent: false,
             show_zoom_to: false, zoom_to_text: "100".to_string(), zoom_to_focus: false,
             rename_text: String::new(), rename_confirm_requested: false, rename_needs_focus: true,
             bulk_pattern: "Photo_{n:03}".to_string(),
@@ -6421,6 +6426,7 @@ impl ImageApp {
         self.thumbnails.reset();
         self.tree_children_cache.clear();
         self.view_cache.clear();
+        self.view_animation = None;
         self.visible_thumbnails.clear();
         self.visible_folder_thumbnails.clear();
         // A new folder gets a freshly fitted map centre/zoom next time
@@ -7939,15 +7945,14 @@ impl ImageApp {
                     }
                 }
             }
-            OpJob::Delete { targets, idx, deleted, .. } => {
+            OpJob::Delete { targets, idx, deleted, permanent, .. } => {
                 let p = targets[*idx].clone(); *idx += 1;
                 let was_dir = p.is_dir();
-                let ok = if was_dir { fs::remove_dir_all(&p).is_ok() } else { fs::remove_file(&p).is_ok() };
-                // A deleted photo takes its description sidecar
-                // with it (a folder delete removes its contents,
-                // sidecars included, already).
-                if ok && !was_dir { descriptions::remove_companions(&p); }
-                if ok { deleted.push((p, was_dir)); }
+                // Send the item to the Recycle Bin (or delete it for good
+                // with Shift+Delete); a photo takes its description sidecar
+                // with it (a folder delete moves its contents, sidecars
+                // included, already).
+                if delete_path(&p, *permanent) { deleted.push((p, was_dir)); }
             }
             OpJob::CopyTo { targets, dest, idx, n, plan, skipped } => {
                 let at = *idx; *idx += 1;
@@ -8885,16 +8890,23 @@ impl ImageApp {
     }
     #[allow(dead_code)]
     fn delete_paths(&mut self, targets: Vec<PathBuf>) {
-        self.start_delete(targets, None);
+        self.start_delete(targets, None, false);
+    }
+    /// Open the Delete confirm box. `permanent` is true for Shift+Delete
+    /// (skip the Recycle Bin, like Windows Explorer).
+    fn open_delete_confirm(&mut self, permanent: bool) {
+        self.delete_permanent = permanent;
+        self.show_delete = true;
     }
     /// Start a delete job; `landing` is Some(place) only when the
     /// delete was confirmed in the big View (the next photo then
     /// takes the deleted one's place when the job finishes).
-    fn start_delete(&mut self, targets: Vec<PathBuf>, landing: Option<Option<usize>>) {
+    /// `permanent` skips the Recycle Bin (Shift+Delete).
+    fn start_delete(&mut self, targets: Vec<PathBuf>, landing: Option<Option<usize>>, permanent: bool) {
         // This PC and drive roots can never be deleted.
         let targets: Vec<PathBuf> = targets.into_iter().filter(|p| !is_protected_root(p)).collect();
         if targets.is_empty() { return; }
-        let _ = self.start_op_job(OpJob::Delete { targets, idx: 0, deleted: Vec::new(), landing }, "Delete");
+        let _ = self.start_op_job(OpJob::Delete { targets, idx: 0, deleted: Vec::new(), landing, permanent }, "Delete");
     }
     // Confirm the Delete dialog (its Delete button, or Enter while it is
     // open). Enter/Esc handling lives in handle_keys — the dialog only
@@ -8908,17 +8920,20 @@ impl ImageApp {
         let vis_before = self.visible_indices();
         let pos_before = cur.and_then(|c| vis_before.iter().position(|&x| x == c));
         self.show_delete = false;
+        let permanent = self.delete_permanent;
+        self.delete_permanent = false;
         // In the big View the deleted photo cannot stay on screen:
         // the job's finish step lands on the next photo at the same
         // place (or back in the folder view when none remain).
         let landing = if was_view { Some(pos_before) } else { None };
-        self.start_delete(targets, landing);
+        self.start_delete(targets, landing, permanent);
     }
     // Cancel the Delete dialog (its Cancel button, or Esc while it is
     // open): nothing is deleted and the current view — including the big
     // single-photo View — stays exactly where it was.
     fn cancel_delete(&mut self) {
         self.show_delete = false;
+        self.delete_permanent = false;
         self.set_status("Delete cancelled".to_string());
     }
     /// Start a copy/move of `targets` into `dest_folder`. The
@@ -9438,6 +9453,16 @@ impl ImageApp {
         Some(h)
     }
 
+    fn animated_view_texture(&mut self, ctx: &Context, path: &Path, paused: bool) -> Option<TextureHandle> {
+        let still = self.view_texture(ctx, path);
+        if !self.view_animation.as_ref().is_some_and(|v| v.is_for(path)) {
+            self.view_animation = Some(animation::View::new(path, ctx));
+        }
+        let (texture, error) = self.view_animation.as_mut()?.poll(ctx, paused);
+        if let Some(error) = error { self.set_status(format!("Could not play animation: {error}")); }
+        texture.or(still)
+    }
+
     /// Apply the saved per-type file associations to Windows.
     fn apply_viewer_assoc_from_settings(&mut self) {
         #[cfg(target_os = "windows")]
@@ -9457,6 +9482,7 @@ impl ImageApp {
     /// When leaving the big View for Manage, mark the selected photo
     /// so the grid scrolls it into view.
     fn note_mode_transition(&mut self) {
+        if self.mode != Mode::View { self.view_animation = None; }
         if self.last_mode == Mode::View && self.mode == Mode::Manage {
             self.reveal_selected_in_manage = true;
         }
@@ -9640,7 +9666,7 @@ impl ImageApp {
                     if ui.button("Paste    Ctrl+V").clicked() { self.paste_clipboard(); ui.close_menu(); }
                     ui.separator();
                     if ui.button("Duplicate").clicked() { let t = self.target_paths(); self.duplicate_paths(t); ui.close_menu(); }
-                    if ui.button("Delete    Delete").clicked() { self.show_delete = true; ui.close_menu(); }
+                    if ui.button("Delete    Delete").clicked() { self.open_delete_confirm(false); ui.close_menu(); }
                     if ui.button("Rename    F2").clicked() { self.open_rename(); ui.close_menu(); }
                     if ui.button("Batch Rename...").clicked() { self.open_batch_rename(); ui.close_menu(); }
                 });
@@ -11814,7 +11840,7 @@ impl ImageApp {
             ui.separator();
             if ui.button("Rename    F2").clicked() { self.open_rename(); ui.close_menu(); }
             if ui.button("Batch Rename...").clicked() { self.open_batch_rename(); ui.close_menu(); }
-            if ui.button("Delete    Delete").clicked() { self.show_delete = true; ui.close_menu(); }
+            if ui.button("Delete    Delete").clicked() { self.open_delete_confirm(false); ui.close_menu(); }
             ui.separator();
             if ui.button("Copy to Folder...    Alt+C").clicked() { let t = self.target_paths(); self.copy_to_folder(t); ui.close_menu(); }
             if ui.button("Move to Folder...    Alt+M").clicked() { let t = self.target_paths(); self.move_to_folder(t); ui.close_menu(); }
@@ -11940,7 +11966,7 @@ impl ImageApp {
             if ui.button("Duplicate").clicked() { let t = self.target_paths(); self.duplicate_paths(t); ui.close_menu(); }
             if ui.button("Rename    F2").clicked() { self.open_rename(); ui.close_menu(); }
             if ui.button("Batch Rename...").clicked() { self.open_batch_rename(); ui.close_menu(); }
-            if ui.button("Delete    Delete").clicked() { self.show_delete = true; ui.close_menu(); }
+            if ui.button("Delete    Delete").clicked() { self.open_delete_confirm(false); ui.close_menu(); }
             ui.separator();
             if ui.button("Copy to Folder...    Alt+C").clicked() { let t = self.target_paths(); self.copy_to_folder(t); ui.close_menu(); }
             if ui.button("Move to Folder...    Alt+M").clicked() { let t = self.target_paths(); self.move_to_folder(t); ui.close_menu(); }
@@ -12107,7 +12133,7 @@ impl ImageApp {
         ui.separator();
         if ui.button("Copy    Ctrl+C").clicked() { let t = self.target_paths(); self.set_file_clipboard(t, false); ui.close_menu(); }
         if ui.button("Paste    Ctrl+V").clicked() { self.paste_clipboard(); ui.close_menu(); }
-        if ui.button("Delete").clicked() { self.show_delete = true; ui.close_menu(); }
+        if ui.button("Delete").clicked() { self.open_delete_confirm(false); ui.close_menu(); }
         if ui.button("Rename    F2").clicked() { self.open_rename(); ui.close_menu(); }
         ui.separator();
         if ui.button("Back to Folder View    Enter/Esc").clicked() { self.mode = Mode::Manage; ui.close_menu(); }
@@ -12721,6 +12747,7 @@ impl ImageApp {
         // fall back to a valid photo, or the empty message.
         let idx = match self.current_photo().and_then(|i| self.photos.get(i).map(|_| i))
             .or_else(|| if self.photos.is_empty() { None } else { Some(0) }) { Some(i) => i, None => {
+            self.view_animation = None;
             ui.centered_and_justified(|ui| ui.label(RichText::new("No image to show").color(MUTED).size(16.0)));
             return;
         }};
@@ -12792,7 +12819,7 @@ impl ImageApp {
         // wheel zoom, or fit-to-window (shrink only, never past 100%).
         let mut effective_zoom: Option<f32> = None;
         let mut face_img_rect: Option<egui::Rect> = None;
-        if let Some(h) = self.view_texture(ctx, &photo.path) {
+        if let Some(h) = self.animated_view_texture(ctx, &photo.path, drawing_face) {
             let natural = h.size_vec2();
             let fit = fitted_zoom(rect.size(), natural);
             let holding = self.view_hold_saved.is_some();
@@ -17674,12 +17701,21 @@ impl ImageApp {
                 .collapsible(false).resizable(false)
                 .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
                 .show(ctx, |ui| {
-                let what = if targets.iter().any(|p| p.is_dir()) { "item(s) — a folder is deleted with everything inside it" } else { "image(s)" };
-                ui.label(RichText::new(format!("Delete {} {} permanently?", targets.len(), what)).color(TXT));
+                let what = if targets.iter().any(|p| p.is_dir()) { "item(s) — a folder goes with everything inside it" } else { "image(s)" };
+                let question = if self.delete_permanent {
+                    format!("Permanently delete {} {}?", targets.len(), what)
+                } else {
+                    format!("Move {} {} to the Recycle Bin?", targets.len(), what)
+                };
+                ui.label(RichText::new(question).color(TXT));
                 for p in targets.iter().take(5) { ui.label(RichText::new(p.file_name().unwrap_or_default().to_string_lossy()).color(MUTED).size(11.5)); }
+                if self.delete_permanent {
+                    ui.label(RichText::new("Shift+Delete: these items will not go to the Recycle Bin.").color(MUTED).size(11.5));
+                }
                 ui.label(RichText::new("Press Enter to delete, or Esc to cancel.").color(MUTED).size(11.5));
                 ui.horizontal(|ui| {
-                    if ui.button("Delete  (Enter)").clicked() { go = true; }
+                    let label = if self.delete_permanent { "Delete permanently  (Enter)" } else { "Delete  (Enter)" };
+                    if ui.button(label).clicked() { go = true; }
                     if ui.button("Cancel  (Esc)").clicked() { cancel = true; }
                 });
             });
@@ -17906,7 +17942,7 @@ impl ImageApp {
         // poll covers the paste case the events miss.
         let polled = polled_ctrl_letter_edges(&mut self.clip_key_prev);
         let (ctrl_b, alt_x, ctrl_c, ctrl_v, ctrl_x, ctrl_o, ctrl_j, ctrl_r,
-             enter, escape, del, f2, fkey, left, right, alt_enter, alt_c, alt_m,
+             enter, escape, del, shift_del, f2, fkey, left, right, alt_enter, alt_c, alt_m,
              zoom_in_key, zoom_out_key, slash_key, ctrl_slash, alt_right, alt_down,
              z_key, l_key, star_text, plus_text, ctrl_alt_f, ctrl_a,
              copy_ev, cut_ev, paste_ev) = ctx.input(|i| {
@@ -17933,6 +17969,7 @@ impl ImageApp {
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::Delete),
+                m.shift && i.key_pressed(egui::Key::Delete),
                 i.key_pressed(egui::Key::F2),
                 i.key_pressed(egui::Key::F),
                 i.key_pressed(egui::Key::ArrowLeft),
@@ -18108,7 +18145,7 @@ impl ImageApp {
         if alt_m { let t = self.target_paths(); self.move_to_folder(t); }
         if alt_enter { self.show_props = true; }
         if fkey && !typing && !ctrl_alt_f { self.fullscreen = !self.fullscreen; ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen)); }
-        if del { self.show_delete = true; }
+        if shift_del { self.open_delete_confirm(true); } else if del { self.open_delete_confirm(false); }
         if f2 { self.open_rename(); }
         // Zoom keys (single-image View only — the person's list):
         //   Num + / Num -  zoom in/out        /        full size (100%)
@@ -19186,6 +19223,86 @@ fn clear_clipboard_files() {
 }
 #[cfg(not(target_os = "windows"))]
 fn clear_clipboard_files() {}
+
+// -- Delete to the Windows Recycle Bin -------------------------------
+/// Send one file or folder to the Windows Recycle Bin. Returns true
+/// when Windows moved it away (the path is gone). On other systems,
+/// or when Windows refuses the recycle, returns false and leaves the
+/// path in place for the caller's fallback.
+#[cfg(target_os = "windows")]
+fn move_to_recycle_bin(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct ShFileOpStructW {
+        hwnd: *mut std::ffi::c_void,
+        w_func: u32,
+        p_from: *const u16,
+        p_to: *const u16,
+        f_flags: u16,
+        f_any_operations_aborted: i32,
+        h_name_mappings: *mut std::ffi::c_void,
+        lpsz_progress_title: *const u16,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHFileOperationW(op: *mut ShFileOpStructW) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut std::ffi::c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+    const FO_DELETE: u32 = 3;
+    const FOF_SILENT: u16 = 0x0004;
+    const FOF_NOCONFIRMATION: u16 = 0x0010;
+    const FOF_ALLOWUNDO: u16 = 0x0040;
+    const FOF_NOERRORUI: u16 = 0x0400;
+    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if from.is_empty() { return false; }
+    from.push(0);
+    from.push(0); // SHFileOperation wants a double-NUL-terminated list
+    let com = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
+    let mut op = ShFileOpStructW {
+        hwnd: std::ptr::null_mut(),
+        w_func: FO_DELETE,
+        p_from: from.as_ptr(),
+        p_to: std::ptr::null(),
+        f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        f_any_operations_aborted: 0,
+        h_name_mappings: std::ptr::null_mut(),
+        lpsz_progress_title: std::ptr::null(),
+    };
+    let hr = unsafe { SHFileOperationW(&mut op) };
+    if com == 0 || com == 1 { unsafe { CoUninitialize(); } }
+    hr == 0 && op.f_any_operations_aborted == 0 && !path.exists()
+}
+#[cfg(not(target_os = "windows"))]
+fn move_to_recycle_bin(_path: &Path) -> bool { false }
+
+/// Delete one file or folder. With `permanent` false it goes to the
+/// Recycle Bin when Windows can take it, with a fallback to permanent
+/// removal when Windows cannot. With `permanent` true (Shift+Delete)
+/// it is removed at once and skips the Recycle Bin. A photo takes its
+/// description sidecar with it the same way.
+pub(crate) fn delete_path(path: &Path, permanent: bool) -> bool {
+    let was_dir = path.is_dir();
+    let sidecars = if was_dir { Vec::new() } else { descriptions::existing_sidecars(path) };
+    let ok = if !permanent && move_to_recycle_bin(path) {
+        true
+    } else if was_dir {
+        fs::remove_dir_all(path).is_ok()
+    } else {
+        fs::remove_file(path).is_ok()
+    };
+    if ok {
+        for sidecar in sidecars {
+            if permanent || !move_to_recycle_bin(&sidecar) {
+                let _ = fs::remove_file(&sidecar);
+            }
+        }
+    }
+    ok
+}
 
 // -- Windows outbound file drag (OLE drag source) --------------------
 // Dragging files out of ThunderCraft into Explorer, a file Open dialog

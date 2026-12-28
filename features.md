@@ -55,8 +55,12 @@ the changes in the working tree).
   originals, keep modified date and metadata.
 - **RAW camera files (CR2, NEF, ARW, DNG):** no.
 - **HEIC / HEIF / AVIF:** no.
-- **Animated GIF / WebP playback:** no. Shows the image, not the
-  animation.
+- **Animated GIF / WebP / PNG (8-bit APNG) playback:** yes, in the
+  big View only. Thumbnails and previews stay still; an APNG's
+  separate poster image stays the thumbnail. Animation timing and
+  loop counts are respected. Playback pauses while drawing a face
+  box, cropping or straightening. Multi-page TIFF is shown as a
+  still image.
 
 ## File operations
 
@@ -64,8 +68,10 @@ the changes in the working tree).
   same-folder rule (paste in the same folder makes a copy).
 - **Copy to Folder / Move to Folder:** yes (Alt+C / Alt+M).
 - **Duplicate:** yes. Makes a `name_copy.ext` file.
-- **Delete:** yes. Asks first, then deletes permanently. Sidecars go
-  with the photo.
+- **Delete:** yes. Asks first, then sends the item to the Windows
+  Recycle Bin. Shift+Delete skips the Recycle Bin and deletes the
+  item permanently (also after the confirm box). Sidecars go with
+  the photo.
 - **Rename (one item):** yes (F2). Also renames a folder.
 - **Batch Rename:** yes. Template (`*`, `#` counters, letters or
   numbers, start number), Search and Replace, case change (file name,
@@ -77,8 +83,12 @@ the changes in the working tree).
   with its photo.
 - **Name clash prompt:** yes. Ask, Replace, Skip, Rename, or apply
   the same answer to all.
-- **Recycle Bin:** no. Delete is permanent (after the confirm box).
-  Duplicate and sync removals go to quarantine instead.
+- **Recycle Bin:** yes. Normal delete in the window and in CLI/MCP
+  moves files and folders to the Windows Recycle Bin (after the
+  confirm box). Shift+Delete in the window skips the Recycle Bin
+  and deletes permanently. If Windows cannot recycle a path, the app
+  deletes it permanently. Duplicate and sync removals go to
+  quarantine instead.
 
 ## Drag and drop
 
@@ -354,9 +364,7 @@ the changes in the working tree).
 ## Missing or limited (quick list)
 
 - No PDF viewing support.
-- No Windows Recycle Bin for normal delete (permanent after
-  confirm). Sync and duplicate removals use quarantine.
-- No animated image playback.
+ Sync and duplicate removals use quarantine.
 - No video or audio.
 - No RAW, HEIC/AVIF, or `.jp2`/`.psd` decoding.
 - No general Undo for file changes.
