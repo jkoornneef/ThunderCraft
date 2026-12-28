@@ -29,6 +29,7 @@ pub enum SyncStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncDecision {
     Leave,
+    #[allow(dead_code)]
     KeepDifferent,
     CopyLeftToRight,
     CopyRightToLeft,

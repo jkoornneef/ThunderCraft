@@ -17,6 +17,7 @@ pub fn scan_progress() -> usize {
 #[derive(Clone, Debug, Default)]
 pub struct ScanScope {
     pub roots: Vec<PathBuf>,
+    #[allow(dead_code)]
     pub protected_folders: Vec<PathBuf>,
 }
 
@@ -92,6 +93,7 @@ pub struct ScanResult {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum ResolvedRoot {
     Confirmed,
     Mismatched,
@@ -512,6 +514,7 @@ pub fn scan_roots_for_duplicates(
     Ok(ScanResult { items, issues })
 }
 
+#[allow(dead_code)]
 pub fn volume_identity_for(path: &Path) -> Option<String> {
     #[cfg(target_os = "windows")]
     {
@@ -565,6 +568,7 @@ pub fn volume_identity_for(path: &Path) -> Option<String> {
     }
 }
 
+#[allow(dead_code)]
 pub fn resolve_root(
     saved: &LibraryRoot,
     candidates: &[PathBuf],

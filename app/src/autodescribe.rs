@@ -103,6 +103,7 @@ impl DescribeSettings {
         std::env::var("OPENAI_API_KEY").unwrap_or_default()
     }
     /// A one-line summary for the progress modal / settings screen.
+    #[allow(dead_code)]
     pub fn summary(&self) -> String {
         let (url, model) = self.endpoint();
         if self.openai {
@@ -875,6 +876,7 @@ pub fn undescribed(items: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// The set of paths that already have a sidecar, for tests/dedup.
+#[allow(dead_code)]
 pub fn described_paths(items: &[PathBuf]) -> HashSet<PathBuf> {
     items
         .iter()

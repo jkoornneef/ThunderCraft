@@ -346,6 +346,7 @@ pub fn apply_sync_plan(
     ApplyReport { results, completed, failed, skipped }
 }
 
+#[allow(dead_code)]
 pub fn recover_interrupted_actions() -> Result<Vec<String>, String> {
     let path = journal_path();
     if !path.is_file() {

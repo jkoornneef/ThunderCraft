@@ -38,6 +38,7 @@ const BAR_BG: Color32 = Color32::from_rgb(37, 37, 37);
 const CELL_BG: Color32 = Color32::from_rgb(57, 57, 57);
 const CELL_BG_HI: Color32 = Color32::from_rgb(68, 68, 68);
 const LINE: Color32 = Color32::from_rgb(18, 18, 18);
+#[allow(dead_code)]
 const CELL_LINE: Color32 = Color32::from_rgb(24, 24, 24);
 const TXT: Color32 = Color32::from_rgb(210, 210, 210);
 const MUTED: Color32 = Color32::from_rgb(155, 155, 155);
@@ -749,6 +750,7 @@ fn map_pan_after_zoom(center_ll: (f64, f64), old_zoom: i32, new_zoom: i32, old_p
     )
 }
 
+#[allow(dead_code)]
 fn latlon_to_tile(lat: f64, lon: f64, zoom: i32) -> (i64, i64) {
     let (x, y) = world_xy(lat, lon, zoom);
     let max = (1i64 << zoom.max(0).min(30)) - 1;
@@ -797,6 +799,7 @@ impl SortKind {
             SortKind::Location => "Location" }
     }
     /// The shared search/automation sort word for this kind.
+    #[allow(dead_code)]
     fn search_key(self) -> &'static str {
         match self { SortKind::Name => "name", SortKind::Size => "size", SortKind::Type => "type",
             SortKind::DateTaken => "taken", SortKind::Modified => "date",
@@ -1091,6 +1094,7 @@ fn crop_fit_ratio(rect: CropRectF, img_w: u32, img_h: u32, ratio_wh: f32) -> Cro
 /// off the result is only clamped into the photo, so a ratio-
 /// locked drag can also pass through zero mid-drag (the minimum
 /// size is restored on release, as for free-form drags).
+#[allow(dead_code)]
 fn crop_constrain_ratio(rect: CropRectF, img_w: u32, img_h: u32, ratio_wh: f32, drive_width: bool) -> CropRectF {
     crop_constrain_ratio_inner(rect, img_w, img_h, ratio_wh, drive_width, true)
 }
@@ -1559,6 +1563,7 @@ fn straighten_reaim(s: &mut StraightenState, corr: f32, iw: u32, ih: u32) {
 /// (the Golden Spiral is a curve, drawn from
 /// `crop_golden_spiral_points` instead), in the regular
 /// (unflipped) orientation.
+#[allow(dead_code)]
 fn crop_helper_segments(helper: CropHelper, r: egui::Rect) -> Vec<(egui::Pos2, egui::Pos2)> {
     crop_helper_segments_oriented(helper, r, false, false)
 }
@@ -1673,6 +1678,7 @@ fn crop_helper_segments_oriented(helper: CropHelper, r: egui::Rect, flip_x: bool
 /// side ~0.056); the exact stopping point of the innermost curl
 /// is the one detail the captures cannot settle closer than
 /// that, as the editor handles sit on the box edges there.
+#[allow(dead_code)]
 fn crop_golden_spiral_points(r: egui::Rect) -> Vec<egui::Pos2> {
     crop_golden_spiral_points_oriented(r, false, false)
 }
@@ -4577,7 +4583,9 @@ impl OpProgress {
         let done = (self.done as f32).min(self.total.max(1) as f32);
         ((done + self.display_file_fraction(now)) / self.total.max(1) as f32).clamp(0.0, 1.0)
     }
+    #[allow(dead_code)]
     fn fraction(&self) -> f32 { self.overall_fraction_at(Instant::now()) }
+    #[allow(dead_code)]
     fn percent_text(&self) -> String { format!("{}%", (self.fraction() * 100.0).round() as i32) }
     fn percent_at(&self, now: Instant) -> String { format!("{}%", (self.overall_fraction_at(now) * 100.0).round() as i32) }
 }
@@ -5276,6 +5284,16 @@ struct ImageApp {
     focused: Option<usize>,
     last_clicked: Option<usize>,
     basket: Vec<PathBuf>,
+    // Multi-selection inside the basket strip: the picked basket
+    // pictures (same pick model as the photo grid: click, Ctrl+click,
+    // Shift+click, marquee drag, Ctrl+A), the Shift-click anchor and
+    // whether the basket was the last pane used. Operations act on the
+    // picked basket pictures when any are picked, otherwise on the
+    // whole basket.
+    basket_selected: Vec<PathBuf>,
+    basket_last_clicked: Option<usize>,
+    basket_focused: bool,
+    basket_marquee: Option<egui::Pos2>,
     // Automation dialog (Tools menu) and the --control channel's
     // live window snapshot (folder / selection / basket), published
     // each frame for the loopback JSON control server to report.
@@ -5381,6 +5399,7 @@ struct ImageApp {
     rename_text: String,
     rename_confirm_requested: bool,
     rename_needs_focus: bool,
+    #[allow(dead_code)]
     bulk_pattern: String,
     // Batch Rename wizard (attachments picture-27..29): the three-tab
     // state, the targets captured when the wizard was opened (so the
@@ -6142,6 +6161,7 @@ impl ImageApp {
 
     /// `new` with an explicit cache database file (tests use a
     /// throwaway database so they never touch the real one).
+    #[allow(dead_code)]
     fn new_with_cache_path(folder: Option<PathBuf>, initial_file: Option<PathBuf>, screenshot_path: Option<PathBuf>, initial_mode: Option<Mode>, cache_db_path: PathBuf) -> Self {
         Self::new_inner(folder, initial_file, screenshot_path, initial_mode, Some(cache_db_path))
     }
@@ -6221,7 +6241,7 @@ impl ImageApp {
         let mut app = Self {
             folder: folder.clone(), folders: Vec::new(), folder_previews: HashMap::new(),
             photos: Vec::new(), selected: Vec::new(), selected_folders: Vec::new(), focused: None, last_clicked: None,
-            basket: Vec::new(), show_automation: false,
+            basket: Vec::new(), basket_selected: Vec::new(), basket_last_clicked: None, basket_focused: false, basket_marquee: None, show_automation: false,
         show_settings: false, settings,
         show_assoc_prompt, assoc_prompt_sel,
         reveal_selected_in_manage: false, last_mode: initial_mode_val,
@@ -6405,6 +6425,7 @@ impl ImageApp {
         self.map_pan = Vec2::ZERO;
         self.photos.clear(); self.folders.clear(); self.folder_previews.clear();
         self.selected.clear(); self.selected_folders.clear(); self.focused = None; self.last_clicked = None;
+        self.basket_selected.clear(); self.basket_focused = false; self.basket_last_clicked = None; self.basket_marquee = None;
         // Selections a caller wants restored after this load are set
         // *after* load_folder returns (see reload_keep_selection /
         // confirm_delete); anything pending from a previous folder
@@ -6953,6 +6974,12 @@ impl ImageApp {
         // A folder selected with a single click in the file list takes
         // priority: Delete/Move/Copy/Rename then act on the folder.
         if !self.selected_folders.is_empty() { return self.selected_folders.clone(); }
+        // Picked basket pictures win while the basket is the active pane.
+        if self.basket_focused && !self.basket_selected.is_empty() {
+            let picked: Vec<PathBuf> = self.basket_selected.iter()
+                .filter(|p| self.basket.contains(p)).cloned().collect();
+            if !picked.is_empty() { return picked; }
+        }
         let s = self.selected_paths();
         if !s.is_empty() { return s; }
         if let Some(i) = self.focused.or(self.last_clicked) {
@@ -6973,6 +7000,11 @@ impl ImageApp {
     /// the basket instead.
     fn bulk_rename_targets(&self) -> Vec<PathBuf> {
         if !self.selected_folders.is_empty() { return self.selected_folders.clone(); }
+        if self.basket_focused && !self.basket_selected.is_empty() {
+            let picked: Vec<PathBuf> = self.basket_selected.iter()
+                .filter(|p| self.basket.contains(p)).cloned().collect();
+            if !picked.is_empty() { return picked; }
+        }
         let sel = self.selected_paths();
         if !sel.is_empty() { return sel; }
         if let Some(i) = self.focused.or(self.last_clicked) {
@@ -7075,6 +7107,7 @@ impl ImageApp {
         self.rn_prev_settings = self.rn_settings.clone();
         self.show_bulk_rename = true;
     }
+    #[allow(dead_code)]
     fn batch_rename_preview(&self, targets: &[PathBuf]) -> Vec<String> {
         let infos = self.rename_target_infos(targets);
         batch_rename_names(&infos, &self.rn_settings)
@@ -7100,6 +7133,7 @@ impl ImageApp {
     fn select_folder(&mut self, path: &Path, ui: &egui::Ui) {
         let mods = ui.input(|i| i.modifiers);
         self.clear_photo_selection();
+        self.basket_focused = false; self.basket_selected.clear();
         if mods.ctrl || mods.command {
             if self.selected_folders.contains(&path.to_path_buf()) {
                 self.selected_folders.retain(|p| p != path);
@@ -7114,7 +7148,24 @@ impl ImageApp {
         }
     }
     fn basket_target_paths(&self) -> Vec<PathBuf> {
+        // Picked basket pictures first; with none picked every basket
+        // picture is the target (and with an empty basket, the grid
+        // targets as before).
+        let picked: Vec<PathBuf> = self.basket_selected.iter()
+            .filter(|p| self.basket.contains(p)).cloned().collect();
+        if !picked.is_empty() { return picked; }
         if !self.basket.is_empty() { self.basket.clone() } else { self.target_paths() }
+    }
+    /// Pick every picture in the basket (Ctrl+A while the basket is the active pane).
+    fn basket_select_all(&mut self) {
+        self.basket_focused = true;
+        self.basket_selected = self.basket.clone();
+        self.basket_last_clicked = if self.basket.is_empty() { None } else { Some(0) };
+        if self.basket_selected.is_empty() {
+            self.set_status("The basket is empty".to_string());
+        } else {
+            self.set_status(format!("Selected {} basket pictures", self.basket_selected.len()));
+        }
     }
 
     fn add_to_basket(&mut self, paths: &[PathBuf]) {
@@ -7139,6 +7190,8 @@ impl ImageApp {
     }
     fn remove_from_basket(&mut self, paths: &[PathBuf]) {
         self.basket.retain(|p| !paths.contains(p));
+        self.basket_selected.retain(|p| !paths.contains(p));
+        if self.basket.is_empty() { self.basket_focused = false; self.basket_last_clicked = None; }
         self.status_msg = "Removed from basket".to_string();
     }
     fn remove_selected_from_basket(&mut self) {
@@ -7167,6 +7220,7 @@ impl ImageApp {
     /// Store a freshly read photo's metadata (clears any stale
     /// thumbnail; the workers store the new one when rendered).
     /// Excluded branches are never cached.
+    #[allow(dead_code)]
     fn cache_put_photo(&self, photo: &Photo) {
         cache_put_photo_to(&self.photo_cache, photo);
     }
@@ -7548,6 +7602,7 @@ impl ImageApp {
     }
     /// Run the convert worker to completion now, blocking on its
     /// events (tests; the UI polls instead so it can repaint).
+    #[allow(dead_code)]
     fn drain_convert_worker(&mut self) {
         self.release_convert_worker();
         let Some(rx) = self.convert_rx.take() else { return };
@@ -7730,6 +7785,7 @@ impl ImageApp {
     /// Confirm File Replace dialog up: the caller answers it
     /// (`answer_paste_conflict` / `paste_conflict_rename_current`
     /// / `cancel_paste_conflict`) and drains again to resume.
+    #[allow(dead_code)]
     fn drain_op_job(&mut self) {
         self.op_job_fresh = false;
         self.drain_convert_worker();
@@ -8686,7 +8742,7 @@ impl ImageApp {
     /// folder — recursing into subfolders when asked.
     fn smart_targets(&self) -> Vec<PathBuf> {
         match self.smart_scope {
-            1 => self.basket.iter().filter(|p| p.is_file()).cloned().collect(),
+            1 => self.basket_target_paths().into_iter().filter(|p| p.is_file()).collect(),
             2 => self.current_photo().and_then(|i| self.photos.get(i)).map(|p| p.path.clone()).into_iter().collect(),
             3 => {
                 let mut out: Vec<PathBuf> = Vec::new();
@@ -8823,6 +8879,7 @@ impl ImageApp {
         if targets.is_empty() { return; }
         let _ = self.start_op_job(OpJob::Duplicate { targets, idx: 0, made: Vec::new() }, "Duplicate");
     }
+    #[allow(dead_code)]
     fn delete_paths(&mut self, targets: Vec<PathBuf>) {
         self.start_delete(targets, None);
     }
@@ -9181,6 +9238,7 @@ impl ImageApp {
         if ui.button("Refresh").clicked() { self.load_folder(); ui.close_menu(); }
     }
     fn select_all(&mut self) {
+        self.basket_focused = false; self.basket_selected.clear();
         self.selected_folders = self.folders.clone();
         self.selected = self.photos.iter().enumerate().map(|(i, _)| i).collect();
         self.focused = self.selected.first().copied();
@@ -9216,6 +9274,7 @@ impl ImageApp {
     /// Compatibility wrapper for the old `{name}`/`{n:03}` pattern
     /// dialog: translate the pattern into Template tokens and run the
     /// full Batch Rename engine.
+    #[allow(dead_code)]
     fn bulk_rename_execute(&mut self, targets: Vec<PathBuf>, pattern: &str) {
         let template = pattern
             .replace("{n:03}", "###")
@@ -9420,6 +9479,7 @@ impl ImageApp {
     }
 
     /// How long each slide stays on screen (Settings > Slideshow).
+    #[allow(dead_code)]
     fn slideshow_interval(&self) -> Duration {
         Duration::from_secs(clamp_slideshow_secs(self.settings.slideshow_secs_per_slide))
     }
@@ -9456,6 +9516,7 @@ impl ImageApp {
     /// to the offered range, remembered in settings.txt at once,
     /// and the running show restarts its current slide's wait so
     /// the new timing applies cleanly from the photo on screen.
+    #[allow(dead_code)]
     fn set_slideshow_secs_per_slide(&mut self, secs: u64) {
         let secs = clamp_slideshow_secs(secs);
         if secs != self.settings.slideshow_secs_per_slide {
@@ -10012,20 +10073,20 @@ impl ImageApp {
             let preview_reservation = self.manage_preview_height + 41.0;
             let tree_max_height = (ui.available_height() - preview_reservation).max(120.0);
 
-            // Keep the tree scrollbars a few pixels inside the panel. Egui's
-            // resizable SidePanel resize band is at the right edge; placing
-            // the scrollbar thumb there makes it win pointer focus before
-            // the resize handle and prevents reliable folder-pane resizing.
-            // Retain a wider logical tree width than the viewport: at very
-            // narrow panel widths, the both-axis ScrollArea exposes horizontal
-            // scrolling instead of clipping folder names or blocking resizing.
-            let tree_viewport_width = (ui.available_width() - 10.0).max(30.0);
-            let tree_content_width = 252.0f32;
+            // Fill the pane. Use a solid scroll bar so the bar always takes
+            // its own strip and text never flows under it. Keep a 5px outer
+            // margin so the bar stays clear of the SidePanel resize band.
+            // The tree keeps a 252px floor so narrow panels scroll sideways.
+            ui.scope(|ui| {
+            ui.spacing_mut().scroll = egui::style::ScrollStyle {
+                bar_outer_margin: 5.0,
+                ..egui::style::ScrollStyle::solid()
+            };
             egui::ScrollArea::both()
                 .id_source("tree_scroll")
                 .max_height(tree_max_height)
-                .max_width(tree_viewport_width)
                 .show(ui, |ui| {
+                    let tree_content_width = ui.available_width().max(252.0);
                     ui.set_min_width(tree_content_width);
                     for row in &tree {
                     let path = row.path.clone();
@@ -10044,7 +10105,7 @@ impl ImageApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
                         if cur {
-                            let r = egui::Rect::from_min_size(egui::pos2(2.0, row_top), Vec2::new(ui.available_width() + 2.0, 20.0));
+                            let r = egui::Rect::from_min_size(egui::pos2(2.0, row_top), Vec2::new(tree_content_width - 2.0, 20.0));
                             ui.painter().rect_filled(r, 2.0, Color32::from_rgb(82, 82, 82));
                         }
                         ui.add_space(indent);
@@ -10169,7 +10230,7 @@ impl ImageApp {
                             ui.label(RichText::new(lab2).color(MUTED).size(11.0));
                         });
                         if cur && just_synced {
-                            let abs = egui::Rect::from_min_size(egui::pos2(0.0, row_top), Vec2::new(252.0, 20.0));
+                            let abs = egui::Rect::from_min_size(egui::pos2(0.0, row_top), Vec2::new(tree_content_width, 20.0));
                             ui.scroll_to_rect(abs, Some(egui::Align::Center));
                         }
                     });
@@ -10177,6 +10238,7 @@ impl ImageApp {
                 // (Mobile Sync and Cloud Drives were here — removed at
                 // the person's request; This PC with the drives is a
                 // tree root above instead.)
+            });
             });
             ui.separator();
             // Drag this grip to resize the Preview height. The preview top edge
@@ -10270,6 +10332,11 @@ impl ImageApp {
         // or a hidden basket) the bar holds only the status line, so
         // it takes just that height instead of the basket's tall panel.
         let basket_shown = show_basket && self.basket_open;
+        // Drop picked basket pictures that are no longer in the basket
+        // (removed, deleted, moved or renamed by an operation).
+        let basket_now = self.basket.clone();
+        self.basket_selected.retain(|p| basket_now.contains(p));
+        if basket_now.is_empty() { self.basket_focused = false; self.basket_last_clicked = None; self.basket_marquee = None; }
         let mut panel = egui::TopBottomPanel::bottom("bottombar").frame(egui::Frame::none().fill(PANEL_BG));
         if basket_shown {
             panel = panel.exact_height(self.basket_panel_height.clamp(32.0, 420.0));
@@ -10309,7 +10376,10 @@ impl ImageApp {
                         ui.menu_button(RichText::new("☰").color(MUTED).size(13.0), |ui| {
                             if ui.button("Add selection to Basket    Ctrl+B").clicked() { self.add_selected_to_basket(); ui.close_menu(); }
                             if ui.button("Remove selection from Basket    Alt+X").clicked() { self.remove_selected_from_basket(); ui.close_menu(); }
-                            if ui.button("Clear Basket...").clicked() { self.basket.clear(); ui.close_menu(); }
+                            if ui.button("Clear Basket...").clicked() { self.basket.clear(); self.basket_selected.clear(); self.basket_focused = false; ui.close_menu(); }
+                            ui.separator();
+                            if ui.button("Select All Basket Pictures    Ctrl+A").clicked() { self.basket_select_all(); ui.close_menu(); }
+                            if ui.button("Select None").clicked() { self.basket_selected.clear(); ui.close_menu(); }
                             ui.separator();
                             if ui.button("Move Basket Pictures...").clicked() { let t = self.basket_target_paths(); self.move_to_folder(t); ui.close_menu(); }
                             if ui.button("Copy Basket Pictures...").clicked() { let t = self.basket_target_paths(); self.copy_to_folder(t); ui.close_menu(); }
@@ -10326,7 +10396,7 @@ impl ImageApp {
                 // edge, so the thumb view showed no status line.
                 let status_reserve = 36.0;
                 let basket_h = (ui.available_height() - status_reserve).max(68.0);
-                egui::ScrollArea::horizontal().id_source("basket_scroll").max_height(basket_h).show(ui, |ui| {
+                egui::ScrollArea::horizontal().id_source("basket_scroll").max_height(basket_h).drag_to_scroll(false).show(ui, |ui| {
                     // Fixed strip height in every state, at the
                     // pictured pane height (thumbnails at the top
                     // with blank space below them): empty at launch,
@@ -10335,9 +10405,15 @@ impl ImageApp {
                     // the same pane, so it never grows or shrinks
                     // when pictures come and go.
                     ui.set_min_height(basket_h);
+                    // Blank strip space behind the pictures: a click
+                    // clears the basket pick and a drag draws a
+                    // selection box (marquee) over the pictures.
+                    let strip_rect = ui.clip_rect();
+                    let bg_resp = ui.interact(strip_rect, ui.id().with("basket_strip_bg"), egui::Sense::click_and_drag());
+                    let mut item_rects: Vec<(usize, egui::Rect)> = Vec::new();
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
                         let basket = self.basket.clone();
-                        for path in &basket {
+                        for (bi, path) in basket.iter().enumerate() {
                             let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
                             ui.vertical(|ui| {
                                 ui.set_width(128.0);
@@ -10350,10 +10426,13 @@ impl ImageApp {
                                     .and_then(|i| self.photos.get(i))
                                     .map(|p| &p.path == path)
                                     .unwrap_or(false);
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(124.0, 72.0), click_sense());
+                                let picked = self.basket_selected.contains(path);
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(124.0, 72.0), drag_sense());
+                                item_rects.push((bi, rect));
                                 let painter = ui.painter();
-                                let basket_bg = CELL_BG;
+                                let basket_bg = if picked { CELL_BG_HI } else { CELL_BG };
                                 painter.rect_filled(rect, 3.0, basket_bg);
+                                if picked { painter.rect_stroke(rect.shrink(1.5), 3.0, Stroke::new(1.5_f32, Color32::from_rgb(175, 175, 175))); }
                                 if is_current { paint_dotted_rect(painter, rect, Color32::from_rgb(205, 205, 205)); }
                                 if let Some(h) = self.thumbnails.texture(path).cloned() {
                                     paint_fitted_thumbnail(ui, &h, rect.shrink(2.0), basket_bg);
@@ -10361,13 +10440,69 @@ impl ImageApp {
                                     painter.text(rect.center(), Align2::CENTER_CENTER, ext_of(&name), FontId::proportional(11.0), MUTED);
                                 }
                                 let _ = resp.clone().on_hover_text(name.clone());
+                                // Dragging a basket picture: an unpicked one becomes the
+                                // pick, a picked one carries all picked basket pictures.
+                                // The payload travels to the folder tree / tiles as
+                                // before, and out of the window as a Windows file drag.
+                                if resp.drag_started() {
+                                    release_keyboard_focus(ui.ctx());
+                                    self.selected_folders.clear();
+                                    self.basket_focused = true;
+                                    if !self.basket_selected.contains(path) {
+                                        self.basket_selected = vec![path.clone()];
+                                        self.basket_last_clicked = Some(bi);
+                                    }
+                                    let paths = self.basket_target_paths();
+                                    resp.dnd_set_drag_payload(DragPayload { paths: paths.clone() });
+                                    self.dragging_paths = Some(paths);
+                                }
                                 if resp.double_clicked() {
                                     if let Some(i) = self.photos.iter().position(|p| &p.path == path) { self.open_in_view(i); }
-                                } else if resp.clicked() {
+                                }
+                                // Right-clicking a picture that is not picked picks it
+                                // first, so the menu acts on what was right-clicked.
+                                if resp.secondary_clicked() && !picked {
                                     release_keyboard_focus(ui.ctx());
-                                    if let Some(i) = self.photos.iter().position(|p| &p.path == path) {
-                                        self.selected_folders.clear();
-                                        self.selected = vec![i]; self.focused = Some(i); self.last_clicked = Some(i);
+                                    self.selected_folders.clear();
+                                    self.basket_focused = true;
+                                    self.basket_selected = vec![path.clone()];
+                                    self.basket_last_clicked = Some(bi);
+                                }
+                                if resp.clicked() {
+                                    release_keyboard_focus(ui.ctx());
+                                    self.selected_folders.clear();
+                                    self.basket_focused = true;
+                                    let mods = ui.input(|i| i.modifiers);
+                                    if mods.shift {
+                                        let anchor = self.basket_last_clicked.unwrap_or(bi).min(bi);
+                                        let end = self.basket_last_clicked.unwrap_or(bi).max(bi);
+                                        if !mods.ctrl { self.basket_selected.clear(); }
+                                        for k in anchor..=end {
+                                            if let Some(p) = basket.get(k) {
+                                                if !self.basket_selected.contains(p) { self.basket_selected.push(p.clone()); }
+                                            }
+                                        }
+                                    } else if mods.ctrl || mods.command {
+                                        if self.basket_selected.contains(path) { self.basket_selected.retain(|p| p != path); }
+                                        else { self.basket_selected.push(path.clone()); }
+                                    } else {
+                                        self.basket_selected = vec![path.clone()];
+                                    }
+                                    self.basket_last_clicked = Some(bi);
+                                    let n = self.basket_selected.len();
+                                    if n > 1 {
+                                        self.set_status(format!("Selected {} basket pictures — right-click for Move, Copy, Rename and Convert, or press Alt+X to remove them", n));
+                                    } else if n == 1 {
+                                        self.set_status("Selected basket picture — Ctrl-click or drag to pick more, Ctrl+A picks all, Alt+X removes them".to_string());
+                                    } else {
+                                        self.set_status("Basket selection cleared".to_string());
+                                    }
+                                    // A plain click also shows the picture in the grid
+                                    // selection when it belongs to the open folder.
+                                    if !mods.shift && !(mods.ctrl || mods.command) {
+                                        if let Some(i) = self.photos.iter().position(|p| &p.path == path) {
+                                            self.selected = vec![i]; self.focused = Some(i); self.last_clicked = Some(i);
+                                        }
                                     }
                                 }
                                 let path_c = path.clone();
@@ -10376,8 +10511,11 @@ impl ImageApp {
                                         if let Some(i) = self.photos.iter().position(|p| &p.path == &path_c) { self.open_in_view(i); }
                                         ui.close_menu();
                                     }
-                                    if ui.button("Remove from Basket    Alt+X").clicked() { self.basket.retain(|p| p != &path_c); ui.close_menu(); }
-                                    if ui.button("Copy As Path").clicked() { let p = path_c.clone(); self.copy_paths_as_path(ui.ctx(), vec![p]); ui.close_menu(); }
+                                    if ui.button("Remove from Basket    Alt+X").clicked() { let t = self.basket_target_paths(); self.remove_from_basket(&t); ui.close_menu(); }
+                                    if ui.button("Copy As Path").clicked() {
+                                        let t = if self.basket_selected.contains(&path_c) { self.basket_target_paths() } else { vec![path_c.clone()] };
+                                        self.copy_paths_as_path(ui.ctx(), t); ui.close_menu();
+                                    }
                                     ui.separator();
                                     if ui.button("Move Basket Pictures...").clicked() { let t = self.basket_target_paths(); self.move_to_folder(t); ui.close_menu(); }
                                     if ui.button("Copy Basket Pictures...").clicked() { let t = self.basket_target_paths(); self.copy_to_folder(t); ui.close_menu(); }
@@ -10400,6 +10538,44 @@ impl ImageApp {
                             ui.painter().rect_filled(rect, 3.0, PANEL_BG);
                         }
                     });
+                    // Marquee (drag) selection over the basket pictures.
+                    let ptr = bg_resp.interact_pointer_pos();
+                    if bg_resp.drag_started() {
+                        self.basket_marquee = ptr;
+                    }
+                    if bg_resp.dragged() {
+                        if let (Some(start), Some(cur)) = (self.basket_marquee, ptr) {
+                            let mrect = egui::Rect::from_two_pos(start, cur);
+                            ui.painter().rect_filled(mrect, 0.0, Color32::from_rgba_unmultiplied(120, 160, 220, 36));
+                            ui.painter().rect_stroke(mrect, 0.0, Stroke::new(1.0_f32, Color32::from_rgb(170, 190, 220)));
+                            let mods = ui.input(|i| i.modifiers);
+                            if !(mods.ctrl || mods.command) { self.basket_selected.clear(); }
+                            self.basket_focused = true;
+                            let basket = self.basket.clone();
+                            for (bi, r) in &item_rects {
+                                if mrect.intersects(*r) {
+                                    if let Some(p) = basket.get(*bi) {
+                                        if !self.basket_selected.contains(p) { self.basket_selected.push(p.clone()); }
+                                        self.basket_last_clicked = Some(*bi);
+                                    }
+                                }
+                            }
+                            let n = self.basket_selected.len();
+                            if n > 0 {
+                                self.set_status(format!("Selected {} basket pictures — right-click for Move, Copy, Rename and Convert, or press Alt+X to remove them", n));
+                            }
+                        }
+                    }
+                    if bg_resp.drag_stopped() {
+                        self.basket_marquee = None;
+                    }
+                    if bg_resp.clicked() {
+                        // Click on blank strip space: drop the basket pick.
+                        self.basket_selected.clear();
+                        self.basket_focused = false;
+                        self.basket_last_clicked = None;
+                        self.set_status("Basket selection cleared".to_string());
+                    }
                 });
                 ui.separator();
             }
@@ -11593,6 +11769,9 @@ impl ImageApp {
         // Stale tile from before a same-frame folder switch/reload
         // (see photo_tile): nothing to select or open from it.
         if self.photos.get(idx).is_none() { return; }
+        if self.basket_focused && (resp.clicked() || resp.secondary_clicked() || resp.drag_started()) {
+            self.basket_focused = false; self.basket_selected.clear();
+        }
         if resp.double_clicked() {
             self.open_in_view(idx);
             return;
@@ -12953,7 +13132,7 @@ impl ImageApp {
         // centre for the + / - buttons) in the same place on screen,
         // the way a map should zoom. Wheel ticks come from raw events,
         // so one notch is exactly one zoom level.
-        let mut apply_zoom = |delta: i32, anchor: egui::Pos2, pan: &mut Vec2, zoom: &mut i32, center: Option<(f64, f64)>| {
+        let apply_zoom = |delta: i32, anchor: egui::Pos2, pan: &mut Vec2, zoom: &mut i32, center: Option<(f64, f64)>| {
             let new_zoom = (*zoom + delta).clamp(3, 19);
             if new_zoom != *zoom {
                 if let Some(c) = center {
@@ -13132,6 +13311,7 @@ impl ImageApp {
             if ui.button(RichText::new("Add basket to timeline").color(TXT).size(12.0)).clicked() { self.mode = Mode::Timeline; }
         });
     }
+    #[allow(dead_code)]
     fn photo_xy_fix(&self, idx: usize, rect: egui::Rect) -> egui::Pos2 { self.photo_xy(idx, rect) }
     fn photo_xysmoothed_fix(&self, idx: usize, rect: egui::Rect) -> egui::Pos2 { self.photo_xy(idx, rect) }
 
@@ -13587,7 +13767,7 @@ impl ImageApp {
                             ui.add_space(40.0);
                             ui.spacing_mut().item_spacing.y = 8.0;
                             if show_zoom_column {
-                            let mut wrench_rect: Option<egui::Rect> = None;
+                            let wrench_rect: Option<egui::Rect>;
                             for kind in [0u8, 1, 2] {
                                 let btn = egui::Button::new("").min_size(Vec2::new(34.0, 34.0)).fill(Color32::from_rgb(252, 252, 252)).stroke(Stroke::new(1.0_f32, Color32::from_rgb(130, 130, 130)));
                                 let resp = ui.add(btn);
@@ -17785,7 +17965,11 @@ impl ImageApp {
         if ctrl_c { let t = self.target_paths(); self.set_file_clipboard(t, false); }
         if ctrl_v { self.paste_clipboard(); }
         if ctrl_x { let t = self.target_paths(); self.set_file_clipboard(t, true); }
-        if ctrl_a && self.mode == Mode::Manage { self.select_all(); }
+        if ctrl_a && self.mode == Mode::Manage {
+            // Ctrl+A picks all basket pictures while the basket is the active
+            // pane, else all photos and folders in the open folder.
+            if self.basket_focused && !self.basket.is_empty() { self.basket_select_all(); } else { self.select_all(); }
+        }
         if ctrl_o { if let Some(p) = rfd::FileDialog::new().pick_folder() { self.navigate_to(p); } }
         if ctrl_j { self.rotate_selected(true); }
         if ctrl_r { self.open_resize(); }
@@ -18011,6 +18195,44 @@ impl eframe::App for ImageApp {
         // menu) and the drag ghost label; a finished primary drag
         // that landed nowhere forgets its paths.
         self.finish_right_drag(ctx);
+        // Dragging files out of the app: when a primary-button drag
+        // leaves the window, hand the files to the system drag-and-drop
+        // (a Windows OLE drag source serving CF_HDROP). Explorer, file
+        // Open dialogs and other apps (PaintShop Pro, say) then get the
+        // normal file drop, with Copy / Move from the keys and the drop
+        // target. This call blocks while the drag is in progress.
+        if self.drag_demo_copy.is_none() {
+            if let Some(paths) = self.dragging_paths.clone() {
+                if !paths.is_empty() && ctx.input(|i| i.pointer.primary_down()) {
+                    let outside = match ctx.input(|i| i.pointer.latest_pos()) {
+                        Some(p) => !ctx.screen_rect().expand(2.0).contains(p),
+                        // PointerGone while the button is still down: the cursor
+                        // left the window and no move event followed.
+                        None => ctx.input(|i| i.pointer.any_down()),
+                    };
+                    if outside {
+                        self.dragging_paths = None;
+                        self.right_drag = None;
+                        self.drop_targets.clear();
+                        let effect = os_drag::start_file_drag(&paths);
+                        egui::DragAndDrop::clear_payload(ctx);
+                        if effect == os_drag::DROPEFFECT_MOVE {
+                            // The drop target moved the files: refresh the folder
+                            // and drop basket pictures that no longer exist.
+                            self.basket.retain(|p| p.exists());
+                            self.basket_selected.retain(|p| p.exists());
+                            self.set_status(format!("Moved {} file(s)", paths.len()));
+                            self.load_folder();
+                        } else if effect == os_drag::DROPEFFECT_COPY {
+                            self.set_status(format!("Copied {} file(s)", paths.len()));
+                        } else if effect == 0 {
+                            self.set_status("Drag cancelled".to_string());
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
         // A staged drag (--drag-copy-demo/--drag-move-demo) has no
         // real button down; keep its payload so the photographed
         // cursor survives until the screenshot is taken.
@@ -18801,6 +19023,326 @@ fn clear_clipboard_files() {
 #[cfg(not(target_os = "windows"))]
 fn clear_clipboard_files() {}
 
+// -- Windows outbound file drag (OLE drag source) --------------------
+// Dragging files out of ThunderCraft into Explorer, a file Open dialog
+// or another app (PaintShop Pro, say) uses the standard Windows
+// drag-and-drop: an IDataObject that serves CF_HDROP (the file list)
+// and Preferred DropEffect, and an IDropSource driven by DoDragDrop.
+// Copy / Move is chosen by the drop target and the Ctrl / Shift keys.
+// Nothing is changed here; the caller refreshes after a Move.
+#[cfg(target_os = "windows")]
+mod os_drag {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    pub const DROPEFFECT_COPY: u32 = 1;
+    pub const DROPEFFECT_MOVE: u32 = 2;
+
+    const CF_HDROP: u16 = 15;
+    const CF_UNICODETEXT: u16 = 13;
+    const TYMED_HGLOBAL: u32 = 1;
+    const DVASPECT_CONTENT: u32 = 1;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const GMEM_ZEROINIT: u32 = 0x0040;
+    const S_OK: i32 = 0;
+    const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
+    const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+    const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+    const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+    const OLE_E_ADVISENOTSUPPORTED: i32 = 0x8004_0003u32 as i32;
+    const DV_E_FORMATETC: i32 = 0x8004_0064u32 as i32;
+    const DV_E_LINDEX: i32 = 0x8004_0068u32 as i32;
+    const DV_E_TYMED: i32 = 0x8004_0069u32 as i32;
+    const DV_E_DVASPECT: i32 = 0x8004_006Bu32 as i32;
+    const DRAGDROP_S_DROP: i32 = 0x0004_0100;
+    const DRAGDROP_S_CANCEL: i32 = 0x0004_0101;
+    const DRAGDROP_S_USEDEFAULTCURSORS: i32 = 0x0004_0102;
+    const MK_LBUTTON: u32 = 0x0001;
+    const MK_RBUTTON: u32 = 0x0002;
+    const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
+
+    const IID_UNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+    const IID_IDATAOBJECT: [u8; 16] = [0x0E, 0x01, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+    const IID_IDROPSOURCE: [u8; 16] = [0x21, 0x01, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46];
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(handle: *const c_void) -> *mut u8;
+        fn GlobalUnlock(handle: *const c_void) -> i32;
+        fn GlobalFree(handle: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn OleInitialize(reserved: *mut c_void) -> i32;
+        fn OleUninitialize();
+        fn DoDragDrop(data_object: *mut c_void, drop_source: *mut c_void, ok_effects: u32, effect: *mut u32) -> i32;
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHCreateStdEnumFmtEtc(count: u32, formats: *const FormatEtc, out: *mut *mut c_void) -> i32;
+    }
+
+    #[repr(C)]
+    struct FormatEtc {
+        cf_format: u16,
+        ptd: *const c_void,
+        dw_aspect: u32,
+        lindex: i32,
+        tymed: u32,
+    }
+    #[repr(C)]
+    struct StgMedium {
+        tymed: u32,
+        hglobal: *mut c_void,
+        punk_for_release: *mut c_void,
+    }
+    #[repr(C)]
+    struct IDataObjectVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_data: unsafe extern "system" fn(*mut c_void, *const FormatEtc, *mut StgMedium) -> i32,
+        get_data_here: unsafe extern "system" fn(*mut c_void, *const FormatEtc, *mut StgMedium) -> i32,
+        query_get_data: unsafe extern "system" fn(*mut c_void, *const FormatEtc) -> i32,
+        get_canonical_format_etc: unsafe extern "system" fn(*mut c_void, *const FormatEtc, *mut FormatEtc) -> i32,
+        set_data: unsafe extern "system" fn(*mut c_void, *const FormatEtc, *const StgMedium, i32) -> i32,
+        enum_format_etc: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32,
+        d_advise: unsafe extern "system" fn(*mut c_void, *const FormatEtc, u32, *mut c_void, *mut u32) -> i32,
+        d_unadvise: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+        enum_d_advise: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
+    }
+    #[repr(C)]
+    struct IDropSourceVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        query_continue_drag: unsafe extern "system" fn(*mut c_void, i32, u32) -> i32,
+        give_feedback: unsafe extern "system" fn(*mut c_void, u32) -> i32,
+    }
+    #[repr(C)]
+    struct OleFileData {
+        vtbl: *const IDataObjectVtbl,
+        refs: u32,
+        dropfiles: Vec<u8>,
+        text: Vec<u8>,
+        effect: u32,
+        pref_fmt: u16,
+    }
+    #[repr(C)]
+    struct OleDropSource {
+        vtbl: *const IDropSourceVtbl,
+        refs: u32,
+    }
+
+    fn iid_eq(riid: *const c_void, want: &[u8; 16]) -> bool {
+        if riid.is_null() { return false; }
+        let got = unsafe { std::slice::from_raw_parts(riid as *const u8, 16) };
+        got == want
+    }
+
+    fn format_supported(obj: &OleFileData, fmt: &FormatEtc) -> bool {
+        let known = fmt.cf_format == CF_HDROP
+            || fmt.cf_format == CF_UNICODETEXT
+            || (obj.pref_fmt != 0 && fmt.cf_format == obj.pref_fmt);
+        known && fmt.dw_aspect == DVASPECT_CONTENT
+            && (fmt.lindex == 0 || fmt.lindex == -1)
+            && fmt.tymed & TYMED_HGLOBAL != 0
+    }
+
+    unsafe extern "system" fn data_query_interface(this: *mut c_void, riid: *const c_void, ppv: *mut *mut c_void) -> i32 {
+        if ppv.is_null() { return E_INVALIDARG; }
+        if iid_eq(riid, &IID_UNKNOWN) || iid_eq(riid, &IID_IDATAOBJECT) {
+            *ppv = this;
+            data_add_ref(this);
+            S_OK
+        } else {
+            *ppv = std::ptr::null_mut();
+            E_NOINTERFACE
+        }
+    }
+    unsafe extern "system" fn data_add_ref(this: *mut c_void) -> u32 {
+        if this.is_null() { return 0; }
+        let obj = &mut *(this as *mut OleFileData);
+        obj.refs += 1;
+        obj.refs
+    }
+    unsafe extern "system" fn data_release(this: *mut c_void) -> u32 {
+        if this.is_null() { return 0; }
+        let obj = &mut *(this as *mut OleFileData);
+        obj.refs -= 1;
+        let left = obj.refs;
+        if left == 0 { drop(Box::from_raw(this as *mut OleFileData)); }
+        left
+    }
+    unsafe extern "system" fn data_get_data(this: *mut c_void, fmt: *const FormatEtc, medium: *mut StgMedium) -> i32 {
+        if this.is_null() || fmt.is_null() || medium.is_null() { return E_INVALIDARG; }
+        let obj = &*(this as *const OleFileData);
+        let fmt = &*fmt;
+        if fmt.cf_format != CF_HDROP && fmt.cf_format != CF_UNICODETEXT && !(obj.pref_fmt != 0 && fmt.cf_format == obj.pref_fmt) {
+            return DV_E_FORMATETC;
+        }
+        if fmt.dw_aspect != DVASPECT_CONTENT { return DV_E_DVASPECT; }
+        if fmt.lindex != 0 && fmt.lindex != -1 { return DV_E_LINDEX; }
+        if fmt.tymed & TYMED_HGLOBAL == 0 { return DV_E_TYMED; }
+        let bytes: &[u8] = if fmt.cf_format == CF_HDROP {
+            &obj.dropfiles
+        } else if fmt.cf_format == CF_UNICODETEXT {
+            &obj.text
+        } else {
+            std::slice::from_raw_parts(&obj.effect as *const u32 as *const u8, 4)
+        };
+        let handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1));
+        if handle.is_null() { return E_OUTOFMEMORY; }
+        let ptr = GlobalLock(handle);
+        if ptr.is_null() { GlobalFree(handle); return E_OUTOFMEMORY; }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        GlobalUnlock(handle);
+        (*medium).tymed = TYMED_HGLOBAL;
+        (*medium).hglobal = handle;
+        (*medium).punk_for_release = std::ptr::null_mut();
+        S_OK
+    }
+    unsafe extern "system" fn data_get_data_here(_this: *mut c_void, _fmt: *const FormatEtc, _medium: *mut StgMedium) -> i32 { E_NOTIMPL }
+    unsafe extern "system" fn data_query_get_data(this: *mut c_void, fmt: *const FormatEtc) -> i32 {
+        if this.is_null() || fmt.is_null() { return E_INVALIDARG; }
+        let obj = &*(this as *const OleFileData);
+        if format_supported(obj, &*fmt) { S_OK } else { DV_E_FORMATETC }
+    }
+    unsafe extern "system" fn data_get_canonical_format_etc(_this: *mut c_void, _fmt: *const FormatEtc, _out: *mut FormatEtc) -> i32 { E_NOTIMPL }
+    unsafe extern "system" fn data_set_data(_this: *mut c_void, _fmt: *const FormatEtc, _medium: *const StgMedium, _release: i32) -> i32 { E_NOTIMPL }
+    // Drop targets (the Explorer shell included) enumerate the formats a
+    // drag source offers at DragEnter. Without this they see no usable
+    // format and show the no-drop cursor. The shell's standard enumerator
+    // wraps the one FORMATETC we advertise: CF_HDROP on HGLOBAL.
+    unsafe extern "system" fn data_enum_format_etc(_this: *mut c_void, direction: u32, out: *mut *mut c_void) -> i32 {
+        if out.is_null() { return E_INVALIDARG; }
+        if direction != 1 /* DATADIR_GET */ {
+            *out = std::ptr::null_mut();
+            return E_NOTIMPL;
+        }
+        let fmt = FormatEtc {
+            cf_format: CF_HDROP,
+            ptd: std::ptr::null(),
+            dw_aspect: DVASPECT_CONTENT,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL,
+        };
+        SHCreateStdEnumFmtEtc(1, &fmt, out)
+    }
+    unsafe extern "system" fn data_d_advise(_this: *mut c_void, _fmt: *const FormatEtc, _advf: u32, _sink: *mut c_void, _conn: *mut u32) -> i32 { OLE_E_ADVISENOTSUPPORTED }
+    unsafe extern "system" fn data_d_unadvise(_this: *mut c_void, _conn: u32) -> i32 { OLE_E_ADVISENOTSUPPORTED }
+    unsafe extern "system" fn data_enum_d_advise(_this: *mut c_void, _out: *mut *mut c_void) -> i32 { OLE_E_ADVISENOTSUPPORTED }
+
+    static DATA_VTBL: IDataObjectVtbl = IDataObjectVtbl {
+        query_interface: data_query_interface,
+        add_ref: data_add_ref,
+        release: data_release,
+        get_data: data_get_data,
+        get_data_here: data_get_data_here,
+        query_get_data: data_query_get_data,
+        get_canonical_format_etc: data_get_canonical_format_etc,
+        set_data: data_set_data,
+        enum_format_etc: data_enum_format_etc,
+        d_advise: data_d_advise,
+        d_unadvise: data_d_unadvise,
+        enum_d_advise: data_enum_d_advise,
+    };
+
+    unsafe extern "system" fn source_query_interface(this: *mut c_void, riid: *const c_void, ppv: *mut *mut c_void) -> i32 {
+        if ppv.is_null() { return E_INVALIDARG; }
+        if iid_eq(riid, &IID_UNKNOWN) || iid_eq(riid, &IID_IDROPSOURCE) {
+            *ppv = this;
+            source_add_ref(this);
+            S_OK
+        } else {
+            *ppv = std::ptr::null_mut();
+            E_NOINTERFACE
+        }
+    }
+    unsafe extern "system" fn source_add_ref(this: *mut c_void) -> u32 {
+        if this.is_null() { return 0; }
+        let obj = &mut *(this as *mut OleDropSource);
+        obj.refs += 1;
+        obj.refs
+    }
+    unsafe extern "system" fn source_release(this: *mut c_void) -> u32 {
+        if this.is_null() { return 0; }
+        let obj = &mut *(this as *mut OleDropSource);
+        obj.refs -= 1;
+        let left = obj.refs;
+        if left == 0 { drop(Box::from_raw(this as *mut OleDropSource)); }
+        left
+    }
+    unsafe extern "system" fn source_query_continue_drag(_this: *mut c_void, escape: i32, keys: u32) -> i32 {
+        if escape != 0 { return DRAGDROP_S_CANCEL; }
+        if keys & (MK_LBUTTON | MK_RBUTTON) == 0 { return DRAGDROP_S_DROP; }
+        S_OK
+    }
+    unsafe extern "system" fn source_give_feedback(_this: *mut c_void, _effect: u32) -> i32 { DRAGDROP_S_USEDEFAULTCURSORS }
+
+    static SOURCE_VTBL: IDropSourceVtbl = IDropSourceVtbl {
+        query_interface: source_query_interface,
+        add_ref: source_add_ref,
+        release: source_release,
+        query_continue_drag: source_query_continue_drag,
+        give_feedback: source_give_feedback,
+    };
+
+    /// Run a system file drag for `paths`. Blocks until the drop or cancel.
+    /// Returns the effect the drop target chose (COPY, MOVE or 0).
+    pub fn start_file_drag(paths: &[PathBuf]) -> u32 {
+        if paths.is_empty() { return 0; }
+        let dropfiles = super::dropfiles_bytes(paths);
+        let mut text: Vec<u8> = Vec::new();
+        for p in paths {
+            for u in p.to_string_lossy().encode_utf16() { text.extend_from_slice(&u.to_le_bytes()); }
+            text.extend_from_slice(&0u16.to_le_bytes());
+        }
+        text.extend_from_slice(&0u16.to_le_bytes());
+        let pref_name: Vec<u16> = "Preferred DropEffect".encode_utf16().chain(std::iter::once(0)).collect();
+        let pref_fmt = unsafe { RegisterClipboardFormatW(pref_name.as_ptr()) } as u16;
+        let data = Box::new(OleFileData {
+            vtbl: &DATA_VTBL,
+            refs: 1,
+            dropfiles,
+            text,
+            effect: DROPEFFECT_COPY,
+            pref_fmt,
+        });
+        let source = Box::new(OleDropSource { vtbl: &SOURCE_VTBL, refs: 1 });
+        let data_ptr = Box::into_raw(data) as *mut c_void;
+        let source_ptr = Box::into_raw(source) as *mut c_void;
+        unsafe {
+            let init = OleInitialize(std::ptr::null_mut());
+            let mut effect: u32 = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+            let hr = if init >= 0 || init as u32 == RPC_E_CHANGED_MODE {
+                DoDragDrop(data_ptr, source_ptr, DROPEFFECT_COPY | DROPEFFECT_MOVE, &mut effect)
+            } else {
+                E_NOTIMPL
+            };
+            if init == S_OK { OleUninitialize(); }
+            data_release(data_ptr as *mut c_void);
+            source_release(source_ptr as *mut c_void);
+            if hr < 0 {
+                eprintln!("os_drag: DoDragDrop failed hr=0x{:08X} init=0x{:08X}", hr as u32, init as u32);
+                0
+            } else { effect }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod os_drag {
+    use std::path::PathBuf;
+    pub const DROPEFFECT_COPY: u32 = 1;
+    pub const DROPEFFECT_MOVE: u32 = 2;
+    pub fn start_file_drag(_paths: &[PathBuf]) -> u32 { 0 }
+}
+
 // ---------- This PC / drives (attachments picture-22) ----------
 /// Sentinel path for the virtual "This PC" place. It is never a real
 /// folder: the tree shows the drives under it, and opening it shows the
@@ -18815,6 +19357,7 @@ struct DriveInfo {
     /// "CD Drive (H:) HP Launcher", "HP SimpleSave (L:)".
     label: String,
     cd: bool,
+    #[allow(dead_code)]
     volume_identity: Option<String>,
 }
 
@@ -19070,7 +19613,7 @@ fn read_clipboard_text() -> Option<String> {
     }
     #[link(name = "kernel32")]
     extern "system" {
-        fn GlobalLock(data: *const std::ffi::c_void) -> *const u16;
+        fn GlobalLock(data: *const std::ffi::c_void) -> *mut u8;
         fn GlobalUnlock(data: *const std::ffi::c_void) -> i32;
     }
     const CF_UNICODETEXT: u32 = 13;
@@ -19078,7 +19621,7 @@ fn read_clipboard_text() -> Option<String> {
         if OpenClipboard(std::ptr::null()) == 0 { return None; }
         let handle = GetClipboardData(CF_UNICODETEXT);
         if handle.is_null() { CloseClipboard(); return None; }
-        let ptr = GlobalLock(handle);
+        let ptr = GlobalLock(handle) as *const u16;
         if ptr.is_null() { CloseClipboard(); return None; }
         let mut s = String::new();
         let mut i = 0usize;
@@ -19196,7 +19739,7 @@ fn sample_folder() -> PathBuf {
 
 fn make_sample_image(kind: u32, w: u32, h: u32) -> image::RgbImage {
     let mut img = image::RgbImage::from_pixel(w, h, image::Rgb([30, 30, 32]));
-    let mut rect = |img: &mut image::RgbImage, x: i32, y: i32, rw: i32, rh: i32, c: [u8; 3]| {
+    let rect = |img: &mut image::RgbImage, x: i32, y: i32, rw: i32, rh: i32, c: [u8; 3]| {
         for yy in y..y + rh {
             for xx in x..x + rw {
                 if xx >= 0 && yy >= 0 && (xx as u32) < img.width() && (yy as u32) < img.height() {
@@ -19205,7 +19748,7 @@ fn make_sample_image(kind: u32, w: u32, h: u32) -> image::RgbImage {
             }
         }
     };
-    let mut ellipse = |img: &mut image::RgbImage, cx: i32, cy: i32, rx: i32, ry: i32, c: [u8; 3]| {
+    let ellipse = |img: &mut image::RgbImage, cx: i32, cy: i32, rx: i32, ry: i32, c: [u8; 3]| {
         for yy in (cy - ry)..(cy + ry) {
             for xx in (cx - rx)..(cx + rx) {
                 let dx = (xx - cx) as f32 / rx.max(1) as f32;
@@ -19891,6 +20434,7 @@ fn main() -> Result<(), eframe::Error> {
         .with_icon(app_icon());
     #[cfg(target_os = "windows")]
     if has_shot { viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom); }
+    #[allow(unused_mut)]
     let mut options = NativeOptions { viewport, ..Default::default() };
     // Screenshot mode opens the window without stealing focus. On macOS
     // the event loop must not activate the app while another app is.

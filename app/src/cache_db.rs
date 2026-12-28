@@ -394,6 +394,7 @@ pub struct BackupLink {
     pub updated_secs: i64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LibrarySnapshot {
     pub id: i64,
@@ -656,6 +657,7 @@ impl PhotoCache {
         &self.path
     }
 
+    #[allow(dead_code)]
     pub fn upsert_library_root(
         &self,
         root: &Path,
@@ -696,6 +698,7 @@ impl PhotoCache {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn remove_library_root(&self, root: &Path) -> Result<usize, String> {
         let key = path_key(root);
         let n = self.conn.execute(
@@ -710,6 +713,7 @@ impl PhotoCache {
         Ok(n)
     }
 
+    #[allow(dead_code)]
     pub fn upsert_backup_link(
         &self,
         first: &Path,
@@ -753,6 +757,7 @@ impl PhotoCache {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn remove_backup_link(&self, first: &Path, second: &Path) -> Result<usize, String> {
         let mut first_key = path_key(first);
         let mut second_key = path_key(second);
@@ -766,6 +771,7 @@ impl PhotoCache {
         ).map_err(|e| e.to_string())
     }
 
+    #[allow(dead_code)]
     pub fn protect_library_folder(&self, folder: &Path) -> Result<(), String> {
         let display = folder.display().to_string();
         let key = path_key(folder);
@@ -781,6 +787,7 @@ impl PhotoCache {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn unprotect_library_folder(&self, folder: &Path) -> Result<bool, String> {
         let n = self.conn.execute(
             "DELETE FROM protected_folders WHERE path_key=?1",
@@ -799,6 +806,7 @@ impl PhotoCache {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn is_library_folder_protected(&self, path: &Path) -> bool {
         let key = path_key(path);
         match self.conn.prepare("SELECT path_key FROM protected_folders") {
@@ -820,6 +828,7 @@ impl PhotoCache {
         Ok(self.conn.last_insert_rowid())
     }
 
+    #[allow(dead_code)]
     pub fn save_library_observation(
         &self,
         snapshot_id: i64,
@@ -878,6 +887,7 @@ impl PhotoCache {
         Ok(saved)
     }
 
+    #[allow(dead_code)]
     pub fn latest_library_snapshot(&self, scope_key: &str) -> Result<Option<LibrarySnapshot>, String> {
         self.conn.query_row(
             "SELECT id, scope_key, completed_secs
@@ -893,6 +903,7 @@ impl PhotoCache {
         ).optional().map_err(|e| e.to_string())
     }
 
+    #[allow(dead_code)]
     pub fn library_observations(&self, snapshot_id: i64) -> Result<Vec<LibraryObservation>, String> {
         let mut stmt = self.conn.prepare(
             "SELECT snapshot_id, root_key, relative_path, kind, file_hash, file_size, modified_nanos
@@ -913,6 +924,7 @@ impl PhotoCache {
             .collect()
     }
 
+    #[allow(dead_code)]
     pub fn exact_hash_groups(&self, snapshot_id: i64) -> Result<Vec<(String, Vec<LibraryObservation>)>, String> {
         let observations = self.library_observations(snapshot_id)?;
         let mut grouped: BTreeMap<String, Vec<LibraryObservation>> = BTreeMap::new();
@@ -954,6 +966,7 @@ impl PhotoCache {
         ).optional().map_err(|e| e.to_string())
     }
 
+    #[allow(dead_code)]
     pub fn delete_library_plan(&self, plan_id: &str) -> Result<bool, String> {
         let n = self.conn.execute(
             "DELETE FROM library_plans WHERE plan_id=?1",
@@ -962,6 +975,7 @@ impl PhotoCache {
         Ok(n > 0)
     }
 
+    #[allow(dead_code)]
     pub fn prune_library_plans(&self, older_than_secs: i64) -> Result<usize, String> {
         self.conn.execute(
             "DELETE FROM library_plans WHERE created_secs < ?1",
@@ -1105,6 +1119,7 @@ impl PhotoCache {
             .unwrap_or(0)
     }
 
+    #[allow(dead_code)]
     pub fn has_thumbnail(&self, path: &Path) -> bool {
         self.thumbnail_jpeg(path).map(|b| !b.is_empty()).unwrap_or(false)
     }
@@ -1357,6 +1372,7 @@ impl PhotoCache {
     /// folder but no longer exist there (present = the image paths
     /// the folder actually contains now). Only rows under the branch
     /// are read (indexed prefix range).
+    #[allow(dead_code)]
     pub fn prune_missing_in_folder(&self, folder: &Path, present: &HashSet<PathBuf>) -> usize {
         let branch = norm_key(&folder.display().to_string());
         let present_keys: HashSet<String> = present.iter().map(|p| path_key(p)).collect();

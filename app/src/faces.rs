@@ -250,6 +250,7 @@ pub struct RecognizedFace {
     pub name: Option<String>,
     pub bbox: (f64, f64, f64, f64),
     pub score: Option<f64>,
+    #[allow(dead_code)]
     pub confirmed: bool,
 }
 
@@ -436,6 +437,7 @@ impl Similarity {
         let (cos, sin) = (theta.cos(), theta.sin());
         Self { scale, cos, sin, tx: ux - scale * (cos * mx - sin * my), ty: uy - scale * (sin * mx + cos * my) }
     }
+    #[allow(dead_code)]
     fn apply(&self, p: (f64, f64)) -> (f64, f64) {
         (self.scale * (self.cos * p.0 - self.sin * p.1) + self.tx,
          self.scale * (self.sin * p.0 + self.cos * p.1) + self.ty)
@@ -1416,6 +1418,7 @@ pub struct DetectReport {
 ///
 /// Coordinates returned are fractions of the (oriented) image,
 /// as the store requires.
+#[allow(dead_code)]
 pub fn detect_faces(img: &image::RgbImage) -> Vec<DetectedFace> {
     detect_faces_timed(img).0
 }
@@ -2528,6 +2531,7 @@ impl FaceStore {
     pub fn set_face_quality(&self, face_id: i64, quality: f64) -> Result<(), String> {
         self.conn.execute("UPDATE faces SET quality=?1 WHERE id=?2", params![quality, face_id]).map(|_| ()).map_err(|e| e.to_string())
     }
+    #[allow(dead_code)]
     pub fn is_negative(&self, face_id: i64, person_id: i64) -> bool {
         self.conn.query_row("SELECT COUNT(*) FROM negatives WHERE face_id=?1 AND person_id=?2", params![face_id, person_id], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0
     }
@@ -3208,6 +3212,7 @@ impl FaceStore {
     /// name matches one of `names` (case-insensitive substring, so
     /// `jane` finds "Jane Doe") — the person filter shared by the
     /// window search box (`person:Jane_Doe`), the CLI and MCP.
+    #[allow(dead_code)]
     pub fn paths_with_people(&self, names: &[String]) -> HashSet<PathBuf> {
         let wants: Vec<String> = names.iter().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect();
         if wants.is_empty() { return HashSet::new(); }
@@ -4272,6 +4277,7 @@ impl crate::ImageApp {
     }
     /// Confirm with the date-mismatch prompt in front (design 6.2).
     /// Returns true when an interactive prompt is now showing.
+    #[allow(dead_code)]
     pub fn face_try_confirm(&mut self, face_id: i64, person_id: i64, era_id: Option<i64>) -> bool {
         self.face_try_confirm_outcome(face_id, person_id, era_id) == ConfirmOutcome::DeferredMismatch
     }
@@ -5965,14 +5971,14 @@ impl crate::ImageApp {
             let ignored_count = face_ids.len();
             for fid in face_ids {
                 if let Some(sa) = &self.face_store {
-                    if let Ok(mut st) = sa.lock() {
+                    if let Ok(st) = sa.lock() {
                         let _ = st.ignore_face(fid);
                     }
                 }
             }
             if ignored_count > 0 {
                 if let Some(sa) = &self.face_store {
-                    if let Ok(mut st) = sa.lock() {
+                    if let Ok(st) = sa.lock() {
                         let settings = st.settings();
                         let _ = st.run_matching(&settings);
                     }

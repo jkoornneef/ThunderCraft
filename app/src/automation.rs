@@ -196,6 +196,7 @@ pub fn jnum(v: f64) -> Json { Json::Num(v) }
 pub fn jobj(pairs: Vec<(&str, Json)>) -> Json {
     Json::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
+#[allow(dead_code)]
 pub fn jarr_str(items: &[String]) -> Json {
     Json::Arr(items.iter().map(|s| jstr(s.clone())).collect())
 }
@@ -908,6 +909,7 @@ fn sort_entries(entries: &mut Vec<PathBuf>, sort: &str, desc: bool, include_all:
     });
 }
 
+#[allow(dead_code)]
 pub fn list_folder(folder: &Path, sort: &str, desc: bool, recursive: bool, include_all: bool) -> Result<Json, String> {
     let filter = crate::search::SearchFilter {
         sort: sort.to_string(),
