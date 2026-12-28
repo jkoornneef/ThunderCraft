@@ -5318,6 +5318,10 @@ struct ImageApp {
     ext_filter: String,
     manage_preview_height: f32,
     basket_panel_height: f32,
+    /// Screen rect of the visible basket strip this frame (None when the
+    /// basket is hidden or in the big View). Files dragged in from Explorer
+    /// dropped here are added to the basket.
+    basket_drop_rect: Option<egui::Rect>,
     cell_w: f32,
     status_msg: String,
     // view mode
@@ -6248,7 +6252,7 @@ impl ImageApp {
         control_snapshot: None,
             mode: initial_mode_val,
             sort_by: SortKind::Name, sort_desc: false, group_by: "None".to_string(),
-            filter: String::new(), ext_filter: String::new(), cell_w: 215.0, manage_preview_height: 134.0, basket_panel_height: 188.0,
+            filter: String::new(), ext_filter: String::new(), cell_w: 215.0, manage_preview_height: 134.0, basket_panel_height: 188.0, basket_drop_rect: None,
             status_msg: String::new(), view_zoom: None, view_zoom_mode: ZoomMode::FitImage,
             zoom_lock: false, pan_lock: false, view_effective_zoom: 0.0, view_wheel_acc: 0.0,
             view_pan: Vec2::ZERO,
@@ -9225,6 +9229,53 @@ impl ImageApp {
         let label = if cut { "Move" } else { "Copy" };
         self.start_paste_job(sources, dest, cut, label);
     }
+    /// Files dropped into the window from Explorer or another app: egui
+    /// reports them as raw dropped files. Drop them on the basket strip to
+    /// add them to the basket (like Add to Image Basket); in Manage view
+    /// they are copied or moved into the folder under the pointer (folder
+    /// tile, tree row, breadcrumb) or the open folder. Ctrl = copy,
+    /// Shift = move, plain = Explorer's same-drive rule.
+    fn handle_external_drops(&mut self, ctx: &Context) {
+        let (dropped, hovering, pos, mods) = ctx.input(|i| {
+            let dropped: Vec<PathBuf> = i.raw.dropped_files.iter()
+                .filter_map(|f| f.path.clone())
+                .filter(|p| p.exists())
+                .collect();
+            (dropped, !i.raw.hovered_files.is_empty(), i.pointer.latest_pos(), i.modifiers)
+        });
+        // Outline what the drop will land on while the files hover the window.
+        if hovering {
+            if let Some(pos) = pos {
+                let target = self.basket_drop_rect.filter(|r| r.contains(pos))
+                    .or_else(|| self.drop_targets.iter().rev().find(|(r, _)| r.contains(pos)).map(|(r, _)| *r));
+                if let Some(rect) = target {
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground, egui::Id::new("external_drop_hint")));
+                    painter.rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(2.5_f32, Color32::from_rgb(90, 170, 255)));
+                }
+            }
+            ctx.request_repaint();
+        }
+        if dropped.is_empty() { return; }
+        let pos = pos.unwrap_or_else(|| ctx.screen_rect().center());
+        if self.basket_drop_rect.map_or(false, |r| r.contains(pos)) {
+            let images: Vec<PathBuf> = dropped.into_iter().filter(|p| p.is_file() && is_image(p)).collect();
+            if images.is_empty() {
+                self.set_status("The basket holds images — drop image files on it".to_string());
+            } else {
+                self.add_to_basket(&images);
+            }
+            return;
+        }
+        if self.mode == Mode::Manage {
+            let sources = manage_drop_sources(dropped);
+            if sources.is_empty() { return; }
+            let dest = drop_dest_at(&self.drop_targets, pos).unwrap_or_else(|| self.folder.clone());
+            self.drop_paths(sources, dest, mods.ctrl, mods.shift);
+        } else {
+            self.set_status("Drop photos on the Basket to add them, or use Manage view to copy or move them".to_string());
+        }
+    }
     /// Blank-space menu entry point (right-click on empty gallery
     /// space): Paste here, New Folder, Select All, Refresh.
     fn blank_gallery_menu(&mut self, ui: &mut egui::Ui) {
@@ -10332,6 +10383,7 @@ impl ImageApp {
         // or a hidden basket) the bar holds only the status line, so
         // it takes just that height instead of the basket's tall panel.
         let basket_shown = show_basket && self.basket_open;
+        self.basket_drop_rect = None;
         // Drop picked basket pictures that are no longer in the basket
         // (removed, deleted, moved or renamed by an operation).
         let basket_now = self.basket.clone();
@@ -10403,6 +10455,7 @@ impl ImageApp {
                     ui.cursor().min,
                     Vec2::new(ui.available_width(), basket_h),
                 );
+                self.basket_drop_rect = Some(strip_rect);
                 egui::ScrollArea::horizontal().id_source("basket_scroll").max_height(basket_h).drag_to_scroll(false).show(ui, |ui| {
                     // Fixed strip height in every state, at the
                     // pictured pane height (thumbnails at the top
@@ -14975,44 +15028,63 @@ impl ImageApp {
     }
 
     /// Files marked for removal, one entry per group that has any.
-    /// Returns (group number, file hash, keeper path, removal paths).
-    fn duplicate_removals(&self) -> Result<Vec<(usize, String, String, Vec<String>)>, String> {
-        let mut groups: std::collections::BTreeMap<usize, Vec<(String, String)>> = std::collections::BTreeMap::new();
+    /// Returns (group number, file hash, keeper path, removal paths,
+    /// sidecar paths to quarantine). A sidecar that another copy in the
+    /// same group also uses is skipped.
+    fn duplicate_removals(&self) -> Result<Vec<(usize, String, String, Vec<String>, Vec<String>)>, String> {
+        let mut groups: std::collections::BTreeMap<usize, Vec<(String, String, String)>> = std::collections::BTreeMap::new();
         for row in &self.duplicate_rows {
             if row.get("status").and_then(|v| v.as_str()) == Some("Failed") { continue; }
             let group = dup_u64(row, "group") as usize;
             let path = dup_str(row, "path").to_string();
             if path.is_empty() { continue; }
             let file_hash = dup_str(row, "file_hash").to_string();
-            groups.entry(group).or_default().push((path, file_hash));
+            let sidecar = dup_str(row, "sidecar").to_string();
+            groups.entry(group).or_default().push((path, file_hash, sidecar));
         }
         let mut out = Vec::new();
         for (group, members) in groups {
             if members.len() < 2 { continue; }
             let keeper_set = self.duplicate_keeper.get(&group)
-                .filter(|keeper| members.iter().any(|(path, _)| path == *keeper))
+                .filter(|keeper| members.iter().any(|(path, _, _)| path == *keeper))
                 .cloned();
             let (keeper, removals) = if let Some(keeper) = keeper_set {
                 let removals = members.iter()
-                    .filter(|(path, _)| *path != keeper)
-                    .map(|(path, _)| path.clone()).collect::<Vec<_>>();
+                    .filter(|(path, _, _)| *path != keeper)
+                    .map(|(path, _, _)| path.clone()).collect::<Vec<_>>();
                 (keeper, removals)
             } else {
                 let removals: Vec<String> = members.iter()
-                    .filter(|(path, _)| self.duplicate_selected.contains(path))
-                    .map(|(path, _)| path.clone()).collect();
+                    .filter(|(path, _, _)| self.duplicate_selected.contains(path))
+                    .map(|(path, _, _)| path.clone()).collect();
                 if removals.is_empty() { continue; }
                 if removals.len() >= members.len() {
                     return Err(format!("Group {group}: keep at least one copy."));
                 }
-                let keeper = members.iter().map(|(path, _)| path.clone())
+                let keeper = members.iter().map(|(path, _, _)| path.clone())
                     .find(|path| !removals.contains(path)).unwrap_or_default();
                 (keeper, removals)
             };
             if removals.is_empty() { continue; }
-            let file_hash = members.iter().find(|(path, _)| *path == keeper)
-                .map(|(_, hash)| hash.clone()).unwrap_or_default();
-            out.push((group, file_hash, keeper, removals));
+            let file_hash = members.iter().find(|(path, _, _)| *path == keeper)
+                .map(|(_, hash, _)| hash.clone()).unwrap_or_default();
+            let mut sidecar_removals: Vec<String> = Vec::new();
+            for removal in &removals {
+                let Some(sidecar) = members.iter()
+                    .find(|(path, _, _)| path == removal)
+                    .map(|(_, _, sidecar)| sidecar.clone()).filter(|sidecar| !sidecar.is_empty())
+                else { continue };
+                let sidecar_key = crate::cache_db::norm_key(&sidecar);
+                let shared = members.iter().any(|(other_path, _, other_sidecar)| {
+                    other_path != removal
+                        && !other_sidecar.is_empty()
+                        && crate::cache_db::norm_key(other_sidecar) == sidecar_key
+                });
+                if !shared && !sidecar_removals.contains(&sidecar) {
+                    sidecar_removals.push(sidecar);
+                }
+            }
+            out.push((group, file_hash, keeper, removals, sidecar_removals));
         }
         Ok(out)
     }
@@ -15039,18 +15111,22 @@ impl ImageApp {
         };
         let mut completed = 0usize;
         let mut failed = 0usize;
+        let mut sidecars_removed = 0usize;
         let mut removed: HashSet<String> = HashSet::new();
         let mut errors: HashMap<String, String> = HashMap::new();
         let mut failures: Vec<String> = Vec::new();
         let mut done_groups: HashSet<usize> = HashSet::new();
-        for (group, file_hash, keeper, removals) in groups {
+        for (group, file_hash, keeper, removals, sidecar_removals) in groups {
             let mut params = automation::jobj(vec![]);
             params.set("plan_id", automation::jstr(self.duplicate_plan_id.clone()));
             params.set("confirm", automation::Json::Bool(true));
             params.set("file_hash", automation::jstr(file_hash));
             params.set("keeper", automation::jstr(keeper));
             params.set("removals", automation::Json::Arr(removals.iter().cloned().map(automation::jstr).collect()));
+            params.set("sidecar_removals", automation::Json::Arr(sidecar_removals.iter().cloned().map(automation::jstr).collect()));
             params.set("protected_opt_in", automation::Json::Bool(self.duplicate_protected_opt_in));
+            let sidecar_keys: HashSet<String> = sidecar_removals.iter()
+                .map(|s| crate::cache_db::norm_key(s)).collect();
             match automation::execute_tool("thundercraft_apply_photo_plan", &params) {
                 Ok(result) => {
                     completed += result.get("completed").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
@@ -15060,8 +15136,12 @@ impl ImageApp {
                         let destination = outcome.get("destination").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let status = outcome.get("status").and_then(|v| v.as_str()).unwrap_or("");
                         let message = outcome.get("message").and_then(|v| v.as_str()).unwrap_or("action failed").to_string();
+                        let is_sidecar = sidecar_keys.contains(&crate::cache_db::norm_key(&destination));
                         if status == "completed" {
-                            removed.insert(destination);
+                            if is_sidecar { sidecars_removed += 1; }
+                            else { removed.insert(destination); }
+                        } else if is_sidecar {
+                            failures.push(format!("Failed: Group {group}: description file {}: {message}", destination));
                         } else {
                             errors.entry(destination).or_insert(message);
                         }
@@ -15114,12 +15194,15 @@ impl ImageApp {
         }
         self.duplicate_group_count = mapping.len();
         self.duplicate_sort_dirty = true;
+        let files_removed = completed.saturating_sub(sidecars_removed);
         self.duplicate_apply_status = if !failures.is_empty() {
             failures.join("\n")
+        } else if sidecars_removed > 0 {
+            format!("Removed {files_removed} file(s) and {sidecars_removed} description file(s), {failed} failed.")
         } else if failed > 0 {
-            format!("Removed {completed} file(s), {failed} failed.")
+            format!("Removed {files_removed} file(s), {failed} failed.")
         } else {
-            format!("Removed {completed} file(s).")
+            format!("Removed {files_removed} file(s).")
         };
     }
 
@@ -15157,7 +15240,7 @@ impl ImageApp {
                 match self.duplicate_sort_mode { 1 => " ▴", 2 => " ▾", _ => "" }
             } else { "" }
         };
-        let headers: [(&str, f32, Option<u8>, &str); 9] = [
+        let headers: [(&str, f32, Option<u8>, &str); 10] = [
             ("Del", cols.del, None, "Delete this file"),
             ("Keep", cols.keep, None, "Delete all copies in this group except this one"),
             ("File name", cols.name, Some(0), "Sort inside each group by file name"),
@@ -15167,6 +15250,7 @@ impl ImageApp {
             ("Modified", cols.modified, Some(3), "Sort inside each group by modified date"),
             ("Date taken", cols.taken, Some(4), "Sort inside each group by date taken"),
             ("Type", cols.kind, Some(5), "Sort inside each group by file type"),
+            ("Description file", cols.sidecar, None, "The photo's .txt description sidecar: it is quarantined with a removed copy, unless another copy still uses it"),
         ];
         let mut sort_click: Option<u8> = None;
         let mut child = ui.child_ui(rect, egui::Layout::left_to_right(egui::Align::Center));
@@ -15258,29 +15342,69 @@ impl ImageApp {
                 }
             });
         });
-        let cells: [(&str, &str, f32); 7] = [
-            ("name", dup_str(&row, "name"), cols.name),
-            ("folder", dup_str(&row, "folder"), cols.folder),
-            ("group", "", cols.group),
-            ("created_text", dup_str(&row, "created_text"), cols.created),
-            ("modified_text", dup_str(&row, "modified_text"), cols.modified),
-            ("taken_text", dup_str(&row, "taken_text"), cols.taken),
-            ("file_type", dup_str(&row, "file_type"), cols.kind),
+        let sidecar = dup_str(&row, "sidecar").to_string();
+        let sidecar_key = crate::cache_db::norm_key(&sidecar);
+        let sidecar_shared = !sidecar.is_empty() && self.duplicate_rows.iter().any(|other| {
+            dup_u64(other, "group") as usize == group
+                && dup_str(other, "path") != path
+                && {
+                    let other_sidecar = dup_str(other, "sidecar");
+                    !other_sidecar.is_empty()
+                        && crate::cache_db::norm_key(other_sidecar) == sidecar_key
+                }
+        });
+        let sidecar_text = if sidecar.is_empty() {
+            "—".to_string()
+        } else {
+            let name = Path::new(&sidecar).file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| sidecar.clone());
+            if marked && sidecar_shared {
+                format!("{name} — kept (used by another copy)")
+            } else if marked {
+                format!("{name} — removes with file")
+            } else {
+                name
+            }
+        };
+        let cells: [(&str, String, f32); 8] = [
+            ("name", dup_str(&row, "name").to_string(), cols.name),
+            ("folder", dup_str(&row, "folder").to_string(), cols.folder),
+            ("group", String::new(), cols.group),
+            ("created_text", dup_str(&row, "created_text").to_string(), cols.created),
+            ("modified_text", dup_str(&row, "modified_text").to_string(), cols.modified),
+            ("taken_text", dup_str(&row, "taken_text").to_string(), cols.taken),
+            ("file_type", dup_str(&row, "file_type").to_string(), cols.kind),
+            ("sidecar", sidecar_text, cols.sidecar),
         ];
         let group_text = group.to_string();
         for (key, text, width) in cells {
             let shown: &str = match key {
                 "group" => &group_text,
-                _ => text,
+                _ => text.as_str(),
             };
-            let muted = key == "folder" || key == "created_text" || key == "modified_text" || key == "taken_text";
+            let muted = key == "folder" || key == "created_text" || key == "modified_text" || key == "taken_text"
+                || (key == "sidecar" && sidecar.is_empty());
+            let danger = key == "sidecar" && marked && !sidecar.is_empty() && !sidecar_shared;
             sync_cell(&mut child, width, cols.row_h, |ui| {
                 ui.add(egui::Label::new(RichText::new(shown)
-                    .color(if muted { Color32::from_rgb(190, 190, 190) } else { TXT })
+                    .color(if muted { Color32::from_rgb(190, 190, 190) }
+                        else if danger { Color32::from_rgb(235, 190, 140) }
+                        else { TXT })
                     .size(if key == "name" { 12.0 } else { 11.5 })).truncate(true));
             });
         }
         let mut tip = path.clone();
+        if !sidecar.is_empty() {
+            tip.push_str(&format!("\nDescription file: {sidecar}"));
+            if marked {
+                tip.push_str(if sidecar_shared {
+                    "\nKept: another copy in this group uses it"
+                } else {
+                    "\nQuarantined with this copy"
+                });
+            }
+        }
         let policy = dup_str(&row, "policy");
         if policy != "Eligible" && !policy.is_empty() {
             tip.push_str(&format!("\n{policy}"));
@@ -18183,6 +18307,11 @@ impl eframe::App for ImageApp {
                 Mode::People => self.people_view(ui, ctx),
             }
         });
+        // Files dropped in from Explorer: on the basket strip add to the
+        // basket; in Manage copy/move to the folder under the pointer or
+        // the open folder. Runs after drawing so this frame's drop targets
+        // (tree rows, folder tiles, breadcrumbs, gallery blank) exist.
+        self.handle_external_drops(ctx);
         if self.mode != Mode::Manage {
             self.visible_thumbnails.clear();
             self.visible_folder_thumbnails.clear();
@@ -18432,6 +18561,7 @@ fn enrich_duplicate_result(mut value: automation::Json) -> automation::Json {
                 ("name", automation::jstr(name)),
                 ("folder", automation::jstr(folder)),
                 ("policy", automation::jstr(member.get("policy").and_then(|v| v.as_str()).unwrap_or("Eligible"))),
+                ("sidecar", member.get("sidecar").and_then(|v| v.as_str()).map(automation::jstr).unwrap_or(automation::Json::Null)),
                 ("created_secs", automation::jnum(created as f64)),
                 ("created_text", automation::jstr(fmt_dup_date(created))),
                 ("modified_secs", automation::jnum(modified as f64)),
@@ -18451,7 +18581,7 @@ fn enrich_duplicate_result(mut value: automation::Json) -> automation::Json {
 #[derive(Clone, Copy)]
 struct DupColumns {
     del: f32, keep: f32, name: f32, folder: f32, group: f32,
-    created: f32, modified: f32, taken: f32, kind: f32,
+    created: f32, modified: f32, taken: f32, kind: f32, sidecar: f32,
     gap: f32, row_h: f32,
 }
 
@@ -18465,10 +18595,11 @@ fn dup_columns(ui: &egui::Ui) -> DupColumns {
     let modified = 112.0;
     let taken = 112.0;
     let kind = 40.0;
-    let rest = (table_w - del - keep - group - created - modified - taken - kind - gap * 8.0).max(180.0);
+    let sidecar = 170.0;
+    let rest = (table_w - del - keep - group - created - modified - taken - kind - sidecar - gap * 9.0).max(180.0);
     let name = (rest * 0.45).max(80.0);
     let folder = (rest - name).max(80.0);
-    DupColumns { del, keep, name, folder, group, created, modified, taken, kind, gap, row_h: SYNC_ROW_H }
+    DupColumns { del, keep, name, folder, group, created, modified, taken, kind, sidecar, gap, row_h: SYNC_ROW_H }
 }
 
 /// The status badge in the last column.
@@ -18819,6 +18950,33 @@ fn copy_dest_for(src: &Path, dest_folder: &Path) -> PathBuf {
 /// win over it, as they are on top of it.
 fn drop_dest_at(targets: &[(egui::Rect, PathBuf)], pos: egui::Pos2) -> Option<PathBuf> {
     targets.iter().rev().find(|(r, _)| r.contains(pos)).map(|(_, p)| p.clone())
+}
+
+/// Source list for files dropped into Manage view from Explorer. Every
+/// photo's `.txt` description sidecar travels with the photo: the
+/// copy/move job calls descriptions::copy_companions or move_companions
+/// for each file, so a sidecar missing from the drop is still copied or
+/// moved beside the photo. When Explorer also sends the sidecar itself
+/// (the photo and its `.txt` were selected together), leave that `.txt`
+/// out of the list: the photo already carries it, so it must not be
+/// copied or moved twice or raise an "already exists" question.
+fn manage_drop_sources(dropped: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut sidecar_keys: Vec<String> = Vec::new();
+    for p in &dropped {
+        if p.is_file() && is_image(p) {
+            for s in descriptions::existing_sidecars(p) {
+                sidecar_keys.push(cache_db::norm_key(&s.to_string_lossy()));
+            }
+        }
+    }
+    if sidecar_keys.is_empty() { return dropped; }
+    dropped.into_iter().filter(|p| {
+        if !(p.is_file() && p.extension().map(|e| e.eq_ignore_ascii_case("txt")).unwrap_or(false)) {
+            return true;
+        }
+        let key = cache_db::norm_key(&p.to_string_lossy());
+        !sidecar_keys.contains(&key)
+    }).collect()
 }
 
 /// The payload a tile drag carries (egui drag-and-drop).
@@ -23587,6 +23745,35 @@ mod folder_selection_tests {
             "\"C:\\pics\\a.jpg\"\n\"D:\\x b.png\""
         );
         assert_eq!(copy_as_path_text(&[]), "");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manage_drop_sources_keeps_sidecar_once() {
+        let root = temp_root("dropsrc");
+        let photo = root.join("IMG_1.jpg");
+        let sidecar = root.join("IMG_1.txt");
+        let other = root.join("notes.txt");
+        fs::write(&photo, b"x").unwrap();
+        fs::write(&sidecar, b"desc").unwrap();
+        fs::write(&other, b"other").unwrap();
+        // Photo alone: the photo stays in the list. Its sidecar is copied
+        // or moved with it by the transfer job (copy_recursive /
+        // move_path call copy_companions / move_companions).
+        assert_eq!(manage_drop_sources(vec![photo.clone()]), vec![photo.clone()]);
+        // Photo and its own .txt: the .txt is left out, so it is not copied
+        // or moved twice.
+        assert_eq!(manage_drop_sources(vec![photo.clone(), sidecar.clone()]), vec![photo.clone()]);
+        // A .txt that is not a dropped photo's sidecar stays an ordinary file.
+        assert_eq!(manage_drop_sources(vec![photo.clone(), other.clone()]), vec![photo.clone(), other.clone()]);
+        // A sidecar dropped on its own stays too.
+        assert_eq!(manage_drop_sources(vec![sidecar.clone()]), vec![sidecar.clone()]);
+        // The transfer primitive really carries the sidecar to the destination.
+        let dst = root.join("dst").join("IMG_1.jpg");
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        assert!(ImageApp::copy_recursive(&photo, &dst));
+        assert!(dst.exists());
+        assert!(root.join("dst").join("IMG_1.txt").exists(), "the sidecar travels with the photo");
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -2380,11 +2380,14 @@ fn apply_photo_plan(params: &Json) -> Result<Json, String> {
                 param_bool(params, "protected_opt_in"),
             )?;
             crate::photo_duplicates::add_explicit_sidecar_removals(&mut plan, &group)?;
-            let explicit_sidecars: Vec<PathBuf> = params.get("sidecar_removals")
-                .and_then(|v| v.as_arr())
-                .map(|values| values.iter().filter_map(|value| value.as_str()).map(PathBuf::from).collect())
-                .unwrap_or_default();
-            plan.sidecar_removals = explicit_sidecars;
+            // An explicit list replaces the calculated one; when the caller
+            // gives none, the calculated sidecars still go with their photo.
+            if let Some(values) = params.get("sidecar_removals").and_then(|v| v.as_arr()) {
+                plan.sidecar_removals = values.iter()
+                    .filter_map(|value| value.as_str())
+                    .map(PathBuf::from)
+                    .collect();
+            }
             let cache = crate::cache_db::PhotoCache::open_default().ok();
             let report = crate::photo_duplicates::apply_duplicate_removal(&plan, &group, cache.as_ref(), true);
             let results: Vec<Json> = report.results.iter().map(|result| jobj(vec![

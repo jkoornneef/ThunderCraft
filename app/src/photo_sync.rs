@@ -256,18 +256,24 @@ pub fn plan_sync_actions(plan: &SyncPlan) -> Vec<SyncAction> {
         match decision {
             SyncDecision::Leave | SyncDecision::KeepDifferent => {}
             SyncDecision::CopyLeftToRight => {
+                let photos_equal = match (&row.left_photo, &row.right_photo) {
+                    (Some(left), Some(right)) => left.file_hash == right.file_hash,
+                    _ => false,
+                };
                 if let Some(photo) = &row.left_photo {
-                    let destination = row.right_photo.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| {
-                        plan.right_root.join(photo.path.strip_prefix(&plan.left_root).unwrap_or(Path::new(&row.relative_path)))
-                    });
-                    actions.push(SyncAction {
-                        kind: if row.right_photo.is_some() { SyncActionKind::Overwrite } else { SyncActionKind::Copy },
-                        source: Some(photo.path.clone()),
-                        destination,
-                        relative_path: row.relative_path.clone(),
-                        expected_hash: Some(photo.file_hash.clone()),
-                        destination_hash: Some(row.right_photo.as_ref().map(|p| p.file_hash.clone()).unwrap_or_default()),
-                    });
+                    if !photos_equal {
+                        let destination = row.right_photo.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| {
+                            plan.right_root.join(photo.path.strip_prefix(&plan.left_root).unwrap_or(Path::new(&row.relative_path)))
+                        });
+                        actions.push(SyncAction {
+                            kind: if row.right_photo.is_some() { SyncActionKind::Overwrite } else { SyncActionKind::Copy },
+                            source: Some(photo.path.clone()),
+                            destination,
+                            relative_path: row.relative_path.clone(),
+                            expected_hash: Some(photo.file_hash.clone()),
+                            destination_hash: Some(row.right_photo.as_ref().map(|p| p.file_hash.clone()).unwrap_or_default()),
+                        });
+                    }
                 }
                 if let Some(sidecar) = &row.left_sidecar {
                     let destination = row.right_sidecar.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| {
@@ -281,21 +287,40 @@ pub fn plan_sync_actions(plan: &SyncPlan) -> Vec<SyncAction> {
                         expected_hash: Some(sidecar.file_hash.clone()),
                         destination_hash: Some(row.right_sidecar.as_ref().map(|p| p.file_hash.clone()).unwrap_or_default()),
                     });
+                } else if photos_equal {
+                    // The right copy has a sidecar the left copy does not:
+                    // remove it so the right side matches the left.
+                    if let Some(sidecar) = &row.right_sidecar {
+                        actions.push(SyncAction {
+                            kind: SyncActionKind::QuarantineDelete,
+                            source: None,
+                            destination: sidecar.path.clone(),
+                            relative_path: format!("{}.sidecar", row.relative_path),
+                            expected_hash: Some(sidecar.file_hash.clone()),
+                            destination_hash: None,
+                        });
+                    }
                 }
             }
             SyncDecision::CopyRightToLeft => {
+                let photos_equal = match (&row.left_photo, &row.right_photo) {
+                    (Some(left), Some(right)) => left.file_hash == right.file_hash,
+                    _ => false,
+                };
                 if let Some(photo) = &row.right_photo {
-                    let destination = row.left_photo.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| {
-                        plan.left_root.join(photo.path.strip_prefix(&plan.right_root).unwrap_or(Path::new(&row.relative_path)))
-                    });
-                    actions.push(SyncAction {
-                        kind: if row.left_photo.is_some() { SyncActionKind::Overwrite } else { SyncActionKind::Copy },
-                        source: Some(photo.path.clone()),
-                        destination,
-                        relative_path: row.relative_path.clone(),
-                        expected_hash: Some(photo.file_hash.clone()),
-                        destination_hash: Some(row.left_photo.as_ref().map(|p| p.file_hash.clone()).unwrap_or_default()),
-                    });
+                    if !photos_equal {
+                        let destination = row.left_photo.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| {
+                            plan.left_root.join(photo.path.strip_prefix(&plan.right_root).unwrap_or(Path::new(&row.relative_path)))
+                        });
+                        actions.push(SyncAction {
+                            kind: if row.left_photo.is_some() { SyncActionKind::Overwrite } else { SyncActionKind::Copy },
+                            source: Some(photo.path.clone()),
+                            destination,
+                            relative_path: row.relative_path.clone(),
+                            expected_hash: Some(photo.file_hash.clone()),
+                            destination_hash: Some(row.left_photo.as_ref().map(|p| p.file_hash.clone()).unwrap_or_default()),
+                        });
+                    }
                 }
                 if let Some(sidecar) = &row.right_sidecar {
                     let destination = row.left_sidecar.as_ref().map(|p| p.path.clone()).unwrap_or_else(|| {
@@ -309,6 +334,19 @@ pub fn plan_sync_actions(plan: &SyncPlan) -> Vec<SyncAction> {
                         expected_hash: Some(sidecar.file_hash.clone()),
                         destination_hash: Some(row.left_sidecar.as_ref().map(|p| p.file_hash.clone()).unwrap_or_default()),
                     });
+                } else if photos_equal {
+                    // The left copy has a sidecar the right copy does not:
+                    // remove it so the left side matches the right.
+                    if let Some(sidecar) = &row.left_sidecar {
+                        actions.push(SyncAction {
+                            kind: SyncActionKind::QuarantineDelete,
+                            source: None,
+                            destination: sidecar.path.clone(),
+                            relative_path: format!("{}.sidecar", row.relative_path),
+                            expected_hash: Some(sidecar.file_hash.clone()),
+                            destination_hash: None,
+                        });
+                    }
                 }
             }
             SyncDecision::DeleteLeft => {
