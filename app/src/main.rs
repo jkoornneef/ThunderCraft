@@ -10396,6 +10396,13 @@ impl ImageApp {
                 // edge, so the thumb view showed no status line.
                 let status_reserve = 36.0;
                 let basket_h = (ui.available_height() - status_reserve).max(68.0);
+                // The visible basket strip area. Do not use ui.clip_rect()
+                // inside the scroll area: it can be the whole window, which
+                // made the blank-strip click catcher cover every menu.
+                let strip_rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    Vec2::new(ui.available_width(), basket_h),
+                );
                 egui::ScrollArea::horizontal().id_source("basket_scroll").max_height(basket_h).drag_to_scroll(false).show(ui, |ui| {
                     // Fixed strip height in every state, at the
                     // pictured pane height (thumbnails at the top
@@ -10408,7 +10415,6 @@ impl ImageApp {
                     // Blank strip space behind the pictures: a click
                     // clears the basket pick and a drag draws a
                     // selection box (marquee) over the pictures.
-                    let strip_rect = ui.clip_rect();
                     let bg_resp = ui.interact(strip_rect, ui.id().with("basket_strip_bg"), egui::Sense::click_and_drag());
                     let mut item_rects: Vec<(usize, egui::Rect)> = Vec::new();
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
