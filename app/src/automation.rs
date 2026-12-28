@@ -15,7 +15,7 @@
 //! goes to stderr so stdout stays a clean protocol channel.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -25,6 +25,13 @@ use std::{
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static PHOTO_PLAN_REGISTRY: std::sync::OnceLock<Mutex<HashMap<String, Json>>> =
+    std::sync::OnceLock::new();
+
+fn photo_plan_registry() -> &'static Mutex<HashMap<String, Json>> {
+    PHOTO_PLAN_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 pub const HELP_TEXT: &str = "\
 ThunderCraft — photo viewer and manager
@@ -130,6 +137,14 @@ Search filters (shared by the window's Search box, `list`,
   move <files...> --to DIR [--overwrite]     Move files into a folder.
   duplicate <files...> [--out-dir DIR]       Make “…_copy” duplicates.
   delete <files...> --yes                    Delete files (refuses without --yes).
+  sync-photos --left DIR --right DIR [--mode review|mirror] [--dry-run] [--json]
+              Preview photo sync. Review mode is read-only; mirror mode
+              prepares a destructive plan but still requires --yes to apply.
+  find-duplicates --folder DIR [--recursive] [--json]
+              Find exact-byte duplicate photos. Backup copies and protected
+              folders are not removal candidates.
+  apply-photo-plan --plan-id ID [--yes] [--json]
+              Apply a previously reviewed plan. Requires --yes.
   run <file> --cmd rotate --params '{\"degrees\":90}' [--cmd flip …] --out FILE
               Apply a chain of transforms to one file, writing --out.
   batch --actions actions.json --in DIR --out DIR
@@ -1925,6 +1940,469 @@ fn copy_move_duplicate(tool: &str, params: &Json, mode: &str) -> Result<Json, St
     Ok(op_result(tool, items, dry_run, vec![]))
 }
 
+fn param_plan_id(params: &Json) -> Option<String> {
+    param_str(params, "plan_id").map(|value| value.to_string())
+}
+
+fn stable_photo_plan_id(kind: &str, left: &str, right: &str, rows: usize) -> String {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let seed = format!("{kind}|{left}|{right}|{rows}|{nonce}");
+    let mut hash = 2166136261u32;
+    for byte in seed.as_bytes() {
+        hash ^= *byte as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    format!("{kind}-{hash:08x}")
+}
+
+fn sync_action_json(action: &crate::photo_sync::SyncAction) -> Json {
+        jobj(vec![
+            ("kind", jstr(match action.kind {
+                crate::photo_sync::SyncActionKind::Copy => "copy",
+                crate::photo_sync::SyncActionKind::Overwrite => "overwrite",
+                crate::photo_sync::SyncActionKind::QuarantineDelete => "quarantine-delete",
+            })),
+            ("source", action.source.as_ref().map(|p| jstr(p.display().to_string())).unwrap_or(Json::Null)),
+            ("destination", jstr(action.destination.display().to_string())),
+            ("relative_path", jstr(action.relative_path.clone())),
+            ("expected_hash", action.expected_hash.as_ref().map(|v| jstr(v.clone())).unwrap_or(Json::Null)),
+            ("destination_hash", action.destination_hash.as_ref().map(|v| jstr(v.clone())).unwrap_or(Json::Null)),
+        ])
+    }
+
+fn sync_item_json(item: &Option<crate::photo_library::ScanItem>) -> Json {
+        match item {
+            Some(item) => jobj(vec![
+                ("path", jstr(item.path.display().to_string())), ("size", jnum(item.file_size as f64)),
+                ("modified_nanos", jnum(item.modified_nanos as f64)), ("hash", jstr(item.file_hash.clone())),
+            ]),
+            None => Json::Null,
+        }
+}
+
+fn sync_photos(params: &Json) -> Result<Json, String> {
+    let left = param_str(params, "left").or_else(|| param_str(params, "left_folder"))
+        .ok_or("sync_photos needs \"left\"")?;
+    let right = param_str(params, "right").or_else(|| param_str(params, "right_folder"))
+        .ok_or("sync_photos needs \"right\"")?;
+    let left = PathBuf::from(left);
+    let right = PathBuf::from(right);
+    if left == right {
+        return Err("sync roots must be different".to_string());
+    }
+    let cache = crate::cache_db::PhotoCache::open_default().ok();
+    let left_scope = crate::photo_library::ScanScope::new(vec![left.clone()], Vec::new())?;
+    let right_scope = crate::photo_library::ScanScope::new(vec![right.clone()], Vec::new())?;
+    let left_scan = crate::photo_library::scan_roots(&left_scope, cache.as_ref())?;
+    let right_scan = crate::photo_library::scan_roots(&right_scope, cache.as_ref())?;
+    if let Some(cache) = &cache {
+        let scope_key = format!("sync:{}|{}", left.display(), right.display());
+        if let Ok(snapshot) = cache.create_library_snapshot(&scope_key) {
+            let observations: Vec<crate::cache_db::LibraryObservation> = left_scan.items.iter()
+                .chain(right_scan.items.iter())
+                .map(|item| item.observation(snapshot))
+                .collect();
+            let _ = cache.save_library_observations(snapshot, &observations);
+        }
+    }
+    let mode = if param_str(params, "mode").unwrap_or("review").eq_ignore_ascii_case("mirror") {
+        crate::photo_sync::SyncMode::Mirror
+    } else {
+        crate::photo_sync::SyncMode::Review
+    };
+    let plan = crate::photo_sync::build_sync_plan(&left, &right, &left_scan, &right_scan, mode)?;
+    let actions = crate::photo_sync::plan_sync_actions(&plan);
+    let plan_id = stable_photo_plan_id("sync", &left.display().to_string(), &right.display().to_string(), plan.rows.len());
+
+    let mut row_items = Vec::new();
+    let mut action_items = Vec::new();
+    for row in &plan.rows {
+        let display_path = row.left_photo.as_ref().and_then(|item| item.path.strip_prefix(&left).ok())
+            .or_else(|| row.right_photo.as_ref().and_then(|item| item.path.strip_prefix(&right).ok()))
+            .or_else(|| row.left_sidecar.as_ref().and_then(|item| item.path.strip_prefix(&left).ok()))
+            .or_else(|| row.right_sidecar.as_ref().and_then(|item| item.path.strip_prefix(&right).ok()))
+            .map(|p| p.display().to_string()).unwrap_or_else(|| row.relative_path.clone());
+        let mut options = Vec::new();
+        for (name, decision) in [("left", crate::photo_sync::direction_for(row, crate::photo_sync::SyncSide::Left)),
+            ("right", crate::photo_sync::direction_for(row, crate::photo_sync::SyncSide::Right))] {
+            if let Some(decision) = decision {
+                let mut single = crate::photo_sync::SyncPlan {
+                    left_root: plan.left_root.clone(), right_root: plan.right_root.clone(), mode: plan.mode,
+                    rows: vec![row.clone()], decisions: BTreeMap::new(),
+                };
+                single.decisions.insert(row.relative_path.clone(), decision);
+                let actions = crate::photo_sync::plan_sync_actions(&single);
+                options.push((name, Json::Arr(actions.iter().map(sync_action_json).collect())));
+            }
+        }
+        row_items.push(jobj(vec![
+            ("relative_path", jstr(row.relative_path.clone())),
+            ("display_path", jstr(display_path)),
+            ("status", jstr(format!("{:?}", row.status))),
+            ("missing_evidence", jstr(format!("{:?}", row.missing_evidence))),
+            ("left_photo", sync_item_json(&row.left_photo)), ("right_photo", sync_item_json(&row.right_photo)),
+            ("left_sidecar", sync_item_json(&row.left_sidecar)), ("right_sidecar", sync_item_json(&row.right_sidecar)),
+            ("options", jobj(options)),
+        ]));
+    }
+    for (action_index, action) in actions.iter().enumerate() {
+        action_items.push(jobj(vec![
+            ("action_id", jstr(format!("{action_index}"))),
+            ("kind", jstr(match action.kind {
+                crate::photo_sync::SyncActionKind::Copy => "copy",
+                crate::photo_sync::SyncActionKind::Overwrite => "overwrite",
+                crate::photo_sync::SyncActionKind::QuarantineDelete => "quarantine-delete",
+            })),
+            ("source", action.source.as_ref().map(|path| jstr(path.display().to_string())).unwrap_or(Json::Null)),
+            ("destination", jstr(action.destination.display().to_string())),
+            ("relative_path", jstr(action.relative_path.clone())),
+            ("expected_hash", action.expected_hash.as_ref().map(|hash| jstr(hash.clone())).unwrap_or(Json::Null)),
+            ("destination_hash", action.destination_hash.as_ref().map(|hash| jstr(hash.clone())).unwrap_or(Json::Null)),
+        ]));
+    }
+
+    let registry_entry = jobj(vec![
+        ("kind", jstr("sync")),
+        ("plan_id", jstr(plan_id.clone())),
+        ("mode", jstr(if mode == crate::photo_sync::SyncMode::Mirror { "mirror" } else { "review" })),
+        ("left", jstr(left.display().to_string())),
+        ("right", jstr(right.display().to_string())),
+        ("actions", Json::Arr(action_items.clone())),
+        ("rows", Json::Arr(row_items.clone())),
+    ]);
+    if let Ok(mut registry) = photo_plan_registry().lock() {
+        registry.insert(plan_id.clone(), registry_entry.clone());
+    }
+    if let Some(cache) = &cache {
+        let payload = registry_entry.to_compact();
+        let _ = cache.save_library_plan(
+            &plan_id,
+            "sync",
+            &format!("sync:{}|{}", left.display(), right.display()),
+            &payload,
+        );
+    }
+
+    Ok(jobj(vec![
+        ("tool", jstr("thundercraft_sync_photos")),
+        ("plan_id", jstr(plan_id)),
+        ("mode", jstr(if mode == crate::photo_sync::SyncMode::Mirror { "mirror" } else { "review" })),
+        ("left", jstr(left.display().to_string())),
+        ("right", jstr(right.display().to_string())),
+        ("count", jnum(plan.rows.len() as f64)),
+        ("scanned", jnum((left_scan.items.len() + right_scan.items.len()) as f64)),
+        ("actions_count", jnum(actions.len() as f64)),
+        ("rows", Json::Arr(row_items)),
+        ("actions", Json::Arr(action_items)),
+        ("issues", Json::Arr(left_scan.issues.iter().chain(right_scan.issues.iter())
+            .map(|issue| jstr(format!("{}: {}", issue.path.display(), issue.message))).collect())),
+    ]))
+}
+
+fn find_duplicates(params: &Json) -> Result<Json, String> {
+    let folder = param_str(params, "folder").or_else(|| param_str(params, "path"))
+        .ok_or("find_duplicates needs \"folder\"")?;
+    let root = PathBuf::from(folder);
+    let protected = param_str(params, "protected_folder").map(PathBuf::from).into_iter().collect();
+    let scope = crate::photo_library::ScanScope::new(vec![root.clone()], protected)?;
+    let cache = crate::cache_db::PhotoCache::open_default().ok();
+    let scan = crate::photo_library::scan_roots_for_duplicates(&scope, cache.as_ref())?;
+    if let Some(cache) = &cache {
+        let scope_key = format!("duplicates:{}", root.display());
+        if let Ok(snapshot) = cache.create_library_snapshot(&scope_key) {
+            let observations: Vec<crate::cache_db::LibraryObservation> = scan.items.iter()
+                .map(|item| item.observation(snapshot))
+                .collect();
+            let _ = cache.save_library_observations(snapshot, &observations);
+        }
+    }
+
+    let roots = if let Some(cache) = &cache {
+        cache.library_roots().unwrap_or_default()
+    } else { Vec::new() };
+    let links = if let Some(cache) = &cache {
+        cache.backup_links().unwrap_or_default()
+    } else { Vec::new() };
+    let protected_folders = if let Some(cache) = &cache {
+        cache.protected_library_folders().unwrap_or_default()
+    } else { Vec::new() };
+    let groups = crate::photo_duplicates::find_exact_duplicates(
+        &scan,
+        &roots,
+        &links,
+        &protected_folders,
+    );
+    let coverage_items = crate::photo_duplicates::find_backup_coverage(&scan, &roots, &links)
+        .iter()
+        .take(500)
+        .map(|coverage| jobj(vec![
+            ("source", jstr(coverage.source.display().to_string())),
+            ("counterpart", coverage.counterpart.as_ref()
+                .map(|path| jstr(path.display().to_string()))
+                .unwrap_or(Json::Null)),
+            ("status", jstr(format!("{:?}", coverage.status))),
+        ]))
+        .collect::<Vec<_>>();
+    let plan_id = stable_photo_plan_id("duplicates", &root.display().to_string(), "", groups.len());
+
+    let mut group_items = Vec::new();
+    for group in &groups {
+        let members = group.members.iter().map(|member| jobj(vec![
+            ("path", jstr(member.path.display().to_string())),
+            ("policy", jstr(format!("{:?}", member.policy))),
+            ("sidecar", member.sidecar.as_ref()
+                .map(|sidecar| jstr(sidecar.path.display().to_string()))
+                .unwrap_or(Json::Null)),
+        ])).collect();
+        group_items.push(jobj(vec![
+            ("file_hash", jstr(group.file_hash.clone())),
+            ("members", Json::Arr(members)),
+        ]));
+    }
+    let registry_entry = jobj(vec![
+        ("kind", jstr("duplicates")),
+        ("plan_id", jstr(plan_id.clone())),
+        ("folder", jstr(root.display().to_string())),
+        ("groups", Json::Arr(group_items.clone())),
+    ]);
+    if let Ok(mut registry) = photo_plan_registry().lock() {
+        registry.insert(plan_id.clone(), registry_entry.clone());
+    }
+    if let Some(cache) = &cache {
+        let payload = registry_entry.to_compact();
+        let _ = cache.save_library_plan(
+            &plan_id,
+            "duplicates",
+            &format!("duplicates:{}", root.display()),
+            &payload,
+        );
+    }
+    Ok(jobj(vec![
+        ("tool", jstr("thundercraft_find_duplicates")),
+        ("plan_id", jstr(plan_id)),
+        ("folder", jstr(root.display().to_string())),
+        ("count", jnum(groups.len() as f64)),
+        ("groups", Json::Arr(group_items)),
+        ("backup_coverage", Json::Arr(coverage_items)),
+        ("issues", Json::Arr(scan.issues.iter()
+            .map(|issue| jstr(format!("{}: {}", issue.path.display(), issue.message))).collect())),
+    ]))
+}
+
+fn apply_photo_plan(params: &Json) -> Result<Json, String> {
+    let plan_id = param_plan_id(params).ok_or("apply_photo_plan needs \"plan_id\"")?;
+    let confirmed = param_bool(params, "confirm") || param_bool(params, "yes");
+    if !confirmed {
+        return Err("refusing to apply a photo plan without confirmation: pass \"confirm\": true".to_string());
+    }
+    let registry_entry = if let Some(entry) = photo_plan_registry().lock()
+        .ok()
+        .and_then(|registry| registry.get(&plan_id).cloned())
+    {
+        entry
+    } else if let Some(cache) = crate::cache_db::PhotoCache::open_default().ok() {
+        cache.load_library_plan(&plan_id)?
+            .and_then(|(_, _, payload)| parse_json(&payload).ok())
+            .ok_or_else(|| format!("photo plan is unknown or stale: {plan_id}"))?
+    } else {
+        return Err(format!("photo plan is unknown or stale: {plan_id}"));
+    };
+    let kind = registry_entry.get("kind").and_then(|value| value.as_str()).unwrap_or("");
+    match kind {
+        "sync" => {
+            let action_values = registry_entry.get("actions").and_then(|value| value.as_arr())
+                .ok_or("sync plan has no actions")?;
+            let explicit = params.get("decisions").and_then(|v| match v { Json::Obj(pairs) => Some(pairs), _ => None });
+            let mut selected_actions = Vec::new();
+            if let Some(decisions) = explicit {
+                let rows = registry_entry.get("rows").and_then(|v| v.as_arr()).ok_or("plan has no review rows")?;
+                for (key, value) in decisions {
+                    let direction = value.as_str().unwrap_or("");
+                    if direction == "keep" || direction == "clear" { continue; }
+                    let row = rows.iter().find(|r| r.get("relative_path").and_then(|v| v.as_str()) == Some(key.as_str()))
+                        .ok_or_else(|| format!("unknown decision row: {key}"))?;
+                    let options = row.get("options").ok_or("row has no action options")?;
+                    let values = options.get(direction).and_then(|v| v.as_arr()).ok_or_else(|| format!("unknown direction: {direction}"))?;
+                    selected_actions.extend(values.iter().cloned());
+                }
+            }
+            let action_values = if explicit.is_some() { &selected_actions } else { action_values };
+            let mut actions = Vec::new();
+            for value in action_values {
+                let action_id = value.get("action_id").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(action_ids) = params.get("action_ids").and_then(|v| v.as_arr()) {
+                    let selected: HashSet<String> = action_ids.iter().filter_map(|v| v.as_str()).map(|v| v.to_string()).collect();
+                    if !selected.is_empty() && !selected.contains(action_id) {
+                        continue;
+                    }
+                }
+                let kind = match value.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+                    "copy" => crate::photo_sync::SyncActionKind::Copy,
+                    "overwrite" => crate::photo_sync::SyncActionKind::Overwrite,
+                    "quarantine-delete" => crate::photo_sync::SyncActionKind::QuarantineDelete,
+                    other => return Err(format!("unknown sync action kind: {other}")),
+                };
+                let source = value.get("source").and_then(|v| v.as_str()).map(PathBuf::from);
+                let destination = value.get("destination").and_then(|v| v.as_str())
+                    .map(PathBuf::from)
+                    .ok_or("sync action needs a destination")?;
+                let relative_path = value.get("relative_path").and_then(|v| v.as_str())
+                    .unwrap_or("").to_string();
+                let expected_hash = value.get("expected_hash").and_then(|v| v.as_str()).map(|v| v.to_string());
+                let destination_hash = value.get("destination_hash").and_then(|v| v.as_str()).map(|v| v.to_string());
+                actions.push(crate::photo_sync::SyncAction {
+                    kind,
+                    source,
+                    destination,
+                    relative_path,
+                    expected_hash,
+                    destination_hash,
+                });
+            }
+            let left = registry_entry.get("left").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let right = registry_entry.get("right").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let mode = if registry_entry.get("mode").and_then(|v| v.as_str()) == Some("mirror") {
+                crate::photo_sync::SyncMode::Mirror
+            } else {
+                crate::photo_sync::SyncMode::Review
+            };
+            let plan = crate::photo_sync::SyncPlan {
+                left_root: PathBuf::from(left),
+                right_root: PathBuf::from(right),
+                mode,
+                rows: Vec::new(),
+                decisions: BTreeMap::new(),
+            };
+            let cache = crate::cache_db::PhotoCache::open_default().ok();
+            let report = crate::photo_safety::apply_sync_plan(&plan, &actions, cache.as_ref(), true);
+            let results: Vec<Json> = report.results.iter().map(|result| {
+                let relative_path = actions.get(result.action_index)
+                    .map(|action| action.relative_path.clone())
+                    .unwrap_or_default();
+                jobj(vec![
+                    ("relative_path", jstr(relative_path)),
+                    ("status", jstr(result.status.clone())),
+                    ("message", jstr(result.message.clone())),
+                ])
+            }).collect();
+            Ok(jobj(vec![
+                ("tool", jstr("thundercraft_apply_photo_plan")),
+                ("plan_id", jstr(plan_id)),
+                ("completed", jnum(report.completed as f64)),
+                ("failed", jnum(report.failed as f64)),
+                ("skipped", jnum(report.skipped as f64)),
+                ("results", Json::Arr(results)),
+            ]))
+        }
+        "duplicates" => {
+            let keeper = param_str(params, "keeper")
+                .ok_or("duplicate plan apply needs \"keeper\"")?;
+            let mut removals: Vec<PathBuf> = Vec::new();
+            if let Some(array) = params.get("removals").and_then(|v| v.as_arr()) {
+                removals.extend(array.iter().filter_map(|v| v.as_str()).map(PathBuf::from));
+            }
+            if let Some(singular) = param_str(params, "removal") {
+                removals.push(PathBuf::from(singular));
+            }
+            if let Some(action_ids) = params.get("action_ids").and_then(|v| v.as_arr()) {
+                removals.extend(action_ids.iter().filter_map(|v| v.as_str()).map(PathBuf::from));
+            }
+            if removals.is_empty() {
+                return Err("duplicate plan apply needs explicit removal paths".to_string());
+            }
+            removals.sort();
+            removals.dedup();
+
+            let wanted_hash = param_str(params, "file_hash");
+            let groups = registry_entry.get("groups").and_then(|v| v.as_arr())
+                .ok_or("duplicate plan has no groups")?;
+            let mut selected_group: Option<crate::photo_duplicates::DuplicateGroup> = None;
+            for group_value in groups {
+                let file_hash = group_value.get("file_hash").and_then(|v| v.as_str()).unwrap_or("");
+                if wanted_hash.is_some() && wanted_hash != Some(file_hash) {
+                    continue;
+                }
+                let mut members = Vec::new();
+                if let Some(member_values) = group_value.get("members").and_then(|v| v.as_arr()) {
+                    for member_value in member_values {
+                        let path = member_value.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        if path.is_empty() { continue; }
+                        let path = PathBuf::from(path);
+                        let policy = match member_value.get("policy").and_then(|v| v.as_str()).unwrap_or("Eligible") {
+                            "ProtectedBackup" => crate::photo_duplicates::DuplicatePolicy::ProtectedBackup,
+                            "ProtectedFolder" => crate::photo_duplicates::DuplicatePolicy::ProtectedFolder,
+                            "ProtectedBoth" => crate::photo_duplicates::DuplicatePolicy::ProtectedBoth,
+                            _ => crate::photo_duplicates::DuplicatePolicy::Eligible,
+                        };
+                        let sidecar = member_value.get("sidecar").and_then(|v| v.as_str()).map(PathBuf::from)
+                            .map(|sidecar_path| crate::photo_library::ScanItem {
+                                path: sidecar_path.clone(),
+                                root_path: path.parent().unwrap_or(Path::new("")).to_path_buf(),
+                                root_key: crate::cache_db::norm_key(&path.display().to_string()),
+                                relative_path: sidecar_path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                                kind: crate::photo_library::ScanItemKind::Sidecar,
+                                file_hash: String::new(),
+                                file_size: 0,
+                                modified_nanos: 0,
+                            });
+                        let fingerprint = crate::photo_library::fingerprint_file(
+                            &path,
+                            crate::photo_library::ScanItemKind::Photo,
+                            None,
+                        );
+                        members.push(crate::photo_duplicates::DuplicateMember {
+                            path: path.clone(),
+                            root_key: crate::cache_db::norm_key(&path.display().to_string()),
+                            relative_path: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                            file_hash: file_hash.to_string(),
+                            file_size: fingerprint.as_ref().map(|value| value.file_size).unwrap_or(0),
+                            modified_nanos: fingerprint.as_ref().map(|value| value.modified_nanos).unwrap_or(0),
+                            sidecar,
+                            policy,
+                        });
+                    }
+                }
+                if !members.is_empty() {
+                    selected_group = Some(crate::photo_duplicates::DuplicateGroup {
+                        file_hash: file_hash.to_string(),
+                        members,
+                    });
+                    break;
+                }
+            }
+            let group = selected_group.ok_or("duplicate plan has no matching file hash group")?;
+            let mut plan = crate::photo_duplicates::plan_duplicate_removal(
+                &group,
+                &PathBuf::from(keeper),
+                &removals,
+                param_bool(params, "protected_opt_in"),
+            )?;
+            crate::photo_duplicates::add_explicit_sidecar_removals(&mut plan, &group)?;
+            let explicit_sidecars: Vec<PathBuf> = params.get("sidecar_removals")
+                .and_then(|v| v.as_arr())
+                .map(|values| values.iter().filter_map(|value| value.as_str()).map(PathBuf::from).collect())
+                .unwrap_or_default();
+            plan.sidecar_removals = explicit_sidecars;
+            let cache = crate::cache_db::PhotoCache::open_default().ok();
+            let report = crate::photo_duplicates::apply_duplicate_removal(&plan, &group, cache.as_ref(), true);
+            let results: Vec<Json> = report.results.iter().map(|result| jobj(vec![
+                ("destination", jstr(result.destination.display().to_string())),
+                ("status", jstr(result.status.clone())),
+                ("message", jstr(result.message.clone())),
+            ])).collect();
+            Ok(jobj(vec![
+                ("tool", jstr("thundercraft_apply_photo_plan")),
+                ("plan_id", jstr(plan_id)),
+                ("completed", jnum(report.completed as f64)),
+                ("failed", jnum(report.failed as f64)),
+                ("skipped", jnum(report.skipped as f64)),
+                ("results", Json::Arr(results)),
+            ]))
+        }
+        other => Err(format!("unknown photo plan kind: {other}")),
+    }
+}
+
 fn delete_images(params: &Json) -> Result<Json, String> {
     let raw = paths_from(params);
     if raw.is_empty() { return Err("delete needs at least one path".to_string()); }
@@ -1972,6 +2450,9 @@ fn normalize_tool_name(name: &str) -> String {
         "move" => "thundercraft_move_images".to_string(),
         "duplicate" => "thundercraft_duplicate_images".to_string(),
         "delete" => "thundercraft_delete_images".to_string(),
+        "sync" | "sync_photos" => "thundercraft_sync_photos".to_string(),
+        "duplicates" | "find_duplicates" => "thundercraft_find_duplicates".to_string(),
+        "apply-photo-plan" | "apply_photo_plan" => "thundercraft_apply_photo_plan".to_string(),
         "batch" | "batch_actions" => "thundercraft_batch_actions".to_string(),
         "status" | "server_info" => "thundercraft_server_info".to_string(),
         other => format!("thundercraft_{other}"),
@@ -2026,6 +2507,9 @@ pub fn execute_tool(name: &str, params: &Json) -> Result<Json, String> {
         "thundercraft_move_images" => copy_move_duplicate(&tool, params, "move"),
         "thundercraft_duplicate_images" => copy_move_duplicate(&tool, params, "duplicate"),
         "thundercraft_delete_images" => delete_images(params),
+        "thundercraft_sync_photos" => sync_photos(params),
+        "thundercraft_find_duplicates" => find_duplicates(params),
+        "thundercraft_apply_photo_plan" => apply_photo_plan(params),
         "thundercraft_batch_actions" => batch_actions(params),
         "thundercraft_server_info" => Ok(server_info()),
         other => Err(format!("unknown tool '{other}'")),
@@ -2396,6 +2880,37 @@ pub fn tool_defs() -> Vec<Json> {
             ("confirm", p_bool("Must be true, or the tool refuses")),
             ("dry_run", p_bool("Only report what would be deleted (default false)")),
         ], &["confirm"]), false, true));
+    defs.push(tool("thundercraft_sync_photos",
+        "Create a read-only photo sync review between two folders. Default mode is review, which never mutates files. Mode \"mirror\" proposes making the right root match the left root, but apply_photo_plan still requires confirmation.",
+        schema(vec![
+            ("left", p_str("Left/source folder")),
+            ("left_folder", p_str("Left/source folder")),
+            ("right", p_str("Right/destination folder")),
+            ("right_folder", p_str("Right/destination folder")),
+            ("mode", p_enum(&["review", "mirror"], "Review or mirror preview")),
+        ], &[]), true, false));
+    defs.push(tool("thundercraft_find_duplicates",
+        "Find exact-byte SHA-256 duplicate photos in a folder recursively. Backup counterparts and explicitly protected folders are marked and excluded from removal suggestions.",
+        schema(vec![
+            ("folder", p_str("Folder to scan")),
+            ("path", p_str("Folder to scan")),
+            ("recursive", p_bool("Include subfolders")),
+            ("protected_folder", p_str("One explicit protected folder")),
+        ], &["folder"]), true, false));
+    defs.push(tool("thundercraft_apply_photo_plan",
+        "Apply a previously reviewed sync or duplicate plan. Requires confirm:true and an existing plan_id. Destructive sync actions are quarantined rather than permanently deleted.",
+        schema(vec![
+            ("plan_id", p_str("Plan ID returned by sync_photos or find_duplicates")),
+            ("confirm", p_bool("Must be true")),
+            ("yes", p_bool("Alias for confirm")),
+            ("action_ids", jobj(vec![("type", jstr("array")), ("items", jstr("string")), ("description", jstr("Explicit action IDs to apply"))])),
+            ("keeper", p_str("Duplicate keeper path")),
+            ("removal", p_str("One duplicate removal path")),
+            ("removals", jobj(vec![("type", jstr("array")), ("items", jstr("string")), ("description", jstr("Explicit duplicate removal paths"))])),
+            ("file_hash", p_str("Duplicate SHA-256 group for the removal")),
+            ("protected_opt_in", p_bool("Explicitly allow protected duplicate removals")),
+            ("sidecar_removals", jobj(vec![("type", jstr("array")), ("items", jstr("string")), ("description", jstr("Explicit same-stem sidecars to quarantine"))])),
+        ], &["plan_id", "confirm"]), false, true));
     defs.push(tool("thundercraft_batch_actions",
         "Apply a list of actions to every image in a folder, writing results to out_dir (originals kept). Each action is {\"cmd\": \"rotate\", \"params\": {…}} or the flat {\"cmd\": \"rotate\", \"degrees\": 90} form; cmd may be a short name like \"rotate\" or a full tool name. The shared search filters (query, dates, sizes, people, …) may be given too: only matching images in the folder are processed.",
         schema({
@@ -2927,6 +3442,11 @@ fn params_from_flags(cli: &CliArgs, skip: &[&str]) -> Json {
         match key.as_str() {
             "out-dir" => put(&mut obj, "out_dir", jstr(value.clone())),
             "to" => put(&mut obj, "to", jstr(value.clone())),
+            "left" => put(&mut obj, "left", jstr(value.clone())),
+            "left-folder" => put(&mut obj, "left_folder", jstr(value.clone())),
+            "right" => put(&mut obj, "right", jstr(value.clone())),
+            "right-folder" => put(&mut obj, "right_folder", jstr(value.clone())),
+            "plan-id" => put(&mut obj, "plan_id", jstr(value.clone())),
             "in" => put(&mut obj, "folder", jstr(value.clone())),
             "degrees" | "angle" => put(&mut obj, "degrees", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
             "line-angle" | "line_angle" => put(&mut obj, "line_angle", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
@@ -2938,7 +3458,7 @@ fn params_from_flags(cli: &CliArgs, skip: &[&str]) -> Json {
             "max-passes" => put(&mut obj, "max_passes", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
             "quality" => put(&mut obj, "quality", value.parse::<f64>().map(jnum).unwrap_or_else(|_| jstr(value.clone()))),
             "width" | "height" | "percent" | "start" | "x" | "y"
-            | "left" | "top" | "right" | "bottom"
+            | "top" | "bottom"
             // Search/list numeric flags (dates, sizes and places
             // stay strings — the shared filter parses those, so
             // "2020-06-15", "1MB" and "10km" all work as typed).
@@ -3221,6 +3741,7 @@ pub fn cli_entry(args: &[String]) -> Option<i32> {
     const SUBCOMMANDS: &[&str] = &[
         "list", "search", "info", "rotate", "flip", "mirror", "resize", "smart-resize", "smart-shrink", "convert", "crop", "straighten", "rename",
         "copy", "move", "duplicate", "delete", "batch", "run", "tools", "status",
+        "sync-photos", "sync", "find-duplicates", "duplicates", "apply-photo-plan",
         "mcp", "help", "version",
     ];
     let (rest, is_cli): (Vec<String>, bool) = if prog_is_cli {
@@ -3295,6 +3816,15 @@ fn run_cli(args: &[String]) -> i32 {
         "move" => run_one_tool_cli(&cli, "thundercraft_move_images"),
         "duplicate" => run_one_tool_cli(&cli, "thundercraft_duplicate_images"),
         "delete" => run_one_tool_cli(&cli, "thundercraft_delete_images"),
+        "sync-photos" | "sync" => run_one_tool_cli(&cli, "thundercraft_sync_photos"),
+        "find-duplicates" | "duplicates" => run_one_tool_cli(&cli, "thundercraft_find_duplicates"),
+        "apply-photo-plan" => {
+            if !cli.has("yes") && !cli.has("confirm") {
+                cli_error("apply-photo-plan requires --yes")
+            } else {
+                run_one_tool_cli(&cli, "thundercraft_apply_photo_plan")
+            }
+        }
         other => cli_error(&format!("unknown command '{other}' (try: thundercraft --cli help)")),
     }
 }
@@ -3987,6 +4517,68 @@ mod tests {
         assert_eq!(cli.flag("cmd#1"), Some("convert"));
         assert_eq!(cli.flag("params#1"), Some("{\"format\":\"jpg\"}"));
         assert_eq!(cli.flag("__cmd_count"), Some("2"));
+    }
+
+    #[test]
+    fn sync_duplicate_and_apply_tools_are_exposed_and_confirmed() {
+        let names: Vec<String> = tool_defs().iter()
+            .filter_map(|tool| tool.get("name").and_then(|value| value.as_str()).map(|value| value.to_string()))
+            .collect();
+        assert!(names.iter().any(|name| name == "thundercraft_sync_photos"));
+        assert!(names.iter().any(|name| name == "thundercraft_find_duplicates"));
+        assert!(names.iter().any(|name| name == "thundercraft_apply_photo_plan"));
+
+        let dir = temp_dir("apply-plan");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(left.join("a.jpg"), b"same").unwrap();
+        let planned = execute_tool("thundercraft_sync_photos", &jobj(vec![
+            ("left", jstr(left.display().to_string())),
+            ("right", jstr(right.display().to_string())),
+            ("mode", jstr("review")),
+        ])).unwrap();
+        let plan_id = planned.get("plan_id").and_then(|value| value.as_str()).unwrap();
+        assert!(execute_tool("thundercraft_apply_photo_plan", &jobj(vec![
+            ("plan_id", jstr(plan_id.to_string())),
+        ])).is_err());
+        let applied = execute_tool("thundercraft_apply_photo_plan", &jobj(vec![
+            ("plan_id", jstr(plan_id.to_string())),
+            ("confirm", Json::Bool(true)),
+        ])).unwrap();
+        assert_eq!(applied.get("completed").and_then(|value| value.as_f64()), Some(0.0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconciliation_stages_explicit_direction_and_keeps_other_files() {
+        let dir = temp_dir("reconcile");
+        let left = dir.join("left");
+        let right = dir.join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(left.join("A.jpg"), b"left").unwrap();
+        fs::write(right.join("B.jpg"), b"right").unwrap();
+        let result = execute_tool("sync_photos", &jobj(vec![
+            ("left", jstr(left.display().to_string())), ("right", jstr(right.display().to_string())),
+        ])).unwrap();
+        let plan_id = result.get("plan_id").and_then(|v| v.as_str()).unwrap();
+        let rows = result.get("rows").and_then(|v| v.as_arr()).unwrap();
+        assert_eq!(rows.len(), 2);
+        let a = rows.iter().find(|r| r.get("relative_path").and_then(|v| v.as_str()) == Some("a.jpg")).unwrap();
+        assert_eq!(a.get("display_path").and_then(|v| v.as_str()), Some("A.jpg"));
+        let actions = a.get("options").and_then(|v| v.get("right")).and_then(|v| v.as_arr()).unwrap();
+        let destination = right.join("A.jpg").display().to_string();
+        assert_eq!(actions[0].get("destination").and_then(|v| v.as_str()), Some(destination.as_str()));
+        let applied = execute_tool("apply_photo_plan", &jobj(vec![
+            ("plan_id", jstr(plan_id)), ("confirm", Json::Bool(true)),
+            ("decisions", jobj(vec![("a.jpg", jstr("right"))])),
+        ])).unwrap();
+        assert_eq!(applied.get("completed").and_then(|v| v.as_f64()), Some(1.0));
+        assert!(right.join("A.jpg").exists());
+        assert!(!left.join("B.jpg").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

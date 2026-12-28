@@ -42,7 +42,7 @@
 //! file that a later portable build will use). "Compact" is
 //! SQLite's VACUUM.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -377,6 +377,41 @@ pub struct BranchNode {
     pub children: Vec<BranchNode>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LibraryRoot {
+    pub root_path: String,
+    pub root_key: String,
+    pub volume_identity: String,
+    pub role: String,
+    pub updated_secs: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackupLink {
+    pub first_root_key: String,
+    pub second_root_key: String,
+    pub relationship: String,
+    pub updated_secs: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LibrarySnapshot {
+    pub id: i64,
+    pub scope_key: String,
+    pub completed_secs: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LibraryObservation {
+    pub snapshot_id: i64,
+    pub root_key: String,
+    pub relative_path: String,
+    pub kind: String,
+    pub file_hash: String,
+    pub file_size: i64,
+    pub modified_nanos: i64,
+}
+
 /// Build the maintenance tree from per-folder direct counts:
 /// every ancestor folder appears (even with no direct photos), and
 /// totals count all descendants.
@@ -457,6 +492,49 @@ CREATE TABLE IF NOT EXISTS thumbs(
 );
 CREATE TABLE IF NOT EXISTS excluded_folders(path TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS library_roots(
+    root_key TEXT PRIMARY KEY,
+    root_path TEXT NOT NULL,
+    volume_identity TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    updated_secs INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS backup_links(
+    first_root_key TEXT NOT NULL,
+    second_root_key TEXT NOT NULL,
+    relationship TEXT NOT NULL,
+    updated_secs INTEGER NOT NULL,
+    PRIMARY KEY(first_root_key, second_root_key)
+);
+CREATE TABLE IF NOT EXISTS protected_folders(
+    path_key TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    updated_secs INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS library_snapshots(
+    id INTEGER PRIMARY KEY,
+    scope_key TEXT NOT NULL,
+    completed_secs INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS library_observations(
+    snapshot_id INTEGER NOT NULL,
+    root_key TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    file_hash TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    modified_nanos INTEGER NOT NULL,
+    PRIMARY KEY(snapshot_id, root_key, relative_path, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_library_observations_hash
+    ON library_observations(file_hash);
+CREATE TABLE IF NOT EXISTS library_plans(
+    plan_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_secs INTEGER NOT NULL
+);
 ";
 
 /// SQL range for a normalised branch key (`norm_key` form). Every
@@ -549,11 +627,11 @@ impl PhotoCache {
         )
         .map_err(|e| format!("cache schema v3 index: {}", e))?;
         conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES('version', '3')",
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('version', '4')",
             [],
         )
         .map_err(|e| e.to_string())?;
-        conn.execute("UPDATE meta SET value = '3' WHERE key = 'version'", [])
+        conn.execute("UPDATE meta SET value = '4' WHERE key = 'version'", [])
             .map_err(|e| e.to_string())?;
         let mut cache = Self { conn, path, exclusions: Vec::new() };
         cache.exclusions = cache.load_exclusions()?;
@@ -576,6 +654,319 @@ impl PhotoCache {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn upsert_library_root(
+        &self,
+        root: &Path,
+        volume_identity: &str,
+        role: &str,
+    ) -> Result<(), String> {
+        let root_path = root.display().to_string();
+        let root_key = path_key(root);
+        if root_key.is_empty() {
+            return Err("library root path is empty".to_string());
+        }
+        self.conn.execute(
+            "INSERT INTO library_roots(root_key, root_path, volume_identity, role, updated_secs)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(root_key) DO UPDATE SET
+                root_path=excluded.root_path,
+                volume_identity=excluded.volume_identity,
+                role=excluded.role,
+                updated_secs=excluded.updated_secs",
+            params![root_key, root_path, volume_identity, role, now_secs()],
+        ).map_err(|e| format!("save library root: {e}"))?;
+        Ok(())
+    }
+
+    pub fn library_roots(&self) -> Result<Vec<LibraryRoot>, String> {
+        let mut stmt = self.conn.prepare(
+            "SELECT root_key, root_path, volume_identity, role, updated_secs
+             FROM library_roots ORDER BY root_key",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |row| Ok(LibraryRoot {
+            root_key: row.get(0)?,
+            root_path: row.get(1)?,
+            volume_identity: row.get(2)?,
+            role: row.get(3)?,
+            updated_secs: row.get(4)?,
+        })).map_err(|e| e.to_string())?;
+        rows.map(|row| row.map_err(|e| e.to_string()))
+            .collect()
+    }
+
+    pub fn remove_library_root(&self, root: &Path) -> Result<usize, String> {
+        let key = path_key(root);
+        let n = self.conn.execute(
+            "DELETE FROM library_roots WHERE root_key=?1",
+            params![key],
+        ).map_err(|e| e.to_string())?;
+        self.conn.execute(
+            "DELETE FROM backup_links
+             WHERE first_root_key=?1 OR second_root_key=?1",
+            params![key],
+        ).map_err(|e| e.to_string())?;
+        Ok(n)
+    }
+
+    pub fn upsert_backup_link(
+        &self,
+        first: &Path,
+        second: &Path,
+        relationship: &str,
+    ) -> Result<(), String> {
+        let mut first_key = path_key(first);
+        let mut second_key = path_key(second);
+        if first_key.is_empty() || second_key.is_empty() {
+            return Err("backup link root path is empty".to_string());
+        }
+        if first_key == second_key {
+            return Err("backup link roots must be different".to_string());
+        }
+        if first_key > second_key {
+            std::mem::swap(&mut first_key, &mut second_key);
+        }
+        self.conn.execute(
+            "INSERT INTO backup_links(first_root_key, second_root_key, relationship, updated_secs)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(first_root_key, second_root_key) DO UPDATE SET
+                relationship=excluded.relationship,
+                updated_secs=excluded.updated_secs",
+            params![first_key, second_key, relationship, now_secs()],
+        ).map_err(|e| format!("save backup link: {e}"))?;
+        Ok(())
+    }
+
+    pub fn backup_links(&self) -> Result<Vec<BackupLink>, String> {
+        let mut stmt = self.conn.prepare(
+            "SELECT first_root_key, second_root_key, relationship, updated_secs
+             FROM backup_links ORDER BY first_root_key, second_root_key",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |row| Ok(BackupLink {
+            first_root_key: row.get(0)?,
+            second_root_key: row.get(1)?,
+            relationship: row.get(2)?,
+            updated_secs: row.get(3)?,
+        })).map_err(|e| e.to_string())?;
+        rows.map(|row| row.map_err(|e| e.to_string()))
+            .collect()
+    }
+
+    pub fn remove_backup_link(&self, first: &Path, second: &Path) -> Result<usize, String> {
+        let mut first_key = path_key(first);
+        let mut second_key = path_key(second);
+        if first_key > second_key {
+            std::mem::swap(&mut first_key, &mut second_key);
+        }
+        self.conn.execute(
+            "DELETE FROM backup_links
+             WHERE first_root_key=?1 AND second_root_key=?2",
+            params![first_key, second_key],
+        ).map_err(|e| e.to_string())
+    }
+
+    pub fn protect_library_folder(&self, folder: &Path) -> Result<(), String> {
+        let display = folder.display().to_string();
+        let key = path_key(folder);
+        if key.is_empty() {
+            return Err("protected folder path is empty".to_string());
+        }
+        self.conn.execute(
+            "INSERT INTO protected_folders(path_key, path, updated_secs)
+             VALUES(?1, ?2, ?3)
+             ON CONFLICT(path_key) DO UPDATE SET path=excluded.path, updated_secs=excluded.updated_secs",
+            params![key, display, now_secs()],
+        ).map_err(|e| format!("protect folder: {e}"))?;
+        Ok(())
+    }
+
+    pub fn unprotect_library_folder(&self, folder: &Path) -> Result<bool, String> {
+        let n = self.conn.execute(
+            "DELETE FROM protected_folders WHERE path_key=?1",
+            params![path_key(folder)],
+        ).map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn protected_library_folders(&self) -> Result<Vec<PathBuf>, String> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM protected_folders ORDER BY path",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.map(|row| row.map(PathBuf::from).map_err(|e| e.to_string()))
+            .collect()
+    }
+
+    pub fn is_library_folder_protected(&self, path: &Path) -> bool {
+        let key = path_key(path);
+        match self.conn.prepare("SELECT path_key FROM protected_folders") {
+            Ok(mut stmt) => match stmt.query_map([], |row| row.get::<_, String>(0)) {
+                Ok(rows) => rows.filter_map(|row| row.ok()).any(|branch| {
+                    key == branch || key.starts_with(&format!("{branch}\\"))
+                }),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    pub fn create_library_snapshot(&self, scope_key: &str) -> Result<i64, String> {
+        self.conn.execute(
+            "INSERT INTO library_snapshots(scope_key, completed_secs) VALUES(?1, ?2)",
+            params![scope_key, now_secs()],
+        ).map_err(|e| format!("create library snapshot: {e}"))?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn save_library_observation(
+        &self,
+        snapshot_id: i64,
+        observation: &LibraryObservation,
+    ) -> Result<(), String> {
+        self.conn.execute(
+            "INSERT INTO library_observations(
+                snapshot_id, root_key, relative_path, kind, file_hash, file_size, modified_nanos
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(snapshot_id, root_key, relative_path, kind) DO UPDATE SET
+                file_hash=excluded.file_hash,
+                file_size=excluded.file_size,
+                modified_nanos=excluded.modified_nanos",
+            params![
+                snapshot_id,
+                observation.root_key,
+                observation.relative_path,
+                observation.kind,
+                observation.file_hash,
+                observation.file_size,
+                observation.modified_nanos,
+            ],
+        ).map_err(|e| format!("save library observation: {e}"))?;
+        Ok(())
+    }
+
+    pub fn save_library_observations(
+        &self,
+        snapshot_id: i64,
+        observations: &[LibraryObservation],
+    ) -> Result<usize, String> {
+        let tx = self.conn.unchecked_transaction()
+            .map_err(|e| format!("library snapshot transaction: {e}"))?;
+        let mut saved = 0usize;
+        for observation in observations {
+            saved += tx.execute(
+                "INSERT INTO library_observations(
+                    snapshot_id, root_key, relative_path, kind, file_hash, file_size, modified_nanos
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(snapshot_id, root_key, relative_path, kind) DO UPDATE SET
+                    file_hash=excluded.file_hash,
+                    file_size=excluded.file_size,
+                    modified_nanos=excluded.modified_nanos",
+                params![
+                    snapshot_id,
+                    observation.root_key,
+                    observation.relative_path,
+                    observation.kind,
+                    observation.file_hash,
+                    observation.file_size,
+                    observation.modified_nanos,
+                ],
+            ).map_err(|e| format!("save library observations: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("commit library observations: {e}"))?;
+        Ok(saved)
+    }
+
+    pub fn latest_library_snapshot(&self, scope_key: &str) -> Result<Option<LibrarySnapshot>, String> {
+        self.conn.query_row(
+            "SELECT id, scope_key, completed_secs
+             FROM library_snapshots
+             WHERE scope_key=?1
+             ORDER BY id DESC LIMIT 1",
+            params![scope_key],
+            |row| Ok(LibrarySnapshot {
+                id: row.get(0)?,
+                scope_key: row.get(1)?,
+                completed_secs: row.get(2)?,
+            }),
+        ).optional().map_err(|e| e.to_string())
+    }
+
+    pub fn library_observations(&self, snapshot_id: i64) -> Result<Vec<LibraryObservation>, String> {
+        let mut stmt = self.conn.prepare(
+            "SELECT snapshot_id, root_key, relative_path, kind, file_hash, file_size, modified_nanos
+             FROM library_observations
+             WHERE snapshot_id=?1
+             ORDER BY root_key, relative_path, kind",
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![snapshot_id], |row| Ok(LibraryObservation {
+            snapshot_id: row.get(0)?,
+            root_key: row.get(1)?,
+            relative_path: row.get(2)?,
+            kind: row.get(3)?,
+            file_hash: row.get(4)?,
+            file_size: row.get(5)?,
+            modified_nanos: row.get(6)?,
+        })).map_err(|e| e.to_string())?;
+        rows.map(|row| row.map_err(|e| e.to_string()))
+            .collect()
+    }
+
+    pub fn exact_hash_groups(&self, snapshot_id: i64) -> Result<Vec<(String, Vec<LibraryObservation>)>, String> {
+        let observations = self.library_observations(snapshot_id)?;
+        let mut grouped: BTreeMap<String, Vec<LibraryObservation>> = BTreeMap::new();
+        for observation in observations {
+            if observation.kind == "photo" && observation.file_hash.len() == 64 {
+                grouped.entry(observation.file_hash.clone()).or_default().push(observation);
+            }
+        }
+        Ok(grouped.into_iter()
+            .filter(|(_, members)| members.len() > 1)
+            .collect())
+    }
+
+    pub fn save_library_plan(
+        &self,
+        plan_id: &str,
+        kind: &str,
+        scope_key: &str,
+        payload: &str,
+    ) -> Result<(), String> {
+        self.conn.execute(
+            "INSERT INTO library_plans(plan_id, kind, scope_key, payload, created_secs)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(plan_id) DO UPDATE SET
+                kind=excluded.kind,
+                scope_key=excluded.scope_key,
+                payload=excluded.payload,
+                created_secs=excluded.created_secs",
+            params![plan_id, kind, scope_key, payload, now_secs()],
+        ).map_err(|e| format!("save library plan: {e}"))?;
+        Ok(())
+    }
+
+    pub fn load_library_plan(&self, plan_id: &str) -> Result<Option<(String, String, String)>, String> {
+        self.conn.query_row(
+            "SELECT kind, scope_key, payload FROM library_plans WHERE plan_id=?1",
+            params![plan_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional().map_err(|e| e.to_string())
+    }
+
+    pub fn delete_library_plan(&self, plan_id: &str) -> Result<bool, String> {
+        let n = self.conn.execute(
+            "DELETE FROM library_plans WHERE plan_id=?1",
+            params![plan_id],
+        ).map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn prune_library_plans(&self, older_than_secs: i64) -> Result<usize, String> {
+        self.conn.execute(
+            "DELETE FROM library_plans WHERE created_secs < ?1",
+            params![older_than_secs],
+        ).map_err(|e| e.to_string())
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -886,6 +1277,61 @@ impl PhotoCache {
         };
         if let Ok(rows) = stmt.query_map(params![branch, prefix, upper], |r| r.get::<_, String>(0)) {
             out = rows.filter_map(|r| r.ok()).collect();
+        }
+        out
+    }
+
+    /// Duplicate scan stage 1: rows under a folder branch whose stored
+    /// SHA-256 hash occurs at least twice in the same branch. Returns
+    /// the total number of cached rows under the branch (0 = the
+    /// folder has never been cached, so the fast path cannot be used)
+    /// and the candidate rows as (path, file_hash, modified_nanos,
+    /// file_size). Rows with an empty or short legacy hash are left
+    /// out; the caller hashes those files normally.
+    pub fn duplicate_candidates_under(&self, folder: &Path) -> (usize, Vec<(String, String, i64, i64)>) {
+        let branch = path_key(folder);
+        let Some((prefix, upper)) = branch_sql_range(&branch) else { return (0, Vec::new()) };
+        let total: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM photos WHERE path_key = ?1 OR (path_key >= ?2 AND path_key < ?3)",
+                params![branch, prefix, upper],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT path, file_hash, modified_nanos, file_size FROM photos \
+             WHERE (path_key = ?1 OR (path_key >= ?2 AND path_key < ?3)) \
+               AND length(file_hash) = 64 \
+               AND file_hash IN (SELECT file_hash FROM photos \
+                   WHERE (path_key = ?1 OR (path_key >= ?2 AND path_key < ?3)) \
+                     AND length(file_hash) = 64 \
+                   GROUP BY file_hash HAVING COUNT(*) >= 2)",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![branch, prefix, upper], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+            }) {
+                out = rows.filter_map(|r| r.ok()).collect();
+            }
+        }
+        (total.max(0) as usize, out)
+    }
+
+    /// Rows under a folder branch that carry one hash. The duplicate
+    /// fast path uses this to pull in cached rows that share a hash
+    /// with a file that had to be hashed on disk (no cache row, stale
+    /// row, or a candidate whose hash no longer matches).
+    pub fn paths_for_hash_under(&self, folder: &Path, hash: &str) -> Vec<String> {
+        let branch = path_key(folder);
+        let Some((prefix, upper)) = branch_sql_range(&branch) else { return Vec::new() };
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = self.conn.prepare(
+            "SELECT path FROM photos WHERE (path_key = ?1 OR (path_key >= ?2 AND path_key < ?3)) AND file_hash = ?4",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![branch, prefix, upper, hash], |r| r.get::<_, String>(0)) {
+                out = rows.filter_map(|r| r.ok()).collect();
+            }
         }
         out
     }
@@ -1483,6 +1929,65 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         dir.join("photos.db")
+    }
+
+    #[test]
+    fn library_plan_storage_survives_reopen_and_can_be_pruned() {
+        let db = temp_db("library-plan");
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        cache.save_library_plan("sync-test", "sync", "C:\\Photos|D:\\Photos", "{\"kind\":\"sync\"}")
+            .unwrap();
+        drop(cache);
+
+        let reopened = PhotoCache::open_at(db.clone()).unwrap();
+        let (_, _, payload) = reopened.load_library_plan("sync-test").unwrap().unwrap();
+        assert_eq!(payload, "{\"kind\":\"sync\"}");
+        assert!(reopened.delete_library_plan("sync-test").unwrap());
+        assert!(reopened.load_library_plan("sync-test").unwrap().is_none());
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn library_relationship_snapshot_and_exact_hash_storage_survives_reopen() {
+        let db = temp_db("library-v4");
+        let cache = PhotoCache::open_at(db.clone()).unwrap();
+        let primary = Path::new(r"C:\Photos");
+        let backup = Path::new(r"F:\Photos");
+        cache.upsert_library_root(primary, "serial:AAAAAAAA", "primary").unwrap();
+        cache.upsert_library_root(backup, "serial:BBBBBBBB", "backup").unwrap();
+        cache.upsert_backup_link(primary, backup, "primary-backup").unwrap();
+        cache.protect_library_folder(&Path::new(r"C:\Photos\Photos to Print")).unwrap();
+
+        let snapshot = cache.create_library_snapshot("test-scope").unwrap();
+        let hash = "0123456789abcdef".repeat(4);
+        cache.save_library_observation(snapshot, &LibraryObservation {
+            snapshot_id: snapshot,
+            root_key: norm_key(r"C:\Photos"),
+            relative_path: r"2002\a.jpg".replace('\\', "\\").to_lowercase(),
+            kind: "photo".to_string(),
+            file_hash: hash.clone(),
+            file_size: 1234,
+            modified_nanos: 5678,
+        }).unwrap();
+        cache.save_library_observation(snapshot, &LibraryObservation {
+            snapshot_id: snapshot,
+            root_key: norm_key(r"F:\Photos"),
+            relative_path: r"2002\a.jpg".replace('\\', "\\").to_lowercase(),
+            kind: "photo".to_string(),
+            file_hash: hash,
+            file_size: 1234,
+            modified_nanos: 5678,
+        }).unwrap();
+        drop(cache);
+
+        let reopened = PhotoCache::open_at(db.clone()).unwrap();
+        assert_eq!(reopened.library_roots().unwrap().len(), 2);
+        assert_eq!(reopened.backup_links().unwrap().len(), 1);
+        assert!(reopened.is_library_folder_protected(&primary.join("Photos to Print")));
+        let snapshot = reopened.latest_library_snapshot("test-scope").unwrap().unwrap();
+        assert_eq!(reopened.library_observations(snapshot.id).unwrap().len(), 2);
+        assert_eq!(reopened.exact_hash_groups(snapshot.id).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(db.parent().unwrap());
     }
 
     fn sample(path: &str) -> CachedPhoto {

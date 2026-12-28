@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Photo sync planning and exact duplicate discovery foundations:
+  read-only review plans, explicit mirror planning, backup/protected
+  folder classification, stale-hash revalidation, journaling and
+  quarantine recovery. Added `sync-photos`, `find-duplicates`,
+  `apply-photo-plan`, `thundercraft_sync_photos`,
+  `thundercraft_find_duplicates`, and
+  `thundercraft_apply_photo_plan`.
+
 - Crop and straighten are now available headlessly, with the same
   behaviour as the big-view tools: CLI commands
   (`thundercraft --cli crop …`, `thundercraft --cli straighten …`),

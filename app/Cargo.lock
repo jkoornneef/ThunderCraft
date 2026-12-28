@@ -4132,6 +4132,7 @@ dependencies = [
  "rfd",
  "rusqlite",
  "ureq 2.12.1",
+ "winit",
  "winres",
 ]
 

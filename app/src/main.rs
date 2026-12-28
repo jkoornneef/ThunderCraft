@@ -9,6 +9,10 @@ mod automation;
 mod cache_db;
 mod descriptions;
 mod faces;
+mod photo_library;
+mod photo_duplicates;
+mod photo_sync;
+mod photo_safety;
 mod search;
 mod thumbnails;
 
@@ -85,6 +89,50 @@ fn fitted_rect(space: egui::Rect, natural: Vec2) -> egui::Rect {
 /// from `screen_rect()` by hand the same way.
 pub(crate) fn modal_center(ctx: &Context) -> Pos2 {
     ctx.screen_rect().center()
+}
+
+/// Folder to start a system folder picker in, from the text typed in a
+/// path field. Uses the folder itself if it exists. Otherwise uses the
+/// nearest existing parent folder, or a single existing subfolder whose
+/// name starts with the typed partial name. Returns None for empty text.
+fn picker_start_dir(text: &str) -> Option<std::path::PathBuf> {
+    let cleaned = text.trim().trim_matches('"').trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(cleaned);
+    if path.is_dir() {
+        return Some(path);
+    }
+    // Walk up to the nearest folder that exists.
+    let mut probe = path.as_path();
+    while let Some(parent) = probe.parent() {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if parent.is_dir() {
+            // Try a partial-name match inside this folder.
+            if let Some(leaf) = probe.file_name().and_then(|n| n.to_str()) {
+                let leaf_lower = leaf.to_lowercase();
+                if let Ok(entries) = std::fs::read_dir(parent) {
+                    let mut matches: Vec<std::path::PathBuf> = entries
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.is_dir())
+                        .filter(|p| p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.to_lowercase().starts_with(&leaf_lower))
+                            .unwrap_or(false))
+                        .collect();
+                    if matches.len() == 1 {
+                        return matches.pop();
+                    }
+                }
+            }
+            return Some(parent.to_path_buf());
+        }
+        probe = parent;
+    }
+    None
 }
 
 /// Shows the system busy (wait) cursor while a synchronous operation
@@ -4682,6 +4730,14 @@ fn convert_worker_main(plan: Vec<(PathBuf, PathBuf)>, settings: ConvertSettings,
     let _ = tx.send(ConvertEvent::Finished { made, removed, skipped });
 }
 
+#[derive(Clone, Debug)]
+enum PhotoScanEvent {
+    Finished {
+        kind: &'static str,
+        result: Result<automation::Json, String>,
+    },
+}
+
 fn smart_worker_main(targets: Vec<PathBuf>, opts: SmartOptions, start_rx: mpsc::Receiver<()>, tx: mpsc::Sender<SmartEvent>) {
     if start_rx.recv().is_err() { return; }
     let mut rows: Vec<SmartRow> = Vec::new();
@@ -5577,10 +5633,58 @@ struct ImageApp {
     cache_error: Option<String>,
     show_cache_maintenance: bool,
     cache_maint_msg: String,
+    show_sync_photos: bool,
+    /// 0 = the folder chooser, 1 = the review table. Preview
+    /// swaps one for the other instead of growing one dialog.
+    sync_stage: u8,
+    sync_left: String,
+    sync_right: String,
+    sync_mirror: bool,
+    sync_result: String,
+    sync_rows_detail: String,
+    sync_plan_id: String,
+    sync_rows: Vec<automation::Json>,
+    sync_selected: HashSet<String>,
+    sync_hide_unchanged: bool,
+    sync_issues_detail: String,
+    /// Result of the last row or For-selected action, kept while the
+    /// table refreshes.
+    sync_apply_status: String,
+    /// Files the scan walked, for the "N scanned" chip.
+    sync_scanned: usize,
+    /// Sorted column: 0 Photo/folder, 1 Left details, 2 Right details.
+    sync_sort_col: u8,
+    /// 0 = off. Name: 1 ascending, 2 descending. Details:
+    /// 1 biggest, 2 smallest, 3 newest, 4 oldest.
+    sync_sort_mode: u8,
+    show_duplicate_finder: bool,
+    duplicate_folder: String,
+    duplicate_result: String,
+    duplicate_plan_id: String,
+    /// 0 = folder picker, 1 = results table.
+    duplicate_stage: u8,
+    duplicate_rows: Vec<automation::Json>,
+    duplicate_group_count: usize,
+    duplicate_scanned: usize,
+    /// Paths ticked in the "delete this" column.
+    duplicate_selected: HashSet<String>,
+    /// Group number -> path to keep while all other copies go.
+    duplicate_keeper: HashMap<usize, String>,
+    duplicate_protected_opt_in: bool,
+    duplicate_apply_status: String,
+    duplicate_sort_col: u8,
+    duplicate_sort_mode: u8,
+    duplicate_sort_dirty: bool,
+    photo_scan_rx: Option<mpsc::Receiver<PhotoScanEvent>>,
+    photo_scan_running: Option<&'static str>,
     cache_tree_expanded: HashSet<PathBuf>,
     cache_confirm_branch: Option<PathBuf>,
     cache_confirm_all: bool,
     cache_confirm_purge_ignored: bool,
+    cache_confirm_purge_quarantine: bool,
+    quarantine_items: Vec<PathBuf>,
+    quarantine_selected: Option<PathBuf>,
+    quarantine_restore_destination: String,
     // Long-operation jobs + their progress box (see OpJob/OpProgress):
     // a running job advances a few files per frame in update();
     // `rename_finals` is where a finished batch rename leaves the new
@@ -6186,7 +6290,16 @@ impl ImageApp {
             path_edit_select_all: false, path_edit_lost_pending: false,
             photo_cache, cache_error,
             show_cache_maintenance: false, cache_maint_msg: String::new(),
-            cache_tree_expanded: HashSet::new(), cache_confirm_branch: None, cache_confirm_all: false, cache_confirm_purge_ignored: false,
+            show_sync_photos: false, sync_left: String::new(), sync_right: String::new(),
+            sync_mirror: false, sync_result: String::new(), sync_plan_id: String::new(), sync_rows_detail: String::new(),
+            sync_rows: Vec::new(), sync_selected: HashSet::new(), sync_hide_unchanged: true, sync_issues_detail: String::new(), sync_apply_status: String::new(), sync_stage: 0, sync_scanned: 0, sync_sort_col: 0, sync_sort_mode: 0,
+            show_duplicate_finder: false, duplicate_folder: String::new(), duplicate_result: String::new(), duplicate_plan_id: String::new(),
+            duplicate_stage: 0, duplicate_rows: Vec::new(), duplicate_group_count: 0, duplicate_scanned: 0,
+            duplicate_selected: HashSet::new(), duplicate_keeper: HashMap::new(), duplicate_protected_opt_in: false,
+            duplicate_apply_status: String::new(), duplicate_sort_col: 0, duplicate_sort_mode: 0, duplicate_sort_dirty: false,
+            photo_scan_rx: None, photo_scan_running: None,
+            cache_tree_expanded: HashSet::new(),             cache_confirm_branch: None, cache_confirm_all: false, cache_confirm_purge_ignored: false, cache_confirm_purge_quarantine: false,
+            quarantine_items: Vec::new(), quarantine_selected: None, quarantine_restore_destination: String::new(),
             op_job: None, op_progress: None,
             convert_rx: None, convert_start_tx: None, convert_handle: None, convert_running: None,
             op_job_fresh: false,
@@ -6409,6 +6522,92 @@ impl ImageApp {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+    }
+
+    fn start_photo_scan(&mut self, kind: &'static str, tool: &'static str, params: automation::Json) {
+        let (tx, rx) = mpsc::channel::<PhotoScanEvent>();
+        self.photo_scan_rx = Some(rx);
+        self.photo_scan_running = Some(kind);
+        let _ = std::thread::Builder::new()
+            .name(format!("photo-{kind}-scan"))
+            .spawn(move || {
+                let result = automation::execute_tool(tool, &params).map(|value| {
+                    if kind == "duplicates" {
+                        enrich_duplicate_result(value)
+                    } else {
+                        value
+                    }
+                });
+                let _ = tx.send(PhotoScanEvent::Finished { kind, result });
+            });
+    }
+
+    fn poll_photo_scan(&mut self) {
+        let Some(rx) = self.photo_scan_rx.take() else { return };
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(PhotoScanEvent::Finished { kind, result }) => {
+                    match kind {
+                        "sync" => match result {
+                            Ok(value) => {
+                                self.sync_plan_id = value.get("plan_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                // The chips above the table carry
+                                // "N scanned" and "M differences
+                                // shown". Nothing is proposed, issued
+                                // or planned at this point, so none of
+                                // that is written into a line here.
+                                self.sync_scanned = value.get("scanned").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+                                self.sync_result.clear();
+                                self.sync_issues_detail = value.get("issues").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+                                self.sync_rows = value.get("rows").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+                                self.sync_selected.clear();
+                                self.sync_rows_detail = value.get("rows").and_then(|v| v.as_arr())
+                                    .map(|rows| rows.iter().take(200).filter_map(|row| {
+                                        let path = row.get("relative_path").and_then(|v| v.as_str())?;
+                                        let status = row.get("status").and_then(|v| v.as_str())?;
+                                        Some(format!("{status}\t{path}"))
+                                    }).collect::<Vec<_>>().join("\n"))
+                                    .unwrap_or_default();
+                            }
+                            Err(error) => self.sync_result = error,
+                        },
+                        "duplicates" => match result {
+                            Ok(value) => {
+                                let count = value.get("count").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+                                let issues = value.get("issues").and_then(|v| v.as_arr()).map(|v| v.len()).unwrap_or(0);
+                                let plan_id = value.get("plan_id").and_then(|v| v.as_str()).unwrap_or("");
+                                self.duplicate_plan_id = plan_id.to_string();
+                                self.duplicate_group_count = count;
+                                self.duplicate_scanned = crate::photo_library::scan_progress();
+                                self.duplicate_rows = value.get("rows").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+                                self.duplicate_selected.clear();
+                                self.duplicate_keeper.clear();
+                                self.duplicate_sort_dirty = true;
+                                self.duplicate_result = if count == 0 {
+                                    format!("No exact duplicates found. {issues} issue(s).")
+                                } else {
+                                    format!("{count} duplicate group(s), {issues} issue(s).")
+                                };
+                            }
+                            Err(error) => self.duplicate_result = error,
+                        },
+                        _ => {}
+                    }
+                    self.photo_scan_running = None;
+                    finished = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if self.photo_scan_running == Some("sync") { self.sync_result = "Sync scan worker stopped unexpectedly".to_string(); }
+                    if self.photo_scan_running == Some("duplicates") { self.duplicate_result = "Duplicate scan worker stopped unexpectedly".to_string(); }
+                    self.photo_scan_running = None;
+                    finished = true;
+                }
+            }
+            if finished { break; }
+        }
+        if !finished { self.photo_scan_rx = Some(rx); }
     }
 
     /// Selections requested while this folder was loading, applied
@@ -7036,7 +7235,7 @@ impl ImageApp {
             .unwrap_or(0);
         if faces_removed > 0 { self.face_refresh(); }
         self.set_status(format!(
-            "Excluded “{}” from the cache — {} cached photo(s) and {} unknown/ignored face record(s) removed. Right-click the folder → Include in Cache to undo.",
+            "Excluded “{}” from the cache — {} cached photo(s) and {} unknown/ignored face record(s) removed. Right-click the folder » Include in Cache to undo.",
             name, removed, faces_removed
         ));
     }
@@ -9375,6 +9574,24 @@ impl ImageApp {
                     });
                     ui.separator();
                     if ui.button("Cache Maintenance...").clicked() { self.show_cache_maintenance = true; self.cache_maint_msg.clear(); ui.close_menu(); }
+                    if ui.button("Sync Photos...").clicked() {
+                        if self.sync_left.is_empty() { self.sync_left = self.folder.display().to_string(); }
+                        self.sync_right.clear();
+                        self.sync_result.clear();
+                        self.sync_stage = 0;
+                        self.show_sync_photos = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Find Duplicates...").clicked() {
+                        if self.duplicate_folder.is_empty() {
+                            self.duplicate_folder = self.folder.display().to_string();
+                        }
+                        self.duplicate_result.clear();
+                        self.duplicate_apply_status.clear();
+                        self.duplicate_stage = 0;
+                        self.show_duplicate_finder = true;
+                        ui.close_menu();
+                    }
                     if ui.button("Face Recognition — People...").clicked() { self.go_to_people_all(); ui.close_menu(); }
                     if ui.button("Automation: CLI and MCP...").clicked() { self.show_automation = true; ui.close_menu(); }
                     ui.separator();
@@ -10989,7 +11206,7 @@ impl ImageApp {
             let blank = self.gallery_blank_response(ui, content_w.max(avail), content_h);
             let c = blank.rect.center();
             ui.painter().text(c - Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "No images here yet.", FontId::proportional(15.0), MUTED);
-            ui.painter().text(c + Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "Open a folder or drag in photos — or use File → Open Folder...", FontId::proportional(15.0), MUTED);
+            ui.painter().text(c + Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, "Open a folder or drag in photos — or use File » Open Folder...", FontId::proportional(15.0), MUTED);
             ui.allocate_space(Vec2::new(content_w.max(avail), content_h));
             self.gallery_bottom_toolbar(ui);
             return;
@@ -13858,8 +14075,1055 @@ impl ImageApp {
         }
     }
 
+    /// Tools -> Sync Photos, popup one: choose the two roots. Preview
+    /// starts the scan and swaps this popup for the review table, so
+    /// the tool is never one long stack of controls in one dialog.
+    fn sync_photos_window(&mut self, ctx: &Context) {
+        let mut close = false;
+        let sync_content_w = (ctx.screen_rect().width() * 0.70).clamp(480.0, 960.0);
+        egui::Window::new("Sync Photos")
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .fixed_pos(modal_center(ctx))
+            .constrain_to(ctx.screen_rect())
+            .show(ctx, |ui| {
+                ui.set_width(sync_content_w);
+                ui.label(RichText::new("Compare two photo folders. Review mode never changes files.").color(TXT));
+                let browse_w = 86.0;
+                let field_w = sync_content_w - browse_w - ui.spacing().item_spacing.x;
+                ui.label(RichText::new("Left folder").color(TXT));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.sync_left).desired_width(field_w));
+                    if ui.add_sized([browse_w, 22.0], egui::Button::new("Browse...")).clicked() {
+                        let mut dialog = rfd::FileDialog::new().set_title("Left folder");
+                        if let Some(dir) = picker_start_dir(&self.sync_left) {
+                            dialog = dialog.set_directory(dir);
+                        }
+                        if let Some(folder) = dialog.pick_folder() {
+                            self.sync_left = folder.display().to_string();
+                        }
+                    }
+                });
+                ui.label(RichText::new("Right folder").color(TXT));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.sync_right).desired_width(field_w));
+                    if ui.add_sized([browse_w, 22.0], egui::Button::new("Browse...")).clicked() {
+                        let mut dialog = rfd::FileDialog::new().set_title("Right folder");
+                        if let Some(dir) = picker_start_dir(&self.sync_right) {
+                            dialog = dialog.set_directory(dir);
+                        }
+                        if let Some(folder) = dialog.pick_folder() {
+                            self.sync_right = folder.display().to_string();
+                        }
+                    }
+                });
+                ui.checkbox(&mut self.sync_mirror, RichText::new("Mirror mode preview (right must match left)").color(TXT));
+                ui.checkbox(&mut self.sync_hide_unchanged, RichText::new("Hide unchanged").color(TXT));
+                ui.horizontal(|ui| {
+                    let preview = egui::Button::new(RichText::new("Preview").strong().color(Color32::WHITE)).fill(BLUE);
+                    if ui.add_sized([116.0, 26.0], preview).clicked() {
+                        let mut params = automation::jobj(vec![]);
+                        params.set("left", automation::jstr(self.sync_left.clone()));
+                        params.set("right", automation::jstr(self.sync_right.clone()));
+                        params.set("mode", automation::jstr(if self.sync_mirror { "mirror" } else { "review" }));
+                        self.sync_result = "Scanning...".to_string();
+                        self.sync_rows_detail.clear();
+                        self.sync_rows.clear();
+                        self.sync_scanned = 0;
+                        self.sync_apply_status.clear();
+                        self.sync_stage = 1;
+                        self.start_photo_scan("sync", "thundercraft_sync_photos", params);
+                    }
+                    if ui.button("Close").clicked() { close = true; }
+                });
+                if !self.sync_result.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&self.sync_result).color(ORANGE));
+                }
+            });
+        if close { self.show_sync_photos = false; }
+    }
+
+    /// Tools -> Sync Photos, popup two: the review table from the
+    /// person's mockup — the roots line, the count chips, a real
+    /// table with headers, the For-selected bar under it, one info
+    /// box and the primary action at the bottom. The list scrolls so
+    /// the popup keeps a manageable height; a still mockup cannot
+    /// show a scrollbar.
+    fn sync_review_window(&mut self, ctx: &Context) {
+        let mut close = false;
+        let mut back = false;
+        let screen = ctx.screen_rect();
+        let content_w = (screen.width() * 0.74).clamp(780.0, 1120.0);
+        egui::Window::new("Sync Photos — Review")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(content_w)
+            .min_width(760.0)
+            .min_height(420.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .fixed_pos(modal_center(ctx))
+            .constrain_to(screen)
+            .show(ctx, |ui| {
+                // The roots, as the mockup's first bold line.
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Left: ").strong().color(TXT));
+                    ui.label(RichText::new(self.sync_left.as_str()).strong().color(BLUE));
+                    // ⇄ (the mockup's arrow) is only in Hack, which is
+                    // the monospace face and never reached from a
+                    // proportional label, so it draws as a tofu box.
+                    // ↔ is in NotoEmoji and renders.
+                    ui.label(RichText::new("  ↔  ").strong().color(MUTED));
+                    ui.label(RichText::new("Right: ").strong().color(TXT));
+                    ui.label(RichText::new(self.sync_right.as_str()).strong().color(BLUE));
+                });
+                // The counts live in chips: scanned and differences.
+                // Nothing is proposed, issued or planned at this
+                // point, so no line claims otherwise.
+                let differences = self.sync_rows.iter()
+                    .filter(|row| row.get("status").and_then(|v| v.as_str()) != Some("Same")).count();
+                ui.horizontal(|ui| {
+                    sync_chip(ui, &format!("{} scanned", fmt_count(self.sync_scanned)),
+                        Color32::from_rgb(34, 54, 78), Color32::from_rgb(152, 202, 250));
+                    sync_chip(ui, &format!("{} differences shown", differences),
+                        Color32::from_rgb(56, 56, 56), TXT);
+                    if self.sync_mirror {
+                        sync_chip(ui, "Mirror", Color32::from_rgb(78, 54, 30), Color32::from_rgb(246, 188, 132));
+                    }
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut self.sync_hide_unchanged, RichText::new("Hide unchanged").color(TXT));
+                });
+                // The table. Its header is the first row of the same
+                // scroll area, so header and rows measure the width
+                // the scrollbar leaves them and stay lined up.
+                let mut visible: Vec<usize> = self.sync_rows.iter().enumerate()
+                    .filter(|(_, row)| !(self.sync_hide_unchanged
+                        && row.get("status").and_then(|v| v.as_str()) == Some("Same")))
+                    .map(|(index, _)| index)
+                    .collect();
+                self.sync_sort_rows(&mut visible);
+                let busy = self.photo_scan_running == Some("sync");
+                let mut pending: Option<HashMap<String, String>> = None;
+                egui::ScrollArea::vertical()
+                    .id_source("sync_review_rows")
+                    .max_height(344.0)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, SYNC_ROW_H, visible.len() + 1, |ui, range| {
+                        let cols = sync_columns(ui);
+                        for index in range {
+                            if index == 0 {
+                                self.sync_header_row(ui, cols, &visible);
+                            } else {
+                                self.sync_data_row(ui, cols, visible[index - 1], busy, &mut pending);
+                            }
+                        }
+                    });
+                // The For-selected bar sits under the grid, as the
+                // mockup draws it (the old build had it above). Its
+                // buttons act at once on the ticked rows.
+                ui.add_space(4.0);
+                let failed_keys: HashSet<String> = self.sync_rows.iter()
+                    .filter(|row| row.get("status").and_then(|v| v.as_str()) == Some("Failed"))
+                    .filter_map(|row| row.get("relative_path").and_then(|v| v.as_str()).map(|key| key.to_string()))
+                    .collect();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("For selected:").strong().color(TXT));
+                    ui.add_space(4.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if ui.button("◀ Copy right to left")
+                            .on_hover_text("Copy the right-hand file over the left-hand one now").clicked() {
+                            let decisions = self.sync_selected.iter()
+                                .filter(|key| !failed_keys.contains(*key))
+                                .map(|key| (key.clone(), "left".to_string())).collect();
+                            pending = Some(decisions);
+                        }
+                        if ui.button("Copy left to right ▶")
+                            .on_hover_text("Copy the left-hand file over the right-hand one now").clicked() {
+                            let decisions = self.sync_selected.iter()
+                                .filter(|key| !failed_keys.contains(*key))
+                                .map(|key| (key.clone(), "right".to_string())).collect();
+                            pending = Some(decisions);
+                        }
+                        if ui.button("Keep different")
+                            .on_hover_text("Leave both sides exactly as they are").clicked() {
+                            let decisions = self.sync_selected.iter()
+                                .filter(|key| !failed_keys.contains(*key))
+                                .map(|key| (key.clone(), "keep".to_string())).collect();
+                            pending = Some(decisions);
+                        }
+                        if ui.button("Clear selection").clicked() {
+                            self.sync_selected.clear();
+                        }
+                    });
+                });
+                // The blue info box.
+                let info = if busy {
+                    "Scanning both folders…".to_string()
+                } else if self.sync_rows.is_empty() {
+                    "Nothing to review yet.".to_string()
+                } else {
+                    "Click a row action to do it now. Tick rows and use For selected for a bulk action. Done closes this window.".to_string()
+                };
+                let box_w = (ui.available_width() - 20.0).max(160.0);
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(36, 52, 70))
+                    .rounding(4.0)
+                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.set_width(box_w);
+                        ui.label(RichText::new(&info).color(Color32::from_rgb(172, 206, 236)));
+                    });
+                // The primary action bottom-left, Change folders on
+                // the right.
+                ui.horizontal(|ui| {
+                    let done = egui::Button::new(RichText::new("Done").strong().color(Color32::WHITE))
+                        .fill(BLUE);
+                    if ui.add_sized([120.0, 26.0], done).clicked() {
+                        close = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Change folders").clicked() { back = true; }
+                    });
+                });
+                if !self.sync_apply_status.is_empty() {
+                    ui.add_space(4.0);
+                    let good = self.sync_apply_status.starts_with("Applied");
+                    ui.label(RichText::new(&self.sync_apply_status).color(if good { TXT } else { ORANGE }));
+                }
+                if !self.sync_result.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&self.sync_result).color(ORANGE));
+                }
+                if !self.sync_issues_detail.is_empty() {
+                    ui.add_space(2.0);
+                    egui::ScrollArea::vertical().id_source("sync_review_issues").max_height(64.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&self.sync_issues_detail).size(11.5).color(ORANGE));
+                        });
+                }
+                if let Some(decisions) = pending {
+                    self.sync_apply_now(decisions);
+                }
+            });
+        if close { self.show_sync_photos = false; }
+        if back { self.sync_stage = 0; }
+    }
+
+    /// Order the visible rows by path or by either details column. A
+    /// side with no file always sorts last, whichever way the column
+    /// is pointed, so "Missing" never wins a sort.
+    fn sync_sort_rows(&mut self, visible: &mut Vec<usize>) {
+        let (col, mode) = (self.sync_sort_col, self.sync_sort_mode);
+        if mode == 0 { return; }
+        visible.sort_by(|&a, &b| {
+            let left = &self.sync_rows[a];
+            let right = &self.sync_rows[b];
+            match col {
+                1 | 2 => {
+                    let side = if col == 1 { "left_photo" } else { "right_photo" };
+                    match (sync_detail_key(left, side), sync_detail_key(right, side)) {
+                        (None, None) => std::cmp::Ordering::Equal,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (Some(a), Some(b)) => {
+                            // 1 biggest, 2 smallest, 3 newest,
+                            // 4 oldest — so the descending pair is
+                            // 1 and 3, which is what the header
+                            // suffix (size ▾, date ▾) promises.
+                            let base = if mode <= 2 { a.0.cmp(&b.0) } else { a.1.cmp(&b.1) };
+                            if mode == 1 || mode == 3 { base.reverse() } else { base }
+                        }
+                    }
+                }
+                _ => {
+                    let base = sync_display_path(left).to_lowercase()
+                        .cmp(&sync_display_path(right).to_lowercase());
+                    if mode == 2 { base.reverse() } else { base }
+                }
+            }
+        });
+    }
+
+    /// Do the ticked or clicked decisions now, through the same engine
+    /// the automation uses. No folder scan runs after this: rows that
+    /// finished are removed from the table, and rows with a failed
+    /// action stay in the table marked Failed.
+    fn sync_apply_now(&mut self, decisions: HashMap<String, String>) {
+        if self.photo_scan_running == Some("sync") {
+            return;
+        }
+        if decisions.is_empty() {
+            self.sync_apply_status = "Tick at least one row first.".to_string();
+            return;
+        }
+        if self.sync_plan_id.is_empty() {
+            self.sync_apply_status = "Nothing to apply yet.".to_string();
+            return;
+        }
+        let mut params = automation::jobj(vec![]);
+        params.set("plan_id", automation::jstr(self.sync_plan_id.clone()));
+        params.set("confirm", automation::Json::Bool(true));
+        let pairs = decisions.iter()
+            .map(|(key, value)| (key.clone(), automation::jstr(value.clone()))).collect();
+        params.set("decisions", automation::Json::Obj(pairs));
+        match automation::execute_tool("thundercraft_apply_photo_plan", &params) {
+            Ok(result) => {
+                let completed = result.get("completed").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+                let failed = result.get("failed").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+                let skipped = result.get("skipped").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+                let outcomes = result.get("results").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+                let mut handled: HashSet<String> = HashSet::new();
+                let mut errors: HashMap<String, Vec<String>> = HashMap::new();
+                for (key, direction) in &decisions {
+                    if direction == "keep" {
+                        // No file changes; the choice is done.
+                        handled.insert(key.clone());
+                        continue;
+                    }
+                    let mut had_action = false;
+                    let mut row_failed = false;
+                    for outcome in &outcomes {
+                        if outcome.get("relative_path").and_then(|v| v.as_str()) != Some(key.as_str()) {
+                            continue;
+                        }
+                        had_action = true;
+                        let status = outcome.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                        if status != "completed" {
+                            row_failed = true;
+                            let message = outcome.get("message").and_then(|v| v.as_str()).unwrap_or("action failed");
+                            errors.entry(key.clone()).or_default().push(message.to_string());
+                        }
+                    }
+                    if !had_action || !row_failed {
+                        handled.insert(key.clone());
+                    }
+                }
+                if !handled.is_empty() {
+                    self.sync_rows.retain(|row| {
+                        let key = row.get("relative_path").and_then(|v| v.as_str()).unwrap_or("");
+                        !handled.contains(key)
+                    });
+                }
+                for row in self.sync_rows.iter_mut() {
+                    let key = row.get("relative_path").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(messages) = errors.get(key) {
+                        row.set("status", automation::jstr("Failed"));
+                        row.set("error", automation::jstr(messages.join("; ")));
+                    }
+                }
+                for key in decisions.keys() {
+                    self.sync_selected.remove(key);
+                }
+                self.sync_apply_status = format!("Applied: {completed} completed, {failed} failed, {skipped} skipped.");
+            }
+            Err(error) => self.sync_apply_status = error,
+        }
+    }
+
+    /// The header row: the select-all box (Gmail style) and the five
+    /// column names. The three sortable ones say what they are
+    /// sorted by while they are the sorted one.
+    fn sync_header_row(&mut self, ui: &mut egui::Ui, cols: SyncColumns, visible: &[usize]) {
+        let row_w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(row_w, cols.row_h), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(46, 46, 46));
+        ui.painter().line_segment(
+            [egui::pos2(rect.left(), rect.bottom() - 0.5), egui::pos2(rect.right(), rect.bottom() - 0.5)],
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(84, 84, 84)),
+        );
+        let mut child = ui.child_ui(rect, egui::Layout::left_to_right(egui::Align::Center));
+        child.spacing_mut().item_spacing.x = cols.gap;
+        let keys: Vec<String> = visible.iter()
+            .filter_map(|index| self.sync_rows.get(*index)
+                .and_then(|row| row.get("relative_path"))
+                .and_then(|v| v.as_str())
+                .map(|value| value.to_string()))
+            .collect();
+        let mut all = !keys.is_empty() && keys.iter().all(|key| self.sync_selected.contains(key));
+        sync_cell(&mut child, cols.check, cols.row_h, |ui| {
+            if ui.checkbox(&mut all, "").changed() {
+                for key in &keys {
+                    if all { self.sync_selected.insert(key.clone()); }
+                    else { self.sync_selected.remove(key); }
+                }
+            }
+        });
+        let name_suffix = if self.sync_sort_col == 0 {
+            match self.sync_sort_mode { 1 => " ▴", 2 => " ▾", _ => "" }
+        } else { "" };
+        let left_suffix = if self.sync_sort_col == 1 { sync_sort_suffix(self.sync_sort_mode) } else { "" };
+        let right_suffix = if self.sync_sort_col == 2 { sync_sort_suffix(self.sync_sort_mode) } else { "" };
+        sync_cell(&mut child, cols.photo, cols.row_h, |ui| {
+            let label = egui::Label::new(
+                RichText::new(format!("Photo / folder{}", name_suffix)).strong().color(TXT).size(12.5))
+                .sense(egui::Sense::click()).truncate(true);
+            if ui.add(label).clicked() {
+                self.sync_sort_col = 0;
+                self.sync_sort_mode = match self.sync_sort_mode { 1 => 2, 2 => 0, _ => 1 };
+            }
+        });
+        sync_cell(&mut child, cols.left, cols.row_h, |ui| {
+            let label = egui::Label::new(
+                RichText::new(format!("Left details{}", left_suffix)).strong().color(TXT).size(12.5))
+                .sense(egui::Sense::click()).truncate(true);
+            if ui.add(label).clicked() {
+                if self.sync_sort_col != 1 {
+                    self.sync_sort_col = 1;
+                    self.sync_sort_mode = 1;
+                } else {
+                    self.sync_sort_mode = match self.sync_sort_mode { 1 => 2, 2 => 3, 3 => 4, 4 => 0, _ => 1 };
+                }
+            }
+        });
+        sync_cell(&mut child, cols.action, cols.row_h, |ui| {
+            ui.label(RichText::new("Action").strong().color(TXT).size(12.5));
+        });
+        sync_cell(&mut child, cols.right, cols.row_h, |ui| {
+            let label = egui::Label::new(
+                RichText::new(format!("Right details{}", right_suffix)).strong().color(TXT).size(12.5))
+                .sense(egui::Sense::click()).truncate(true);
+            if ui.add(label).clicked() {
+                if self.sync_sort_col != 2 {
+                    self.sync_sort_col = 2;
+                    self.sync_sort_mode = 1;
+                } else {
+                    self.sync_sort_mode = match self.sync_sort_mode { 1 => 2, 2 => 3, 3 => 4, 4 => 0, _ => 1 };
+                }
+            }
+        });
+        sync_cell(&mut child, cols.status, cols.row_h, |ui| {
+            ui.label(RichText::new("Status").strong().color(TXT).size(12.5));
+        });
+    }
+
+    /// One row of the table: box, path, both details with size and
+    /// date, the three action buttons in the middle column and the
+    /// status badge, all in fixed-width cells so they line up.
+    fn sync_data_row(&mut self, ui: &mut egui::Ui, cols: SyncColumns, index: usize, busy: bool, pending: &mut Option<HashMap<String, String>>) {
+        let Some(source) = self.sync_rows.get(index).cloned() else { return };
+        let key = source.get("relative_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let status = source.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let display = sync_display_path(&source).to_string();
+        let selected = self.sync_selected.contains(&key);
+        let row_w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, cols.row_h), egui::Sense::click());
+        if selected {
+            ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(43, 56, 72));
+        } else if resp.hovered() {
+            ui.painter().rect_filled(rect, 0.0, CELL_BG_HI);
+        }
+        ui.painter().line_segment(
+            [egui::pos2(rect.left(), rect.bottom() - 0.5), egui::pos2(rect.right(), rect.bottom() - 0.5)],
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(54, 54, 54)),
+        );
+        let mut child = ui.child_ui(rect, egui::Layout::left_to_right(egui::Align::Center));
+        child.spacing_mut().item_spacing.x = cols.gap;
+        sync_cell(&mut child, cols.check, cols.row_h, |ui| {
+            let mut ticked = selected;
+            if ui.checkbox(&mut ticked, "").changed() {
+                if ticked { self.sync_selected.insert(key.clone()); }
+                else { self.sync_selected.remove(&key); }
+            }
+        });
+        sync_cell(&mut child, cols.photo, cols.row_h, |ui| {
+            let (icon, _) = ui.allocate_exact_size(egui::vec2(15.0, 12.0), egui::Sense::hover());
+            ui.painter().rect_filled(icon, 2.0, Color32::from_rgb(74, 90, 104));
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(icon.min + egui::vec2(2.0, 2.0), egui::vec2(4.0, 4.0)),
+                1.0, Color32::from_rgb(236, 214, 146));
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    icon.min + egui::vec2(2.0, icon.size().y - 5.0),
+                    egui::vec2(icon.size().x - 4.0, 3.0)),
+                1.0, Color32::from_rgb(116, 150, 128));
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(display.as_str()).color(TXT).size(13.0)).truncate(true));
+        });
+        let (left_text, left_missing) = sync_detail_text(&source, "left_photo");
+        sync_cell(&mut child, cols.left, cols.row_h, |ui| {
+            ui.add(egui::Label::new(RichText::new(left_text.as_str())
+                .color(if left_missing { MUTED } else { TXT }).size(12.5)).truncate(true));
+        });
+        let failed = status == "Failed";
+        sync_cell(&mut child, cols.action, cols.row_h, |ui| {
+            ui.add_enabled_ui(!busy && !failed, |ui| {
+                for (symbol, direction, hover) in [
+                    ("◀", "left", "Copy the right-hand file over the left-hand one now"),
+                    ("=", "keep", "Keep both sides different"),
+                    ("▶", "right", "Copy the left-hand file over the right-hand one now"),
+                ] {
+                    let button = egui::Button::new(
+                        RichText::new(symbol).color(TXT).size(13.0))
+                        .fill(Color32::from_rgb(56, 56, 56));
+                    if ui.add_sized([34.0, 22.0], button).on_hover_text(hover).clicked() {
+                        *pending = Some(HashMap::from([(key.clone(), direction.to_string())]));
+                    }
+                }
+            });
+        });
+        let (right_text, right_missing) = sync_detail_text(&source, "right_photo");
+        sync_cell(&mut child, cols.right, cols.row_h, |ui| {
+            ui.add(egui::Label::new(RichText::new(right_text.as_str())
+                .color(if right_missing { MUTED } else { TXT }).size(12.5)).truncate(true));
+        });
+        sync_cell(&mut child, cols.status, cols.row_h, |ui| {
+            sync_pill(ui, sync_status_text(status), sync_status_color(status));
+        });
+        if resp.clicked() {
+            if self.sync_selected.contains(&key) { self.sync_selected.remove(&key); }
+            else { self.sync_selected.insert(key.clone()); }
+        }
+        let mut tip = display;
+        tip.push_str(&format!("\nLeft: {left_text}"));
+        tip.push_str(&format!("\nRight: {right_text}"));
+        if let Some(error) = source.get("error").and_then(|v| v.as_str()) {
+            tip.push_str(&format!("\nFailed: {error}"));
+        }
+        resp.on_hover_text(tip);
+    }
+
+    /// Tools -> Find Duplicates, popup one: the folder with a picker,
+    /// like Sync Photos.
+    fn duplicate_folder_window(&mut self, ctx: &Context) {
+        let mut close = false;
+        let content_w = (ctx.screen_rect().width() * 0.70).clamp(480.0, 960.0);
+        egui::Window::new("Find Duplicates")
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .fixed_pos(modal_center(ctx))
+            .constrain_to(ctx.screen_rect())
+            .show(ctx, |ui| {
+                ui.set_width(content_w);
+                ui.label(RichText::new("Exact-byte duplicate photos only. Backups and protected folders are excluded from removal suggestions.").color(TXT));
+                let browse_w = 86.0;
+                let field_w = content_w - browse_w - ui.spacing().item_spacing.x;
+                ui.label(RichText::new("Folder").color(TXT));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.duplicate_folder).desired_width(field_w));
+                    if ui.add_sized([browse_w, 22.0], egui::Button::new("Browse...")).clicked() {
+                        let mut dialog = rfd::FileDialog::new().set_title("Folder to scan for duplicates");
+                        if let Some(dir) = picker_start_dir(&self.duplicate_folder) {
+                            dialog = dialog.set_directory(dir);
+                        }
+                        if let Some(folder) = dialog.pick_folder() {
+                            self.duplicate_folder = folder.display().to_string();
+                        }
+                    }
+                });
+                let busy = self.photo_scan_running == Some("duplicates");
+                ui.horizontal(|ui| {
+                    let scan = egui::Button::new(RichText::new("Find exact duplicates").strong().color(Color32::WHITE)).fill(BLUE);
+                    if ui.add_enabled(!busy, scan).clicked() {
+                        let folder = self.duplicate_folder.trim().to_string();
+                        if folder.is_empty() {
+                            self.duplicate_result = "Choose a folder first.".to_string();
+                        } else {
+                            let mut params = automation::jobj(vec![]);
+                            params.set("folder", automation::jstr(folder));
+                            params.set("recursive", automation::Json::Bool(true));
+                            self.duplicate_result.clear();
+                            self.duplicate_apply_status.clear();
+                            self.duplicate_rows.clear();
+                            self.duplicate_group_count = 0;
+                            self.duplicate_scanned = 0;
+                            self.duplicate_selected.clear();
+                            self.duplicate_keeper.clear();
+                            self.duplicate_plan_id.clear();
+                            self.duplicate_stage = 1;
+                            self.start_photo_scan("duplicates", "thundercraft_find_duplicates", params);
+                        }
+                    }
+                    if ui.button("Close").clicked() { close = true; }
+                });
+                if !self.duplicate_result.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&self.duplicate_result).color(ORANGE));
+                }
+            });
+        if close { self.show_duplicate_finder = false; }
+    }
+
+    /// Tools -> Find Duplicates, popup two: the scanning screen while
+    /// the scan runs, then the duplicate table.
+    fn duplicate_results_window(&mut self, ctx: &Context) {
+        let mut close = false;
+        let mut back = false;
+        let mut apply_now = false;
+        let screen = ctx.screen_rect();
+        let content_w = (screen.width() * 0.90).clamp(960.0, 1360.0);
+        let busy = self.photo_scan_running == Some("duplicates");
+        if self.duplicate_sort_dirty && !busy {
+            self.duplicate_sort_dirty = false;
+            self.duplicate_sort_rows();
+        }
+        if busy {
+            ctx.set_cursor_icon(egui::CursorIcon::Progress);
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        egui::Window::new("Find Duplicates — Results")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(content_w)
+            .min_width(900.0)
+            .min_height(420.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .fixed_pos(modal_center(ctx))
+            .constrain_to(screen)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Folder: ").strong().color(TXT));
+                    ui.label(RichText::new(self.duplicate_folder.as_str()).strong().color(BLUE));
+                });
+                if busy {
+                    let dots = match ((ctx.input(|i| i.time) * 2.0) as u64) % 4 { 0 => ".", 1 => "..", _ => "..." };
+                    let scanned = crate::photo_library::scan_progress();
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(format!("Scanning{dots}")).strong().color(TXT).size(15.0));
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("{} scanned", fmt_count(scanned))).color(MUTED).size(12.5));
+                    ui.add_space(12.0);
+                    let info = "Hashing every photo in the folder. The table opens when the scan is done.".to_string();
+                    let box_w = (ui.available_width() - 20.0).max(160.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(36, 52, 70))
+                        .rounding(4.0)
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(box_w);
+                            ui.label(RichText::new(&info).color(Color32::from_rgb(172, 206, 236)));
+                        });
+                } else {
+                    let marked = self.duplicate_marked_count();
+                    ui.horizontal(|ui| {
+                        sync_chip(ui, &format!("{} scanned", fmt_count(self.duplicate_scanned)),
+                            Color32::from_rgb(34, 54, 78), Color32::from_rgb(152, 202, 250));
+                        sync_chip(ui, &format!("{} groups", self.duplicate_group_count),
+                            Color32::from_rgb(56, 56, 56), TXT);
+                        sync_chip(ui, &format!("{} files", self.duplicate_rows.len()),
+                            Color32::from_rgb(56, 56, 56), TXT);
+                        if marked > 0 {
+                            sync_chip(ui, &format!("{} marked to remove", marked),
+                                Color32::from_rgb(78, 40, 36), Color32::from_rgb(246, 170, 150));
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_source("duplicate_results_rows")
+                        .max_height(360.0)
+                        .auto_shrink([false, true])
+                        .show_rows(ui, SYNC_ROW_H, self.duplicate_rows.len() + 1, |ui, range| {
+                            let cols = dup_columns(ui);
+                            for index in range {
+                                if index == 0 {
+                                    self.duplicate_header_row(ui, cols);
+                                } else {
+                                    self.duplicate_data_row(ui, cols, index - 1, busy);
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.duplicate_protected_opt_in, RichText::new("Allow removing protected copies (backups and protected folders)").color(TXT));
+                    let info = if self.duplicate_rows.is_empty() {
+                        "Nothing to review. Change the folder to scan another one.".to_string()
+                    } else {
+                        "Tick files to remove, or tick Keep to remove every other copy in that group. Remove deletes the marked files now.".to_string()
+                    };
+                    let box_w = (ui.available_width() - 20.0).max(160.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(36, 52, 70))
+                        .rounding(4.0)
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(box_w);
+                            ui.label(RichText::new(&info).color(Color32::from_rgb(172, 206, 236)));
+                        });
+                    ui.horizontal(|ui| {
+                        let remove = egui::Button::new(RichText::new("Remove marked files").strong().color(Color32::WHITE)).fill(BLUE);
+                        if ui.add_enabled(marked > 0, remove).on_hover_text("Delete the marked copies now").clicked() {
+                            apply_now = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Done").clicked() { close = true; }
+                            if ui.button("Change folder").clicked() { back = true; }
+                        });
+                    });
+                    if !self.duplicate_apply_status.is_empty() {
+                        ui.add_space(4.0);
+                        let good = self.duplicate_apply_status.starts_with("Removed")
+                            && !self.duplicate_apply_status.contains("failed")
+                            && !self.duplicate_apply_status.contains("Failed");
+                        ui.label(RichText::new(&self.duplicate_apply_status).color(if good { TXT } else { ORANGE }));
+                    }
+                    if !self.duplicate_result.is_empty() {
+                        ui.add_space(2.0);
+                        ui.label(RichText::new(&self.duplicate_result).size(11.5).color(MUTED));
+                    }
+                }
+            });
+        if apply_now { self.duplicate_apply_now(); }
+        if close { self.show_duplicate_finder = false; }
+        if back { self.duplicate_stage = 0; }
+    }
+
+    /// Number of files the current ticks mark for removal.
+    fn duplicate_marked_count(&self) -> usize {
+        let mut members: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        let mut marked: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+        for row in &self.duplicate_rows {
+            if row.get("status").and_then(|v| v.as_str()) == Some("Failed") { continue; }
+            let group = dup_u64(row, "group") as usize;
+            let path = dup_str(row, "path");
+            *members.entry(group).or_insert(0) += 1;
+            let is_marked = match self.duplicate_keeper.get(&group) {
+                Some(keeper) => keeper != path,
+                None => self.duplicate_selected.contains(path),
+            };
+            if is_marked { *marked.entry(group).or_insert(0) += 1; }
+        }
+        marked.iter().filter(|(group, count)| members.get(group).copied().unwrap_or(0) >= 2 && **count > 0)
+            .map(|(_, count)| *count).sum()
+    }
+
+    /// Files marked for removal, one entry per group that has any.
+    /// Returns (group number, file hash, keeper path, removal paths).
+    fn duplicate_removals(&self) -> Result<Vec<(usize, String, String, Vec<String>)>, String> {
+        let mut groups: std::collections::BTreeMap<usize, Vec<(String, String)>> = std::collections::BTreeMap::new();
+        for row in &self.duplicate_rows {
+            if row.get("status").and_then(|v| v.as_str()) == Some("Failed") { continue; }
+            let group = dup_u64(row, "group") as usize;
+            let path = dup_str(row, "path").to_string();
+            if path.is_empty() { continue; }
+            let file_hash = dup_str(row, "file_hash").to_string();
+            groups.entry(group).or_default().push((path, file_hash));
+        }
+        let mut out = Vec::new();
+        for (group, members) in groups {
+            if members.len() < 2 { continue; }
+            let keeper_set = self.duplicate_keeper.get(&group)
+                .filter(|keeper| members.iter().any(|(path, _)| path == *keeper))
+                .cloned();
+            let (keeper, removals) = if let Some(keeper) = keeper_set {
+                let removals = members.iter()
+                    .filter(|(path, _)| *path != keeper)
+                    .map(|(path, _)| path.clone()).collect::<Vec<_>>();
+                (keeper, removals)
+            } else {
+                let removals: Vec<String> = members.iter()
+                    .filter(|(path, _)| self.duplicate_selected.contains(path))
+                    .map(|(path, _)| path.clone()).collect();
+                if removals.is_empty() { continue; }
+                if removals.len() >= members.len() {
+                    return Err(format!("Group {group}: keep at least one copy."));
+                }
+                let keeper = members.iter().map(|(path, _)| path.clone())
+                    .find(|path| !removals.contains(path)).unwrap_or_default();
+                (keeper, removals)
+            };
+            if removals.is_empty() { continue; }
+            let file_hash = members.iter().find(|(path, _)| *path == keeper)
+                .map(|(_, hash)| hash.clone()).unwrap_or_default();
+            out.push((group, file_hash, keeper, removals));
+        }
+        Ok(out)
+    }
+
+    /// Remove the marked duplicates now, through the same engine the
+    /// automation uses. Finished rows leave the table; failed rows
+    /// stay marked Failed.
+    fn duplicate_apply_now(&mut self) {
+        if self.photo_scan_running == Some("duplicates") { return; }
+        if self.duplicate_plan_id.is_empty() {
+            self.duplicate_apply_status = "Run a scan first.".to_string();
+            return;
+        }
+        let groups = match self.duplicate_removals() {
+            Ok(groups) if !groups.is_empty() => groups,
+            Ok(_) => {
+                self.duplicate_apply_status = "Mark at least one file to remove first.".to_string();
+                return;
+            }
+            Err(error) => {
+                self.duplicate_apply_status = error;
+                return;
+            }
+        };
+        let mut completed = 0usize;
+        let mut failed = 0usize;
+        let mut removed: HashSet<String> = HashSet::new();
+        let mut errors: HashMap<String, String> = HashMap::new();
+        let mut failures: Vec<String> = Vec::new();
+        let mut done_groups: HashSet<usize> = HashSet::new();
+        for (group, file_hash, keeper, removals) in groups {
+            let mut params = automation::jobj(vec![]);
+            params.set("plan_id", automation::jstr(self.duplicate_plan_id.clone()));
+            params.set("confirm", automation::Json::Bool(true));
+            params.set("file_hash", automation::jstr(file_hash));
+            params.set("keeper", automation::jstr(keeper));
+            params.set("removals", automation::Json::Arr(removals.iter().cloned().map(automation::jstr).collect()));
+            params.set("protected_opt_in", automation::Json::Bool(self.duplicate_protected_opt_in));
+            match automation::execute_tool("thundercraft_apply_photo_plan", &params) {
+                Ok(result) => {
+                    completed += result.get("completed").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+                    failed += result.get("failed").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+                    let outcomes = result.get("results").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+                    for outcome in &outcomes {
+                        let destination = outcome.get("destination").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let status = outcome.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                        let message = outcome.get("message").and_then(|v| v.as_str()).unwrap_or("action failed").to_string();
+                        if status == "completed" {
+                            removed.insert(destination);
+                        } else {
+                            errors.entry(destination).or_insert(message);
+                        }
+                    }
+                    done_groups.insert(group);
+                }
+                Err(error) => failures.push(format!("Failed: Group {group}: {error}")),
+            }
+        }
+        if !removed.is_empty() {
+            self.duplicate_rows.retain(|row| {
+                let path = dup_str(row, "path");
+                !removed.contains(path)
+            });
+        }
+        for row in self.duplicate_rows.iter_mut() {
+            let path = dup_str(row, "path").to_string();
+            if let Some(message) = errors.get(&path) {
+                row.set("status", automation::jstr("Failed"));
+                row.set("error", automation::jstr(message.clone()));
+            }
+        }
+        for group in &done_groups {
+            self.duplicate_keeper.remove(group);
+            let paths: Vec<String> = self.duplicate_rows.iter()
+                .filter(|row| dup_u64(row, "group") as usize == *group)
+                .filter_map(|row| row.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .collect();
+            for path in paths { self.duplicate_selected.remove(&path); }
+        }
+        // A group that is down to its keeper alone is no longer a
+        // duplicate group: drop that row too.
+        let mut counts: HashMap<usize, usize> = HashMap::new();
+        for row in &self.duplicate_rows {
+            *counts.entry(dup_u64(row, "group") as usize).or_insert(0) += 1;
+        }
+        self.duplicate_rows.retain(|row| counts.get(&(dup_u64(row, "group") as usize)).copied().unwrap_or(0) >= 2);
+        // Renumber the remaining groups 1..N and move the keepers.
+        let mut old_groups: Vec<usize> = self.duplicate_rows.iter().map(|row| dup_u64(row, "group") as usize).collect();
+        old_groups.sort();
+        old_groups.dedup();
+        let mapping: HashMap<usize, usize> = old_groups.iter().enumerate().map(|(index, old)| (*old, index + 1)).collect();
+        let old_keeper = std::mem::take(&mut self.duplicate_keeper);
+        for (old, path) in old_keeper {
+            if let Some(new) = mapping.get(&old) { self.duplicate_keeper.insert(*new, path); }
+        }
+        for row in self.duplicate_rows.iter_mut() {
+            let old = dup_u64(row, "group") as usize;
+            if let Some(new) = mapping.get(&old) { row.set("group", automation::jnum(*new as f64)); }
+        }
+        self.duplicate_group_count = mapping.len();
+        self.duplicate_sort_dirty = true;
+        self.duplicate_apply_status = if !failures.is_empty() {
+            failures.join("\n")
+        } else if failed > 0 {
+            format!("Removed {completed} file(s), {failed} failed.")
+        } else {
+            format!("Removed {completed} file(s).")
+        };
+    }
+
+    /// Sort rows inside each group only. Groups stay in order.
+    fn duplicate_sort_rows(&mut self) {
+        let col = self.duplicate_sort_col;
+        let mode = self.duplicate_sort_mode;
+        self.duplicate_rows.sort_by(|a, b| {
+            match dup_u64(a, "group").cmp(&dup_u64(b, "group")) {
+                std::cmp::Ordering::Equal => {
+                    if mode == 0 {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        let base = dup_compare(a, b, col);
+                        if mode == 2 { base.reverse() } else { base }
+                    }
+                }
+                other => other,
+            }
+        });
+    }
+
+    /// Header of the duplicate table. Clicking a column sorts inside
+    /// each group: ascending, then descending, then off.
+    fn duplicate_header_row(&mut self, ui: &mut egui::Ui, cols: DupColumns) {
+        let row_w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(row_w, cols.row_h), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(46, 46, 46));
+        ui.painter().line_segment(
+            [egui::pos2(rect.left(), rect.bottom() - 0.5), egui::pos2(rect.right(), rect.bottom() - 0.5)],
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(84, 84, 84)),
+        );
+        let suffix = |col: u8| -> &'static str {
+            if self.duplicate_sort_col == col {
+                match self.duplicate_sort_mode { 1 => " ▴", 2 => " ▾", _ => "" }
+            } else { "" }
+        };
+        let headers: [(&str, f32, Option<u8>, &str); 9] = [
+            ("Del", cols.del, None, "Delete this file"),
+            ("Keep", cols.keep, None, "Delete all copies in this group except this one"),
+            ("File name", cols.name, Some(0), "Sort inside each group by file name"),
+            ("Folder", cols.folder, Some(1), "Sort inside each group by folder"),
+            ("Group", cols.group, None, "Duplicate group"),
+            ("Created", cols.created, Some(2), "Sort inside each group by created date"),
+            ("Modified", cols.modified, Some(3), "Sort inside each group by modified date"),
+            ("Date taken", cols.taken, Some(4), "Sort inside each group by date taken"),
+            ("Type", cols.kind, Some(5), "Sort inside each group by file type"),
+        ];
+        let mut sort_click: Option<u8> = None;
+        let mut child = ui.child_ui(rect, egui::Layout::left_to_right(egui::Align::Center));
+        child.spacing_mut().item_spacing.x = cols.gap;
+        for (title, width, sort, hover) in headers {
+            let suffix = sort.map(|col| suffix(col)).unwrap_or("");
+            sync_cell(&mut child, width, cols.row_h, |ui| {
+                let text = format!("{title}{suffix}");
+                if let Some(col) = sort {
+                    let label = egui::Label::new(RichText::new(text).strong().color(TXT).size(11.5))
+                        .sense(egui::Sense::click()).truncate(true);
+                    let resp = ui.add(label);
+                    if resp.clicked() { sort_click = Some(col); }
+                    resp.on_hover_text(hover);
+                } else {
+                    let resp = ui.add(egui::Label::new(RichText::new(text).strong().color(TXT).size(11.5)).truncate(true));
+                    resp.on_hover_text(hover);
+                }
+            });
+        }
+        if let Some(col) = sort_click {
+            if self.duplicate_sort_col == col {
+                self.duplicate_sort_mode = match self.duplicate_sort_mode { 1 => 2, 2 => 0, _ => 1 };
+                if self.duplicate_sort_mode == 0 { self.duplicate_sort_col = 0; }
+            } else {
+                self.duplicate_sort_col = col;
+                self.duplicate_sort_mode = 1;
+            }
+            self.duplicate_sort_dirty = true;
+        }
+    }
+
+    /// One duplicate row: the two boxes, then the file facts. Rows of
+    /// one group share a background so groups read as blocks.
+    fn duplicate_data_row(&mut self, ui: &mut egui::Ui, cols: DupColumns, index: usize, busy: bool) {
+        let Some(row) = self.duplicate_rows.get(index).cloned() else { return };
+        let path = dup_str(&row, "path").to_string();
+        let group = dup_u64(&row, "group") as usize;
+        let failed = row.get("status").and_then(|v| v.as_str()) == Some("Failed");
+        let keeper = self.duplicate_keeper.get(&group).cloned();
+        let keeper_active = keeper.is_some();
+        let is_keeper = keeper.as_deref() == Some(path.as_str());
+        let marked = !failed && if keeper_active { !is_keeper } else { self.duplicate_selected.contains(&path) };
+        let row_w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(row_w, cols.row_h), egui::Sense::hover());
+        let even = group % 2 == 0;
+        let bg = if failed {
+            Color32::from_rgb(74, 38, 38)
+        } else if marked {
+            if even { Color32::from_rgb(58, 44, 50) } else { Color32::from_rgb(50, 38, 42) }
+        } else if resp.hovered() {
+            if even { Color32::from_rgb(48, 58, 70) } else { Color32::from_rgb(44, 50, 56) }
+        } else if even {
+            Color32::from_rgb(40, 50, 62)
+        } else {
+            Color32::from_rgb(34, 36, 40)
+        };
+        ui.painter().rect_filled(rect, 0.0, bg);
+        ui.painter().line_segment(
+            [egui::pos2(rect.left(), rect.bottom() - 0.5), egui::pos2(rect.right(), rect.bottom() - 0.5)],
+            egui::Stroke::new(1.0_f32, Color32::from_rgb(54, 54, 54)),
+        );
+        let mut child = ui.child_ui(rect, egui::Layout::left_to_right(egui::Align::Center));
+        child.spacing_mut().item_spacing.x = cols.gap;
+        let failed_local = failed;
+        sync_cell(&mut child, cols.del, cols.row_h, |ui| {
+            let mut ticked = if keeper_active { !is_keeper && !failed_local } else { self.duplicate_selected.contains(&path) };
+            ui.add_enabled_ui(!busy && !failed_local && !keeper_active, |ui| {
+                if ui.checkbox(&mut ticked, "").on_hover_text("Delete this file").changed() {
+                    if ticked { self.duplicate_selected.insert(path.clone()); }
+                    else { self.duplicate_selected.remove(&path); }
+                }
+            });
+        });
+        sync_cell(&mut child, cols.keep, cols.row_h, |ui| {
+            let mut keep_this = is_keeper;
+            ui.add_enabled_ui(!busy && !failed_local, |ui| {
+                if ui.checkbox(&mut keep_this, "").on_hover_text("Delete all copies in this group except this one").changed() {
+                    if keep_this {
+                        let paths: Vec<String> = self.duplicate_rows.iter()
+                            .filter(|other| dup_u64(other, "group") as usize == group)
+                            .filter_map(|other| other.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                            .collect();
+                        for other_path in paths { self.duplicate_selected.remove(&other_path); }
+                        self.duplicate_keeper.insert(group, path.clone());
+                    } else {
+                        self.duplicate_keeper.remove(&group);
+                    }
+                }
+            });
+        });
+        let cells: [(&str, &str, f32); 7] = [
+            ("name", dup_str(&row, "name"), cols.name),
+            ("folder", dup_str(&row, "folder"), cols.folder),
+            ("group", "", cols.group),
+            ("created_text", dup_str(&row, "created_text"), cols.created),
+            ("modified_text", dup_str(&row, "modified_text"), cols.modified),
+            ("taken_text", dup_str(&row, "taken_text"), cols.taken),
+            ("file_type", dup_str(&row, "file_type"), cols.kind),
+        ];
+        let group_text = group.to_string();
+        for (key, text, width) in cells {
+            let shown: &str = match key {
+                "group" => &group_text,
+                _ => text,
+            };
+            let muted = key == "folder" || key == "created_text" || key == "modified_text" || key == "taken_text";
+            sync_cell(&mut child, width, cols.row_h, |ui| {
+                ui.add(egui::Label::new(RichText::new(shown)
+                    .color(if muted { Color32::from_rgb(190, 190, 190) } else { TXT })
+                    .size(if key == "name" { 12.0 } else { 11.5 })).truncate(true));
+            });
+        }
+        let mut tip = path.clone();
+        let policy = dup_str(&row, "policy");
+        if policy != "Eligible" && !policy.is_empty() {
+            tip.push_str(&format!("\n{policy}"));
+        }
+        if let Some(error) = row.get("error").and_then(|v| v.as_str()) {
+            tip.push_str(&format!("\nFailed: {error}"));
+        }
+        resp.on_hover_text(tip);
+    }
+
     fn dialogs(&mut self, ctx: &Context) {
         self.auto_describe_window(ctx);
+        if self.show_sync_photos {
+            // Two popups instead of one long dialog: the folder
+            // picker first, and Preview replaces it with the review
+            // table drawn from the person's mockup.
+            if self.sync_stage == 1 {
+                self.sync_review_window(ctx);
+            } else {
+                self.sync_photos_window(ctx);
+            }
+        }
+        if self.show_duplicate_finder {
+            if self.duplicate_stage == 1 {
+                self.duplicate_results_window(ctx);
+            } else {
+                self.duplicate_folder_window(ctx);
+            }
+        }
         if self.show_settings {
             // Settings: the blurry/subjectless nudges. Each tick
             // saves at once (remembered in settings.txt), so the
@@ -14120,12 +15384,92 @@ impl ImageApp {
                                     let res = self.photo_cache.as_ref().and_then(|c| c.lock().ok().map(|g| g.compact()));
                                     self.cache_maint_msg = match res {
                                         Some(Ok((before, after))) => format!(
-                                            "Compacted the database file: {} → {} ({} reclaimed).",
+                                            "Compacted the database file: {} » {} ({} reclaimed).",
                                             fmt_size(before), fmt_size(after), fmt_size(before.saturating_sub(after))
                                         ),
                                         Some(Err(e)) => format!("Compact failed: {}", e),
                                         None => "The cache is not available.".to_string(),
                                     };
+                                }
+                                if ui.button("List Quarantine").clicked() {
+                                    match crate::photo_safety::list_quarantine_items() {
+                                        Ok(items) => {
+                                            self.quarantine_items = items;
+                                            if let Some(selected) = self.quarantine_selected.as_ref() {
+                                                if !self.quarantine_items.contains(selected) { self.quarantine_selected = None; }
+                                            }
+                                            self.cache_maint_msg = if self.quarantine_items.is_empty() {
+                                                "Quarantine is empty.".to_string()
+                                            } else {
+                                                format!("Quarantine has {} item(s).", self.quarantine_items.len())
+                                            };
+                                        },
+                                        Err(error) => self.cache_maint_msg = error,
+                                    }
+                                }
+                                ui.checkbox(&mut self.cache_confirm_purge_quarantine, RichText::new("Confirm quarantine purge").color(TXT));
+                                if ui.button("Purge Quarantine").clicked() {
+                                    if !self.cache_confirm_purge_quarantine {
+                                        self.cache_maint_msg = "Tick Confirm quarantine purge before purging retained copies.".to_string();
+                                    } else {
+                                        match crate::photo_safety::list_quarantine_items() {
+                                            Ok(items) => {
+                                                let mut purged = 0usize;
+                                                let mut failed = 0usize;
+                                                for item in items {
+                                                    match crate::photo_safety::purge_quarantine(&item) {
+                                                        Ok(_) => purged += 1,
+                                                        Err(_) => failed += 1,
+                                                    }
+                                                }
+                                                self.cache_confirm_purge_quarantine = false;
+                                                self.cache_maint_msg = format!("Quarantine purge: {purged} removed, {failed} failed.");
+                                            }
+                                            Err(error) => self.cache_maint_msg = error,
+                                        }
+                                    }
+                                }
+                                ui.separator();
+                                ui.label(RichText::new("Restore quarantine item").strong().color(TXT));
+                                egui::ComboBox::from_id_source("quarantine_restore_item")
+                                    .selected_text(self.quarantine_selected.as_ref()
+                                        .map(|path| path.display().to_string())
+                                        .unwrap_or_else(|| "Select a retained file".to_string()))
+                                    .show_ui(ui, |ui| {
+                                        for item in &self.quarantine_items {
+                                            if ui.selectable_label(
+                                                self.quarantine_selected.as_ref() == Some(item),
+                                                item.display().to_string(),
+                                            ).clicked() {
+                                                self.quarantine_selected = Some(item.clone());
+                                            }
+                                        }
+                                    });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Restore destination").color(TXT));
+                                    ui.text_edit_singleline(&mut self.quarantine_restore_destination);
+                                });
+                                if ui.button("Restore").clicked() {
+                                    let Some(quarantine) = self.quarantine_selected.clone() else {
+                                        self.cache_maint_msg = "Select a quarantine item first.".to_string();
+                                        return;
+                                    };
+                                    let destination = self.quarantine_restore_destination.trim();
+                                    if destination.is_empty() {
+                                        self.cache_maint_msg = "Enter a destination file path for restore.".to_string();
+                                    } else {
+                                        match crate::photo_safety::restore_quarantine(&quarantine, Path::new(destination)) {
+                                            Ok(_) => {
+                                                self.cache_maint_msg = format!("Restored quarantine item to {}", destination);
+                                                self.quarantine_selected = None;
+                                                self.quarantine_restore_destination.clear();
+                                                if let Ok(items) = crate::photo_safety::list_quarantine_items() {
+                                                    self.quarantine_items = items;
+                                                }
+                                            }
+                                            Err(error) => self.cache_maint_msg = error,
+                                        }
+                                    }
                                 }
                                 if ui.button("Remove Missing Files...").clicked() {
                                     let _busy = BusyCursor::new();
@@ -14145,7 +15489,7 @@ impl ImageApp {
                                         .unwrap_or((0, None));
                                     self.face_refresh();
                                     let compact_note = match compacted {
-                                        Some((before, after)) => format!(" Face database compacted: {} → {} ({} reclaimed).", fmt_size(before), fmt_size(after), fmt_size(before.saturating_sub(after))),
+                                        Some((before, after)) => format!(" Face database compacted: {} » {} ({} reclaimed).", fmt_size(before), fmt_size(after), fmt_size(before.saturating_sub(after))),
                                         None => String::new(),
                                     };
                                     self.cache_maint_msg = format!(
@@ -14185,7 +15529,7 @@ impl ImageApp {
                                         }));
                                         self.cache_maint_msg = match res {
                                             Some(Ok((n, (before, after)))) => format!(
-                                                "Removed {n} ignored / “not a face” face record(s) and compacted the face database: {} → {} ({} reclaimed). Scanning those photos again with face recognition on will store the faces again.",
+                                                "Removed {n} ignored / “not a face” face record(s) and compacted the face database: {} » {} ({} reclaimed). Scanning those photos again with face recognition on will store the faces again.",
                                                 fmt_size(before), fmt_size(after), fmt_size(before.saturating_sub(after))
                                             ),
                                             Some(Err(e)) => format!("Face cleanup failed: {}", e),
@@ -14204,7 +15548,7 @@ impl ImageApp {
                                     let res = self.face_store.as_ref().and_then(|sa| sa.lock().ok().map(|st| st.compact()));
                                     self.cache_maint_msg = match res {
                                         Some(Ok((before, after))) => format!(
-                                            "Compacted the face database: {} → {} ({} reclaimed).",
+                                            "Compacted the face database: {} » {} ({} reclaimed).",
                                             fmt_size(before), fmt_size(after), fmt_size(before.saturating_sub(after))
                                         ),
                                         Some(Err(e)) => format!("Face compact failed: {}", e),
@@ -15850,7 +17194,7 @@ impl ImageApp {
                         }
                         if self.rn_help_open {
                             egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.label(RichText::new("Template:  * = original name · each run of # = a number (or letter), padded to the run's width, e.g. Photo_### → Photo_001 · Insert Metadata... opens Choose Properties (EXIF, IPTC, File Properties and Image Attributes) and inserts the ticked properties at the cursor as <Group:Property>, e.g. <Image Attributes:Height> by <Image Attributes:Width> → 1080 by 1631 · {DateTaken}, {YYYY}, {MM}, {DD}, {Width}, {Height} also insert photo facts. Search and Replace runs after the Template, then the File name case. Enter starts the rename, Esc cancels.").color(ink).size(12.0));
+                                ui.label(RichText::new("Template:  * = original name · each run of # = a number (or letter), padded to the run's width, e.g. Photo_### » Photo_001 · Insert Metadata... opens Choose Properties (EXIF, IPTC, File Properties and Image Attributes) and inserts the ticked properties at the cursor as <Group:Property>, e.g. <Image Attributes:Height> by <Image Attributes:Width> » 1080 by 1631 · {DateTaken}, {YYYY}, {MM}, {DD}, {Width}, {Height} also insert photo facts. Search and Replace runs after the Template, then the File name case. Enter starts the rename, Esc cancels.").color(ink).size(12.0));
                             });
                         }
                         ui.add_space(4.0);
@@ -16562,6 +17906,7 @@ impl eframe::App for ImageApp {
         // it runs so the folder fills in progressively (and the
         // window stays responsive) instead of arriving all at once.
         self.poll_folder_load();
+        self.poll_photo_scan();
         self.note_mode_transition();
         // Background convert worker: fold in its progress/finish
         // events so the box paints while it encodes.
@@ -16574,6 +17919,9 @@ impl eframe::App for ImageApp {
         // Face indexing worker: fold in progress/finish (faces.rs).
         self.face_poll(ctx);
         self.publish_control_snapshot();
+        if self.photo_scan_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         if self.folder_loading {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
@@ -16718,6 +18066,260 @@ fn fmt_date_day(ts: u64) -> String {
     match chrono::DateTime::from_timestamp(ts as i64, 0) {
         Some(dt) => dt.with_timezone(&chrono::Local).format("%m/%d/%Y").to_string(),
         None => "—".to_string(),
+    }
+}
+/// "Dec 12" — the date half of a Left/Right details cell, in the
+/// short form the mockup uses next to the size.
+fn fmt_stamp(seconds: u64) -> String {
+    match chrono::DateTime::from_timestamp(seconds as i64, 0) {
+        Some(dt) => dt.with_timezone(&chrono::Local).format("%b %d").to_string(),
+        None => "—".to_string(),
+    }
+}
+/// Thousands separator for the "N scanned" chip.
+fn fmt_count(value: usize) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Row height of the sync review table (sans spacing), shared by the
+/// header and every row so `show_rows` can scroll them.
+const SYNC_ROW_H: f32 = 26.0;
+
+/// Column widths of the sync review table. Measured inside the
+/// scroll area, so the header and the rows both see the width the
+/// scrollbar leaves them and stay lined up.
+#[derive(Clone, Copy)]
+struct SyncColumns {
+    check: f32,
+    photo: f32,
+    left: f32,
+    action: f32,
+    right: f32,
+    status: f32,
+    gap: f32,
+    row_h: f32,
+}
+
+fn sync_columns(ui: &egui::Ui) -> SyncColumns {
+    let table_w = ui.available_width();
+    let gap = 6.0;
+    let check = 26.0;
+    let left = 150.0;
+    let action = 122.0;
+    let right = 150.0;
+    let status = 108.0;
+    let photo = (table_w - check - left - action - right - status - gap * 5.0).max(140.0);
+    SyncColumns { check, photo, left, action, right, status, gap, row_h: SYNC_ROW_H }
+}
+
+/// One table cell: a fixed-width box whose content runs left to
+/// right and is centred vertically, so every row lines up.
+fn sync_cell<R>(ui: &mut egui::Ui, width: f32, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            add(ui)
+        },
+    ).inner
+}
+
+/// The small rounded count labels above the table.
+fn sync_chip(ui: &mut egui::Ui, text: &str, fill: Color32, ink: Color32) {
+    egui::Frame::none()
+        .fill(fill)
+        .rounding(3.0)
+        .inner_margin(egui::Margin::symmetric(7.0, 3.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(ink).size(12.0));
+        });
+}
+
+/// A string field of a duplicate table row.
+fn dup_str<'a>(row: &'a automation::Json, key: &str) -> &'a str {
+    row.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// A number field of a duplicate table row.
+fn dup_u64(row: &automation::Json, key: &str) -> u64 {
+    row.get(key).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64
+}
+
+/// Compare two duplicate rows by one sortable column.
+fn dup_compare(a: &automation::Json, b: &automation::Json, col: u8) -> std::cmp::Ordering {
+    match col {
+        0 => dup_str(a, "name").to_lowercase().cmp(&dup_str(b, "name").to_lowercase()),
+        1 => dup_str(a, "folder").to_lowercase().cmp(&dup_str(b, "folder").to_lowercase()),
+        2 => dup_u64(a, "created_secs").cmp(&dup_u64(b, "created_secs")),
+        3 => dup_u64(a, "modified_secs").cmp(&dup_u64(b, "modified_secs")),
+        4 => dup_u64(a, "taken_secs").cmp(&dup_u64(b, "taken_secs")),
+        5 => dup_str(a, "file_type").cmp(dup_str(b, "file_type")),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Date as "3/31/2025 7:29:43 PM" for the duplicate table.
+fn fmt_dup_date(secs: u64) -> String {
+    match chrono::DateTime::from_timestamp(secs as i64, 0) {
+        Some(dt) => dt.with_timezone(&chrono::Local).format("%-m/%-d/%Y %-I:%M:%S %p").to_string(),
+        None => "—".to_string(),
+    }
+}
+
+/// Add the table facts (name, folder, size, dates, type, size in
+/// pixels) to every member of every duplicate group. Runs on the
+/// scan worker, not on the UI thread.
+fn enrich_duplicate_result(mut value: automation::Json) -> automation::Json {
+    let groups = value.get("groups").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+    let mut rows = Vec::new();
+    for (group_index, group) in groups.iter().enumerate() {
+        let file_hash = group.get("file_hash").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let members = group.get("members").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+        for member in members {
+            let path_text = member.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if path_text.is_empty() { continue; }
+            let path = PathBuf::from(&path_text);
+            let md = fs::metadata(&path).ok();
+            let modified = md.as_ref().and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            let created = md.as_ref().and_then(|m| m.created().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(modified);
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+            let file_type = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let taken = read_exif_metadata(&path).taken.unwrap_or(modified);
+            rows.push(automation::jobj(vec![
+                ("group", automation::jnum((group_index + 1) as f64)),
+                ("file_hash", automation::jstr(file_hash.clone())),
+                ("path", automation::jstr(path_text)),
+                ("name", automation::jstr(name)),
+                ("folder", automation::jstr(folder)),
+                ("policy", automation::jstr(member.get("policy").and_then(|v| v.as_str()).unwrap_or("Eligible"))),
+                ("created_secs", automation::jnum(created as f64)),
+                ("created_text", automation::jstr(fmt_dup_date(created))),
+                ("modified_secs", automation::jnum(modified as f64)),
+                ("modified_text", automation::jstr(fmt_dup_date(modified))),
+                ("taken_secs", automation::jnum(taken as f64)),
+                ("taken_text", automation::jstr(fmt_dup_date(taken))),
+                ("file_type", automation::jstr(file_type)),
+            ]));
+        }
+    }
+    value.set("rows", automation::Json::Arr(rows));
+    value
+}
+
+/// Column widths of the duplicate results table, measured inside the
+/// scroll area so header and rows line up.
+#[derive(Clone, Copy)]
+struct DupColumns {
+    del: f32, keep: f32, name: f32, folder: f32, group: f32,
+    created: f32, modified: f32, taken: f32, kind: f32,
+    gap: f32, row_h: f32,
+}
+
+fn dup_columns(ui: &egui::Ui) -> DupColumns {
+    let table_w = ui.available_width();
+    let gap = 6.0;
+    let del = 28.0;
+    let keep = 44.0;
+    let group = 34.0;
+    let created = 112.0;
+    let modified = 112.0;
+    let taken = 112.0;
+    let kind = 40.0;
+    let rest = (table_w - del - keep - group - created - modified - taken - kind - gap * 8.0).max(180.0);
+    let name = (rest * 0.45).max(80.0);
+    let folder = (rest - name).max(80.0);
+    DupColumns { del, keep, name, folder, group, created, modified, taken, kind, gap, row_h: SYNC_ROW_H }
+}
+
+/// The status badge in the last column.
+fn sync_pill(ui: &mut egui::Ui, text: &str, ink: Color32) {
+    egui::Frame::none()
+        .fill(tint(ink, 0.32))
+        .rounding(8.0)
+        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(ink).size(11.5));
+        });
+}
+
+/// A darker version of a colour, for badge and chip backgrounds.
+fn tint(color: Color32, factor: f32) -> Color32 {
+    Color32::from_rgb(
+        ((color.r() as f32) * factor) as u8,
+        ((color.g() as f32) * factor) as u8,
+        ((color.b() as f32) * factor) as u8,
+    )
+}
+
+/// What a details header says while it is the sorted one.
+fn sync_sort_suffix(mode: u8) -> &'static str {
+    match mode {
+        1 => " · size ▾",
+        2 => " · size ▴",
+        3 => " · date ▾",
+        4 => " · date ▴",
+        _ => "",
+    }
+}
+
+/// The badge wording, spelled the way the mockup spells it.
+fn sync_status_text(status: &str) -> &str {
+    match status {
+        "OnlyInLeft" => "Left only",
+        "OnlyInRight" => "Right only",
+        "SidecarOnly" => "Sidecar only",
+        "Conflict" | "Different" => "Modified",
+        "Same" => "Same",
+        "Unavailable" => "Unavailable",
+        other => other,
+    }
+}
+
+fn sync_status_color(status: &str) -> Color32 {
+    match status {
+        "Same" => Color32::from_rgb(120, 190, 130),
+        "Different" | "Conflict" => ORANGE,
+        "OnlyInLeft" | "OnlyInRight" => Color32::from_rgb(120, 175, 225),
+        "SidecarOnly" => Color32::from_rgb(200, 185, 120),
+        _ => Color32::from_rgb(225, 130, 130),
+    }
+}
+
+/// The path shown in the Photo/folder column.
+fn sync_display_path(row: &automation::Json) -> &str {
+    row.get("display_path").and_then(|v| v.as_str())
+        .or_else(|| row.get("relative_path").and_then(|v| v.as_str()))
+        .unwrap_or("")
+}
+
+/// Size and modified time of one side, or None when that side has
+/// no file at all.
+fn sync_detail_key(row: &automation::Json, side: &str) -> Option<(u64, u64)> {
+    let item = row.get(side)?;
+    if item.is_null() { return None; }
+    let size = item.get("size").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+    let nanos = item.get("modified_nanos").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+    Some((size, nanos))
+}
+
+/// "4.2 MB · Dec 12", or "Missing" when that side has no file —
+/// both halves the mockup shows, so size and date can be chosen by.
+fn sync_detail_text(row: &automation::Json, side: &str) -> (String, bool) {
+    match sync_detail_key(row, side) {
+        Some((size, nanos)) => (format!("{} · {}", fmt_size(size), fmt_stamp(nanos / 1_000_000_000)), false),
+        None => ("Missing".to_string(), true),
     }
 }
 fn unique_dest(p: &Path) -> PathBuf {
@@ -17213,6 +18815,7 @@ struct DriveInfo {
     /// "CD Drive (H:) HP Launcher", "HP SimpleSave (L:)".
     label: String,
     cd: bool,
+    volume_identity: Option<String>,
 }
 
 #[cfg(target_os = "windows")]
@@ -17248,10 +18851,11 @@ fn scan_system_drives() -> Vec<DriveInfo> {
         // drives (4) are not listed, as in This PC.
         if matches!(drive_type, 2 | 3 | 5) {
             let mut vol = vec![0u16; 262];
+            let mut volume_serial = 0u32;
             let ok = unsafe {
                 GetVolumeInformationW(
                     root_w.as_ptr(), vol.as_mut_ptr(), vol.len() as u32,
-                    std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+                    &mut volume_serial, std::ptr::null_mut(), std::ptr::null_mut(),
                     std::ptr::null_mut(), 0,
                 )
             };
@@ -17267,7 +18871,17 @@ fn scan_system_drives() -> Vec<DriveInfo> {
             } else {
                 format!("{} ({})", vol_name, letter)
             };
-            out.push(DriveInfo { root: PathBuf::from(&root_s), label, cd: drive_type == 5 });
+            let volume_identity = if ok != 0 {
+                Some(format!("serial:{volume_serial:08X}"))
+            } else {
+                None
+            };
+            out.push(DriveInfo {
+                root: PathBuf::from(&root_s),
+                label,
+                cd: drive_type == 5,
+                volume_identity,
+            });
         }
         start = end + 1;
     }
@@ -17277,7 +18891,12 @@ fn scan_system_drives() -> Vec<DriveInfo> {
 
 #[cfg(not(target_os = "windows"))]
 fn scan_system_drives() -> Vec<DriveInfo> {
-    vec![DriveInfo { root: PathBuf::from("/"), label: "Local Disk (/)".to_string(), cd: false }]
+    vec![DriveInfo {
+        root: PathBuf::from("/"),
+        label: "Local Disk (/)".to_string(),
+        cd: false,
+        volume_identity: None,
+    }]
 }
 
 /// The real drives on this machine, listed once (volume names can be
@@ -17285,6 +18904,13 @@ fn scan_system_drives() -> Vec<DriveInfo> {
 fn system_drives() -> Vec<DriveInfo> {
     static CACHE: std::sync::OnceLock<Vec<DriveInfo>> = std::sync::OnceLock::new();
     CACHE.get_or_init(scan_system_drives).clone()
+}
+
+/// Re-enumerate drives for sync and duplicate setup. Unlike
+/// `system_drives`, this deliberately does not use the cached This-PC
+/// list, so a newly plugged-in backup volume is not stale.
+fn fresh_system_drives() -> Vec<DriveInfo> {
+    scan_system_drives()
 }
 
 /// The drive root of a path ("C:\\" for anything under C:), if it is on
@@ -17997,6 +19623,12 @@ fn main() -> Result<(), eframe::Error> {
     // saved settings file is not touched).
     let mut start_settings_demo = false;
     let mut start_nudges_off = false;
+    // --sync-demo opens Sync Photos with in-memory sample rows (this
+    // run only), so the screen can be photographed without scanning
+    // or touching any file. --sync-review-demo opens popup two, the
+    // review table, over the same rows.
+    let mut start_sync_demo = false;
+    let mut start_sync_review_demo = false;
     // --faces-demo stages a synthetic family album (no real
     // people's photos) in People mode with the two demo people
     // taught from their first photos, so matching, the review
@@ -18169,6 +19801,10 @@ fn main() -> Result<(), eframe::Error> {
             start_view_description_on = true;
         } else if args[i] == "--settings-demo" {
             start_settings_demo = true;
+        } else if args[i] == "--sync-demo" {
+            start_sync_demo = true;
+        } else if args[i] == "--sync-review-demo" {
+            start_sync_review_demo = true;
         } else if args[i] == "--faces-demo" {
             start_faces_demo = true;
             initial_mode = Some(Mode::People);
@@ -18255,8 +19891,17 @@ fn main() -> Result<(), eframe::Error> {
         .with_icon(app_icon());
     #[cfg(target_os = "windows")]
     if has_shot { viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom); }
-    let options = NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("ThunderCraft", options, Box::new(move |cc| {
+    let mut options = NativeOptions { viewport, ..Default::default() };
+    // Screenshot mode opens the window without stealing focus. On macOS
+    // the event loop must not activate the app while another app is.
+    #[cfg(target_os = "macos")]
+    if has_shot {
+        options.event_loop_builder = Some(Box::new(|builder: &mut eframe::EventLoopBuilder<eframe::UserEvent>| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_activate_ignoring_other_apps(false);
+        }));
+    }
+    let run_result = eframe::run_native("ThunderCraft", options, Box::new(move |cc| {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = PANEL_BG;
         visuals.window_fill = TOP_BG;
@@ -18441,6 +20086,51 @@ fn main() -> Result<(), eframe::Error> {
         }
         if start_settings_demo {
             app.show_settings = true;
+        }
+        if start_sync_demo || start_sync_review_demo {
+            // Screenshot staging only: in-memory sample rows modelled on
+            // the person's folder-sync picture; no scan runs and no file
+            // is read or written.
+            app.show_sync_photos = true;
+            app.sync_left = "D:\\Photos".to_string();
+            app.sync_right = "E:\\PhotoBackup".to_string();
+            app.sync_hide_unchanged = true;
+            app.sync_result.clear();
+            if start_sync_review_demo {
+                // Popup two, with the counts the mockup shows: 55,000
+                // scanned and six of the seven rows different.
+                app.sync_stage = 1;
+                app.sync_scanned = 55_000;
+            }
+            let mut rows: Vec<automation::Json> = Vec::new();
+            let mut add_row = |path: &str, status: &str, left: Option<u64>, right: Option<u64>| {
+                let mut row = automation::jobj(vec![
+                    ("relative_path", automation::jstr(path)),
+                    ("display_path", automation::jstr(path)),
+                    ("status", automation::jstr(status)),
+                ]);
+                for (key, bytes) in [("left_photo", left), ("right_photo", right)] {
+                    if let Some(size) = bytes {
+                        let root = if key == "left_photo" { "D:\\Photos" } else { "E:\\PhotoBackup" };
+                        let item = automation::jobj(vec![
+                            ("path", automation::jstr(format!("{root}\\{path}"))),
+                            ("size", automation::jnum(size as f64)),
+                            ("modified_nanos", automation::jnum(1_765_526_400_000_000_000.0)),
+                            ("hash", automation::jstr("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")),
+                        ]);
+                        row.set(key, item);
+                    }
+                }
+                rows.push(row);
+            };
+            add_row("2026\\Holiday\\IMG_1042.jpg", "OnlyInRight", None, Some(4_404_019));
+            add_row("2026\\Holiday\\IMG_1043.jpg", "OnlyInRight", None, Some(3_984_588));
+            add_row("2024\\Family\\IMG_0381.jpg", "OnlyInLeft", Some(3_250_586), None);
+            add_row("2023\\Beach\\IMG_2040.jpg", "Different", Some(5_033_165), Some(4_823_449));
+            add_row("2022\\Nature\\IMG_0920.jpg", "OnlyInRight", None, Some(5_347_738));
+            add_row("2025\\Garden\\IMG_0777.jpg", "OnlyInLeft", Some(2_936_013), None);
+            add_row("2026\\Holiday\\IMG_1045.jpg", "Same", Some(3_145_728), Some(3_145_728));
+            app.sync_rows = rows;
         }
         if start_nudges_off {
             // Screenshot staging only: in-memory, never saved.
@@ -18773,7 +20463,10 @@ fn main() -> Result<(), eframe::Error> {
             app.rn_case_force_open = true;
         }
         Box::new(app)
-    }))
+    }));
+    // The app is closing: remove the quarantine folders this run made.
+    crate::photo_safety::cleanup_recorded_quarantine();
+    run_result
 }
 
 #[cfg(test)]

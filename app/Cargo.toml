@@ -9,6 +9,7 @@ repository = "https://github.com/jkoornneef/ThunderCraft"
 [dependencies]
 eframe = { version = "0.27.2", features = ["glow"] }
 egui = "0.27.2"
+winit = "0.29"   # macOS: screenshot mode must not activate the app
 image = { version = "0.25", features = ["bmp", "gif", "jpeg", "png", "tga", "tiff", "webp"] }
 png = "0.18"   # only if you call it directly
 chrono = "0.4"

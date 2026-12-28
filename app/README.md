@@ -271,6 +271,40 @@ default (the angle gives the same output size as the big view),
 supports `--in-place`/`--dry-run`, and works in `run` chains and
 batch files (`{"cmd":"straighten","angle":-4}`).
 
+## Photo sync and exact duplicates
+
+**Tools -> Sync Photos...** compares two folders recursively and lists
+identical, differing, left-only and right-only photos. The default
+**Review** mode never changes files. **Mirror** mode prepares a preview
+of left-to-right copies and right-only quarantined removals so the right
+folder would match the left folder. It still requires explicit apply
+confirmation. Different and conflicting versions are never auto-selected.
+
+The reconciliation table hides unchanged paths by default. Select
+individual checkboxes, select all visible differences, or select a folder
+and its descendants. Use the left/right arrows to stage a direction for
+the selection; `=` means Keep different. Review planned operations to see
+the concrete copy, replace and delete paths before applying. Nothing is
+changed by selection, staging or preview.
+
+Missing files are ambiguous: Review mode does not delete anything.
+Mirror plans show copies and quarantined deletions separately, and
+no destructive action runs without explicit confirmation.
+
+**Tools -> Find Duplicates...** uses full-file SHA-256 hashes to find
+exact-byte duplicates. It does not infer backup copies or similarity
+from names, dimensions or dates. Backup relationships and protected
+folders must be configured explicitly. Results default to no selected
+removal and removed copies are quarantined for recovery.
+
+Headless commands:
+
+```text
+thundercraft --cli sync-photos --left J:\Photos --right F:\Photos --mode review --json
+thundercraft --cli find-duplicates --folder C:\Photos --recursive --json
+thundercraft --cli apply-photo-plan --plan-id sync-... --yes --json
+```
+
 ## The three switches at the top
 
 **Slideshow**, **Faces** and **Description** sit at the top-left

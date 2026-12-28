@@ -31,6 +31,15 @@ OpenStreetMap view, and a time-progression timeline.
 
 ## Features
 
+- **Safe photo sync** — Tools -> Sync Photos previews exact
+  relative-path differences, edits and missing photos. Review mode
+  never changes files; mirror mode requires explicit destructive
+  confirmation and quarantines removals.
+- **Exact duplicate discovery** — Tools -> Find Duplicates groups
+  full-file SHA-256 matches. It deliberately does not infer backup
+  intent from names or timestamps, and no removal is selected by
+  default.
+
 - **Face recognition (People tab)** — everything stays on your
   computer. Faces are fingerprinted once and stored in a local
   `faces.db`; teach people by naming face boxes, review suggestions
