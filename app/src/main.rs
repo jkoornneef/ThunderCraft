@@ -9,6 +9,7 @@ mod autodescribe;
 mod automation;
 mod cache_db;
 mod descriptions;
+mod photo_metadata;
 mod faces;
 mod photo_library;
 mod photo_duplicates;
@@ -3442,12 +3443,7 @@ impl Photo {
         let (description, blurry, subjectless) = match &sidecar {
             Some(s) => (s.text.clone(), s.blurry, s.subjectless),
             None => {
-                let embedded = ["iptc:description", "exif:image description", "exif:user comment"]
-                    .iter()
-                    .filter_map(|k| photo_meta.get(*k))
-                    .find(|v| !v.trim().is_empty())
-                    .cloned()
-                    .unwrap_or_default();
+                let embedded = descriptions::embedded_description_from_meta(&photo_meta);
                 let parsed = descriptions::parse_description(&embedded);
                 (embedded, parsed.blurry, parsed.subjectless)
             }
@@ -3590,12 +3586,7 @@ fn apply_sidecar_to_photo(photo: &mut Photo) {
             photo.subjectless = s.subjectless;
         }
         None => {
-            let embedded = ["iptc:description", "exif:image description", "exif:user comment"]
-                .iter()
-                .filter_map(|k| photo.meta.get(*k))
-                .find(|v| !v.trim().is_empty())
-                .cloned()
-                .unwrap_or_default();
+            let embedded = descriptions::embedded_description_from_meta(&photo.meta);
             let parsed = descriptions::parse_description(&embedded);
             photo.description = embedded;
             photo.blurry = parsed.blurry;
@@ -3895,13 +3886,7 @@ fn cached_entry_for_photo(photo: &Photo) -> cache_db::CachedPhoto {
                 let embedded = if !photo.description.is_empty() {
                     photo.description.clone()
                 } else {
-                    let d = meta_get("iptc:description");
-                    if !d.is_empty() {
-                        d
-                    } else {
-                        let d = meta_get("exif:image description");
-                        if !d.is_empty() { d } else { meta_get("exif:user comment") }
-                    }
+                    descriptions::embedded_description_from_meta(&photo.meta)
                 };
                 let parsed = descriptions::parse_description(&embedded);
                 (embedded, parsed.blurry.or(photo.blurry), parsed.subjectless.or(photo.subjectless), String::new(), 0, 0)
@@ -4360,8 +4345,19 @@ fn read_iptc_map(path: &Path) -> HashMap<String, String> {
             let xmp = String::from_utf8_lossy(&buf[i + 33..seg_end]);
             parse_xmp_places(&xmp, &mut xmp_places);
         }
-        if marker == 0xEE && i + 4 + 14 <= seg_end && &buf[i + 4..i + 18] == b"Photoshop\0\0" {
-            let data = &buf[i + 18..seg_end];
+        let payload = &buf[i + 4..seg_end];
+        let ps_data: Option<&[u8]> = if marker == 0xED || marker == 0xEE {
+            if payload.starts_with(b"Photoshop 3.0\0") {
+                Some(&payload[14..])
+            } else if payload.starts_with(b"Photoshop\0\0") {
+                Some(&payload[11..])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(data) = ps_data {
             let mut p = 0usize;
             while p + 4 + 2 + 4 <= data.len() {
                 if &data[p..p + 4] != b"8BIM" && &data[p..p + 4] != b"PHUT" { break; }
@@ -5402,6 +5398,14 @@ struct ImageApp {
     /// True when the Delete box was opened with Shift+Delete:
     /// delete permanently and skip the Recycle Bin.
     delete_permanent: bool,
+    // Edit Description popup: which photo, what source was shown
+    // (sidecar or embedded image), and the edited text.
+    show_edit_description: bool,
+    edit_desc_path: PathBuf,
+    edit_desc_text: String,
+    edit_desc_source: descriptions::DescriptionSource,
+    edit_desc_error: String,
+    edit_desc_focus: bool,
     show_zoom_to: bool,
     zoom_to_text: String,
     zoom_to_focus: bool,
@@ -6272,6 +6276,8 @@ impl ImageApp {
             tl_play: false, tl_index: 0, tl_last: Instant::now(),
             show_resize: false, show_convert: false, show_bulk_rename: false, show_rename: false,
             show_props: false, show_delete: false, delete_permanent: false,
+            show_edit_description: false, edit_desc_path: PathBuf::new(), edit_desc_text: String::new(),
+            edit_desc_source: descriptions::DescriptionSource::None, edit_desc_error: String::new(), edit_desc_focus: false,
             show_zoom_to: false, zoom_to_text: "100".to_string(), zoom_to_focus: false,
             rename_text: String::new(), rename_confirm_requested: false, rename_needs_focus: true,
             bulk_pattern: "Photo_{n:03}".to_string(),
@@ -8936,6 +8942,141 @@ impl ImageApp {
         self.delete_permanent = false;
         self.set_status("Delete cancelled".to_string());
     }
+
+    /// Open the Edit Description popup for one photo. The text and the
+    /// save target follow the description the app shows: a sidecar
+    /// when there is one, else the image's embedded description, else
+    /// a new sidecar.
+    fn open_edit_description(&mut self, path: PathBuf) {
+        let source = descriptions::description_source(&path);
+        let shown = match source {
+            descriptions::DescriptionSource::Sidecar => descriptions::read_sidecar(&path)
+                .map(|s| s.clean_text())
+                .unwrap_or_default(),
+            descriptions::DescriptionSource::Embedded => {
+                let embedded = photo_metadata::read_embedded_description(&path);
+                descriptions::parse_description(&embedded).body
+            }
+            descriptions::DescriptionSource::None => String::new(),
+        };
+        self.edit_desc_path = path;
+        self.edit_desc_text = shown;
+        self.edit_desc_source = source;
+        self.edit_desc_error.clear();
+        self.edit_desc_focus = true;
+        self.show_edit_description = true;
+    }
+
+    fn open_edit_description_for_current(&mut self) {
+        let path = self.selected_paths().into_iter().next().or_else(|| {
+            self.current_photo().and_then(|i| self.photos.get(i)).map(|p| p.path.clone())
+        });
+        match path {
+            Some(p) => self.open_edit_description(p),
+            None => self.set_status("Select a photo first".to_string()),
+        }
+    }
+
+    fn save_edit_description(&mut self) {
+        let path = self.edit_desc_path.clone();
+        let text = self.edit_desc_text.clone();
+        let source = self.edit_desc_source;
+        let res = match source {
+            descriptions::DescriptionSource::Embedded => descriptions::save_embedded_body(&path, &text),
+            _ => descriptions::save_sidecar_body(&path, &text),
+        };
+        match res {
+            Ok(()) => {
+                self.show_edit_description = false;
+                self.refresh_photo_after_description_change(&path);
+                let where_ = match source {
+                    descriptions::DescriptionSource::Embedded => "the image",
+                    descriptions::DescriptionSource::Sidecar => "the sidecar file",
+                    descriptions::DescriptionSource::None => "a new sidecar file",
+                };
+                self.set_status(format!("Description saved to {where_}"));
+            }
+            Err(e) => self.edit_desc_error = e,
+        }
+    }
+
+    /// Re-read one photo after its description was edited or moved,
+    /// and update its cache row. Other fields are refreshed too.
+    fn refresh_photo_after_description_change(&mut self, path: &Path) {
+        if let Some(fresh) = Photo::from_path(path.to_path_buf()) {
+            if let Some(slot) = self.photos.iter_mut().find(|p| p.path == path) {
+                *slot = fresh.clone();
+            }
+            cache_put_photo_to(&self.photo_cache, &fresh);
+        }
+    }
+
+    /// Photos that a description operation acts on. In a photo's
+    /// context menu the selection wins (multi-file), else the clicked
+    /// photo (single file); from the Tools menu the selection or the
+    /// usual image targets are used.
+    fn description_op_targets(&self, fallback: Option<&Path>) -> Vec<PathBuf> {
+        let selected = self.selected_paths();
+        if !selected.is_empty() { return selected; }
+        if let Some(p) = fallback { return vec![p.to_path_buf()]; }
+        self.image_target_paths()
+    }
+
+    fn extract_descriptions_to_sidecars(&mut self, targets: Vec<PathBuf>) {
+        let paths: Vec<PathBuf> = targets.into_iter().filter(|p| p.is_file()).collect();
+        if paths.is_empty() {
+            self.set_status("Select one or more photos first".to_string());
+            return;
+        }
+        let (mut done, mut skipped, mut errors) = (0usize, 0usize, 0usize);
+        let mut first_err = String::new();
+        for p in &paths {
+            match descriptions::extract_to_sidecar(p) {
+                Ok(true) => {
+                    done += 1;
+                    self.refresh_photo_after_description_change(p);
+                }
+                Ok(false) => skipped += 1,
+                Err(e) => {
+                    errors += 1;
+                    if first_err.is_empty() { first_err = e; }
+                }
+            }
+        }
+        let mut msg = format!(
+            "Extract description to sidecar: {done} written, {skipped} skipped (no embedded description, or a sidecar already exists)"
+        );
+        if errors > 0 { msg.push_str(&format!(", {errors} failed ({first_err})")); }
+        self.set_status(msg);
+    }
+
+    fn push_sidecars_to_images(&mut self, targets: Vec<PathBuf>) {
+        let paths: Vec<PathBuf> = targets.into_iter().filter(|p| p.is_file()).collect();
+        if paths.is_empty() {
+            self.set_status("Select one or more photos first".to_string());
+            return;
+        }
+        let (mut done, mut skipped, mut errors) = (0usize, 0usize, 0usize);
+        let mut first_err = String::new();
+        for p in &paths {
+            match descriptions::push_sidecar_to_image(p) {
+                Ok(true) => {
+                    done += 1;
+                    self.refresh_photo_after_description_change(p);
+                }
+                Ok(false) => skipped += 1,
+                Err(e) => {
+                    errors += 1;
+                    if first_err.is_empty() { first_err = e; }
+                }
+            }
+        }
+        let mut msg = format!(
+            "Push sidecar to image: {done} written, {skipped} skipped (no sidecar)"
+        );
+        if errors > 0 { msg.push_str(&format!(", {errors} failed ({first_err})")); }
+        self.set_status(msg);
+    }
     /// Start a copy/move of `targets` into `dest_folder`. The
     /// job starts copying/moving right away, file by file; when
     /// it reaches a file whose plain destination name is already
@@ -9709,6 +9850,23 @@ impl ImageApp {
                         }
                         ui.separator();
                         if ui.button("Describe Settings...").clicked() { self.show_settings = true; ui.close_menu(); }
+                    });
+                    ui.menu_button("Description", |ui| {
+                        if ui.button("Edit Description...").clicked() {
+                            self.open_edit_description_for_current();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Extract Description to Sidecar").clicked() {
+                            let t = self.description_op_targets(None);
+                            ui.close_menu();
+                            self.extract_descriptions_to_sidecars(t);
+                        }
+                        if ui.button("Push Sidecar Description into Image").clicked() {
+                            let t = self.description_op_targets(None);
+                            ui.close_menu();
+                            self.push_sidecars_to_images(t);
+                        }
                     });
                     ui.separator();
                     if ui.button("Cache Maintenance...").clicked() { self.show_cache_maintenance = true; self.cache_maint_msg.clear(); ui.close_menu(); }
@@ -11943,6 +12101,24 @@ impl ImageApp {
                 ui.close_menu();
                 if let Some(p) = p { self.start_auto_describe_photo(p); }
             }
+            ui.menu_button("Description", |ui| {
+                if ui.button("Edit Description...").clicked() {
+                    let p = self.photos.get(idx).map(|ph| ph.path.clone());
+                    ui.close_menu();
+                    if let Some(p) = p { self.open_edit_description(p); }
+                }
+                ui.separator();
+                if ui.button("Extract Description to Sidecar").clicked() {
+                    let t = self.photos.get(idx).map(|ph| self.description_op_targets(Some(ph.path.as_path()))).unwrap_or_default();
+                    ui.close_menu();
+                    self.extract_descriptions_to_sidecars(t);
+                }
+                if ui.button("Push Sidecar Description into Image").clicked() {
+                    let t = self.photos.get(idx).map(|ph| self.description_op_targets(Some(ph.path.as_path()))).unwrap_or_default();
+                    ui.close_menu();
+                    self.push_sidecars_to_images(t);
+                }
+            });
             ui.separator();
             if ui.button("Rotate Right").clicked() { self.rotate_selected(true); ui.close_menu(); }
             if ui.button("Rotate Left").clicked() { self.rotate_selected(false); ui.close_menu(); }
@@ -12117,6 +12293,26 @@ impl ImageApp {
         if ui.button("Add to Image Basket    Ctrl+B").clicked() { self.add_selected_to_basket(); ui.close_menu(); }
         if ui.button("Remove from Image Basket    Alt+X").clicked() { self.remove_selected_from_basket(); ui.close_menu(); }
         if ui.button("Auto Describe Photo...").clicked() { let p = photo.path.clone(); ui.close_menu(); self.start_auto_describe_photo(p); }
+        ui.menu_button("Description", |ui| {
+            if ui.button("Edit Description...").clicked() {
+                let p = photo.path.clone();
+                ui.close_menu();
+                self.open_edit_description(p);
+            }
+            ui.separator();
+            if ui.button("Extract Description to Sidecar").clicked() {
+                let fallback = photo.path.clone();
+                let t = self.description_op_targets(Some(fallback.as_path()));
+                ui.close_menu();
+                self.extract_descriptions_to_sidecars(t);
+            }
+            if ui.button("Push Sidecar Description into Image").clicked() {
+                let fallback = photo.path.clone();
+                let t = self.description_op_targets(Some(fallback.as_path()));
+                ui.close_menu();
+                self.push_sidecars_to_images(t);
+            }
+        });
         ui.separator();
         if ui.button("Rotate Right").clicked() { self.rotate_selected(true); ui.close_menu(); }
         if ui.button("Rotate Left").clicked() { self.rotate_selected(false); ui.close_menu(); }
@@ -17722,9 +17918,43 @@ impl ImageApp {
             if go { self.confirm_delete(); }
             if cancel { self.cancel_delete(); }
         }
+        if self.show_edit_description {
+            let mut save = false;
+            let mut cancel = false;
+            let file_name = self.edit_desc_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let source_note = match self.edit_desc_source {
+                descriptions::DescriptionSource::Sidecar => "Saves to the sidecar .txt file beside the photo.",
+                descriptions::DescriptionSource::Embedded => "Saves into the image file's own metadata (JPEG).",
+                descriptions::DescriptionSource::None => "No description yet: Save creates a sidecar .txt file beside the photo.",
+            };
+            egui::Window::new("Edit Description")
+                .collapsible(false).resizable(false)
+                .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(file_name).color(TXT).strong());
+                    ui.label(RichText::new(source_note).color(MUTED).size(11.5));
+                    let te = ui.add(
+                        egui::TextEdit::multiline(&mut self.edit_desc_text)
+                            .desired_width(520.0)
+                            .desired_rows(10)
+                            .hint_text("Write the description here"),
+                    );
+                    if self.edit_desc_focus { te.request_focus(); self.edit_desc_focus = false; }
+                    if !self.edit_desc_error.is_empty() {
+                        ui.label(RichText::new(&self.edit_desc_error).color(Color32::from_rgb(230, 120, 120)).size(11.5));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() { save = true; }
+                        if ui.button("Cancel  (Esc)").clicked() { cancel = true; }
+                    });
+                });
+            if save { self.save_edit_description(); }
+            else if cancel { self.show_edit_description = false; }
+        }
         if self.show_props {
             let folder_prop = self.selected_folders.first().cloned();
             let idx = self.current_photo();
+            let mut edit_desc: Option<PathBuf> = None;
             egui::Window::new("Properties")
                 .collapsible(false).resizable(false)
                 .pivot(egui::Align2::CENTER_CENTER).fixed_pos(modal_center(ctx)).constrain_to(ctx.screen_rect())
@@ -17840,10 +18070,16 @@ impl ImageApp {
                                 }
                             });
                         }
+                        ui.add_space(4.0);
+                        if ui.button("Edit Description...").clicked() { edit_desc = Some(p.path.clone()); }
                     }
                 } else { ui.label(RichText::new("No image selected").color(MUTED)); }
                 if ui.button("Close").clicked() { self.show_props = false; }
             });
+            if let Some(p) = edit_desc {
+                self.show_props = false;
+                self.open_edit_description(p);
+            }
         }
         if self.show_zoom_to {
             // Zoom To... (Z / Zoom menu): an explicit percentage.
@@ -18014,6 +18250,12 @@ impl ImageApp {
         if self.show_delete {
             if enter { self.confirm_delete(); }
             else if escape { self.cancel_delete(); }
+            return;
+        }
+        // Edit Description is modal too: Esc closes it; Enter belongs
+        // to the text box (a new line), so it does not save.
+        if self.show_edit_description {
+            if escape { self.show_edit_description = false; }
             return;
         }
         // The paste/copy/move name-clash question is modal too:

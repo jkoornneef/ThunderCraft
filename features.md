@@ -205,7 +205,24 @@ the changes in the working tree).
 - **AI service:** local Ollama (default, nothing leaves the PC) or
   any OpenAI-compatible endpoint (address, model, API key, or the
   `OPENAI_API_KEY` version variable). Timeout per photo is set.
-- **Write / edit descriptions by hand:** yes, edit the `.txt` file.
+- **Embedded descriptions:** yes. Read from the photo's IPTC
+  Description, else EXIF Image Description, else EXIF User Comment.
+  When both a sidecar and an embedded description exist, the sidecar
+  is the one shown.
+- **Edit Description popup:** yes. Right-click a photo (Description >
+  Edit Description...), Tools > Description, or Properties > Edit
+  Description. It edits the sidecar when the shown text comes from a
+  sidecar, edits the image file's metadata when it comes from the
+  image, and creates a sidecar when there is no description yet.
+  Leading quality tags stay as they are.
+- **Extract Description to Sidecar:** yes, for one or many selected
+  photos. Copies the embedded description into the photo's `.txt`
+  sidecar. Skips photos with no embedded description or with an
+  existing sidecar.
+- **Push Sidecar Description into Image:** yes, for one or many
+  selected photos. Writes the sidecar text into the image's embedded
+  metadata. JPEG only; the sidecar file stays. Skips photos with no
+  sidecar.
 - **`.xmp` description sidecars:** not read for descriptions. XMP is
   used only for face names (see Faces).
 

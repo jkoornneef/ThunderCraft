@@ -118,6 +118,112 @@ pub fn find_sidecar(image: &Path) -> Option<PathBuf> {
     existing_sidecars(image).into_iter().next()
 }
 
+/// Which place the description shown for a photo comes from: its
+/// sidecar (when one is readable), else the image's own embedded
+/// metadata, else nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DescriptionSource {
+    Sidecar,
+    Embedded,
+    None,
+}
+
+/// The embedded IPTC/EXIF description from a photo's metadata map —
+/// the same key order the listing and cache use (`iptc:description`,
+/// then EXIF Image Description, then EXIF User Comment).
+pub fn embedded_description_from_meta(meta: &std::collections::HashMap<String, String>) -> String {
+    ["iptc:description", "exif:image description", "exif:user comment"]
+        .iter()
+        .filter_map(|k| meta.get(*k))
+        .find(|v| !v.trim().is_empty())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Which source the shown description comes from. The sidecar wins
+/// when it has text (the same rule the listing uses); otherwise the
+/// embedded description is shown when it is not empty.
+pub fn description_source(image: &Path) -> DescriptionSource {
+    if read_sidecar(image).is_some() {
+        return DescriptionSource::Sidecar;
+    }
+    if !crate::photo_metadata::read_embedded_description(image).trim().is_empty() {
+        return DescriptionSource::Embedded;
+    }
+    DescriptionSource::None
+}
+
+/// Replace only the description body in `original`, keeping its
+/// leading quality-tag block (for example `**Blurry Photo**-9`)
+/// intact so the blurry/subjectless scores do not change on an edit.
+pub fn replace_description_body(original: &str, new_body: &str) -> String {
+    let text = original.trim_start_matches('\u{feff}');
+    let lines: Vec<&str> = text.lines().collect();
+    let mut body_start = lines.len();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t.is_empty() { continue; }
+        if scan_tag_line(t).is_none() {
+            body_start = i;
+            break;
+        }
+    }
+    let prefix = lines[..body_start].join("\n").trim().to_string();
+    let body = new_body.trim();
+    match (prefix.is_empty(), body.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => format!("{}\n", body),
+        (false, true) => format!("{}\n", prefix),
+        (false, false) => format!("{}\n\n{}\n", prefix, body),
+    }
+}
+
+/// Save an edited description body as the photo's `.txt` sidecar,
+/// keeping any leading quality tags already in that sidecar. An empty
+/// result removes the sidecar file; an empty body with no sidecar
+/// does nothing.
+pub fn save_sidecar_body(image: &Path, new_body: &str) -> Result<(), String> {
+    let target = find_sidecar(image).unwrap_or_else(|| sidecar_path_for(image, "txt"));
+    let original = fs::read_to_string(&target).unwrap_or_default();
+    let combined = replace_description_body(&original, new_body);
+    if combined.trim().is_empty() {
+        if target.exists() {
+            fs::remove_file(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+        }
+        return Ok(());
+    }
+    fs::write(&target, combined).map_err(|e| format!("{}: {e}", target.display()))
+}
+
+/// Save an edited description body into the image's own metadata,
+/// keeping any leading quality tags already in the embedded text.
+pub fn save_embedded_body(image: &Path, new_body: &str) -> Result<(), String> {
+    let original = crate::photo_metadata::read_embedded_description(image);
+    let combined = replace_description_body(&original, new_body);
+    crate::photo_metadata::write_embedded_description(image, combined.trim())
+}
+
+/// Copy a photo's embedded description into its `.txt` sidecar.
+/// Returns `Ok(false)` when the photo has no embedded description or
+/// already has a sidecar (existing sidecar text is never replaced).
+pub fn extract_to_sidecar(image: &Path) -> Result<bool, String> {
+    if find_sidecar(image).is_some() { return Ok(false); }
+    let embedded = crate::photo_metadata::read_embedded_description(image);
+    let text = embedded.trim();
+    if text.is_empty() { return Ok(false); }
+    let target = sidecar_path_for(image, "txt");
+    fs::write(&target, format!("{}\n", text)).map_err(|e| format!("{}: {e}", target.display()))?;
+    Ok(true)
+}
+
+/// Write a photo's sidecar description into the image's own metadata.
+/// Returns `Ok(false)` when the photo has no readable sidecar.
+pub fn push_sidecar_to_image(image: &Path) -> Result<bool, String> {
+    let Some(sidecar) = read_sidecar(image) else { return Ok(false); };
+    crate::photo_metadata::write_embedded_description(image, sidecar.text.trim())?;
+    Ok(true)
+}
+
 /// Read and parse the sidecar belonging to `image`, if any.
 pub fn read_sidecar(image: &Path) -> Option<SidecarInfo> {
     find_sidecar(image).and_then(|p| read_sidecar_at(&p))
@@ -751,6 +857,59 @@ mod tests {
         fs::write(&img2, b"photo").unwrap();
         fs::write(dir.join("A.txt"), JETS_NORMAL).unwrap();
         assert!(companion_pairs(&img2, &dir.join("A.png")).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_keeps_tags_and_extract_and_push_round_trip() {
+        let dir = temp_dir("edit");
+        let img = dir.join("photo.jpg");
+        image::RgbImage::from_pixel(16, 16, image::Rgb([90, 140, 190]))
+            .save(&img)
+            .expect("create test jpeg");
+
+        // Editing a sidecar keeps its quality tags and scores.
+        fs::write(
+            dir.join("photo.txt"),
+            "**Blurry Photo**-9\n\nOld body text.",
+        )
+        .unwrap();
+        assert_eq!(description_source(&img), DescriptionSource::Sidecar);
+        save_sidecar_body(&img, "New body text.").unwrap();
+        let info = read_sidecar(&img).expect("sidecar still there");
+        assert_eq!(info.blurry, Some(9), "tag kept");
+        assert_eq!(info.clean_text(), "New body text.");
+        assert!(info.text.contains("**Blurry Photo**-9"));
+
+        // Push the sidecar into the image, then extract back from an
+        // image with embedded text but no sidecar.
+        assert!(push_sidecar_to_image(&img).unwrap());
+        assert_eq!(
+            crate::photo_metadata::read_embedded_description(&img),
+            "**Blurry Photo**-9\n\nNew body text."
+        );
+        fs::remove_file(dir.join("photo.txt")).unwrap();
+        assert_eq!(description_source(&img), DescriptionSource::Embedded);
+        assert!(extract_to_sidecar(&img).unwrap(), "sidecar written");
+        assert_eq!(
+            read_sidecar(&img).expect("extracted sidecar").clean_text(),
+            "New body text."
+        );
+        assert!(!extract_to_sidecar(&img).unwrap(), "existing sidecar not replaced");
+
+        // Editing embedded text keeps its tags too; clearing an
+        // undescribed photo leaves no sidecar.
+        fs::remove_file(dir.join("photo.txt")).unwrap();
+        save_embedded_body(&img, "Edited in the image.").unwrap();
+        assert_eq!(
+            crate::photo_metadata::read_embedded_description(&img),
+            "**Blurry Photo**-9\n\nEdited in the image."
+        );
+        let empty = dir.join("empty.jpg");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([1, 1, 1])).save(&empty).unwrap();
+        assert_eq!(description_source(&empty), DescriptionSource::None);
+        save_sidecar_body(&empty, "   ").unwrap();
+        assert!(find_sidecar(&empty).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }
