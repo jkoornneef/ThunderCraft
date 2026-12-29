@@ -7,8 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
 ### Added
 
+- Pure-Rust PDF viewing with first-page thumbnails and previews,
+  background multipage rendering, Page Up/Page Down navigation,
+  on-screen page controls, zoom re-rendering, and password prompts.
+- Animated GIF, animated WebP, and 8-bit APNG playback in the big
+  View, while thumbnails and previews remain still.
+- Windows file drag-and-drop: drag photos to Explorer or another app,
+  drag into folders and the basket, and keep description sidecars
+  together with their photos.
+- Embedded image-description editing for JPEG, plus extracting an
+  embedded description to a sidecar and pushing a sidecar description
+  back into a JPEG.
+- Windows Recycle Bin support for normal deletes and Shift+Delete for
+  permanent deletion, in the window and automation workflows.
+- Persistent image-order, thumbnail, cache, pane, and viewer
+  association improvements.
 - Photo sync planning and exact duplicate discovery foundations:
   read-only review plans, explicit mirror planning, backup/protected
   folder classification, stale-hash revalidation, journaling and
@@ -28,6 +45,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   line with a mode. Both write new files by default and support
   `--in-place` and `--dry-run`.
 
+### Changed
+
+- Reworked People and face-recognition workflows, unknown-face
+  suggestion controls, and face-indexing performance.
+- Expanded CLI/MCP automation for folder listing, search, crop,
+  straighten, and photo-plan operations.
+- Fixed window-menu, click, mouse-wheel, timeline, cache-dialog, and
+  pane-resizing regressions.
+
 ### Documentation
 
 - README now opens with a note for release users: ThunderCraft is
@@ -35,6 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and Controlled Folder Access may need the app allowed through
   before it can save edits into protected personal folders
   (Documents, Pictures, Desktop, Downloads, …).
+- Added the complete feature matrix and main README coverage for
+  animation and PDF viewing.
 
 ## [0.2.0] - 2026-12-17
 

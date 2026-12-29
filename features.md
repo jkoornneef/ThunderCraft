@@ -1,6 +1,6 @@
 # ThunderCraft — Features
 
-A "can it do this?" list. Based on the current code (version 0.2.0, plus
+A "can it do this?" list. Based on the current code (version 0.3.0, plus
 the changes in the working tree).
 
 ## Viewing and browsing
