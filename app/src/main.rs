@@ -15,6 +15,7 @@ mod photo_library;
 mod photo_duplicates;
 mod photo_sync;
 mod photo_safety;
+mod pdf;
 mod search;
 mod thumbnails;
 
@@ -2121,6 +2122,7 @@ impl ResizeOptions {
 /// jpg/jpeg, "TIFF" for tif/tiff, …; "JPG" for anything unknown).
 fn format_code_for_ext(ext: &str) -> String {
     match ext.to_lowercase().as_str() {
+        "pdf" => "PDF".to_string(),
         "jpg" | "jpeg" => "JPG".to_string(),
         "png" => "PNG".to_string(),
         "bmp" => "BMP".to_string(),
@@ -3675,7 +3677,7 @@ fn run_folder_load(
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or_else(|_| path.is_dir());
             if is_dir {
                 folders.push(path);
-            } else if is_image(&path) {
+            } else if is_viewable(&path) {
                 let md = entry.metadata().ok();
                 let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
                 let modified = md
@@ -3740,7 +3742,7 @@ fn run_folder_load(
             if let Ok(sub) = fs::read_dir(folder_path) {
                 for e in sub.flatten() {
                     let p = e.path();
-                    if is_image(&p) && imgs.len() < 4 {
+                    if is_viewable(&p) && imgs.len() < 4 {
                         imgs.push(p);
                     }
                 }
@@ -5351,6 +5353,8 @@ struct ImageApp {
     slideshow_last: Instant,
     view_cache: HashMap<PathBuf, TextureHandle>,
     view_animation: Option<animation::View>,
+    view_pdf: Option<pdf::View>,
+    pdf_password: String,
     // Crop tool (single-image View): the active crop rectangle
     // for one photo (None = not cropping), the ratio last
     // applied with Accept (for the Last Applied ratio choice),
@@ -6267,7 +6271,7 @@ impl ImageApp {
             view_pan: Vec2::ZERO,
             view_scale_pct: 0, view_load_times: HashMap::new(),
             view_press_since: None, view_hold_saved: None, view_hold_pan: Vec2::ZERO,
-            slideshow: false, slideshow_last: Instant::now(), view_cache: HashMap::new(), view_animation: None,
+            slideshow: false, slideshow_last: Instant::now(), view_cache: HashMap::new(), view_animation: None, view_pdf: None, pdf_password: String::new(),
             crop: None, crop_last_ratio: None, crop_demo: false, crop_demo_helper: None, crop_demo_flip: None,
             straighten: None, straighten_demo: false, straighten_demo_mode: StraightenMode::Horizontal,
             map_tile_zoom: 15, map_center_ll: None, map_pan: Vec2::ZERO,
@@ -6433,6 +6437,7 @@ impl ImageApp {
         self.tree_children_cache.clear();
         self.view_cache.clear();
         self.view_animation = None;
+        self.view_pdf = None;
         self.visible_thumbnails.clear();
         self.visible_folder_thumbnails.clear();
         // A new folder gets a freshly fitted map centre/zoom next time
@@ -6844,7 +6849,7 @@ impl ImageApp {
             self.navigate_to(target);
             return;
         }
-        if target.is_file() && is_image(&target) {
+        if target.is_file() && is_viewable(&target) {
             let parent = target.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.folder.clone());
             let file = target.clone();
             self.navigate_to(parent);
@@ -7005,7 +7010,7 @@ impl ImageApp {
     }
     // Image-file targets only (for rotate/flip/resize/convert/basket).
     fn image_target_paths(&self) -> Vec<PathBuf> {
-        self.target_paths().into_iter().filter(|p| p.is_file()).collect()
+        self.target_paths().into_iter().filter(|p| p.is_file() && is_image(p)).collect()
     }
     /// The files Batch Rename acts on when opened from the gallery,
     /// the Batch menu, a photo/folder menu or the big View: the
@@ -8458,6 +8463,7 @@ impl ImageApp {
     /// with the Rule of Thirds helper — as in the person's
     /// pictured tool.
     fn start_crop(&mut self, path: PathBuf) {
+        if pdf::is_pdf(&path) { self.set_status("PDFs cannot be cropped".to_string()); return; }
         self.straighten = None;
         self.crop = Some(CropState {
             path,
@@ -8539,6 +8545,7 @@ impl ImageApp {
     /// right-click): a horizontal line across the lower photo,
     /// ready to drag onto the horizon, "Crop image" ticked.
     fn start_straighten(&mut self, path: PathBuf) {
+        if pdf::is_pdf(&path) { self.set_status("PDFs cannot be straightened".to_string()); return; }
         self.crop = None;
         let (p1, p2) = straighten_default_points(StraightenMode::Horizontal);
         self.straighten = Some(StraightenState {
@@ -8623,7 +8630,7 @@ impl ImageApp {
             // not simply the first photo in the folder.
             let fallback = self.status_photo_index().or_else(|| self.current_photo());
             if let Some(i) = fallback {
-                if let Some(p) = self.photos.get(i) { targets = vec![p.path.clone()]; }
+                if let Some(p) = self.photos.get(i).filter(|p| is_image(&p.path)) { targets = vec![p.path.clone()]; }
             }
         }
         // The first target's own shape links Width/Height while
@@ -8698,6 +8705,7 @@ impl ImageApp {
     /// `resize_target_size`. `force_overwrite` is set by the Ask
     /// confirmation (1 = replace them all, 2 = skip the existing).
     fn do_resize(&mut self, targets: Vec<PathBuf>, spec: ResizeSpec, force_overwrite: Option<u8>) {
+        let targets = targets.into_iter().filter(|p| is_image(p)).collect::<Vec<_>>();
         let targets: Vec<PathBuf> = targets.into_iter().filter(|p| p.is_file()).collect();
         if targets.is_empty() {
             self.resize_done_msg = "Select an image to resize first".to_string();
@@ -8795,7 +8803,7 @@ impl ImageApp {
     fn start_smart(&mut self, targets: Vec<PathBuf>) {
         let mut uniq: Vec<PathBuf> = Vec::new();
         for p in targets {
-            if p.is_file() && !uniq.contains(&p) { uniq.push(p); }
+            if p.is_file() && is_image(&p) && !uniq.contains(&p) { uniq.push(p); }
         }
         if uniq.is_empty() {
             self.smart_done_msg = "No photos to work on for this choice — select a photo or basket, open one in the big view, or pick This folder".to_string();
@@ -8839,7 +8847,7 @@ impl ImageApp {
         let mut targets: Vec<PathBuf> = Vec::new();
         let src = if from_basket { self.basket_target_paths() } else { self.image_target_paths() };
         for p in src {
-            if p.is_file() && !targets.contains(&p) { targets.push(p); }
+            if p.is_file() && is_image(&p) && !targets.contains(&p) { targets.push(p); }
         }
         self.convert_targets = targets;
         self.convert_done_msg.clear();
@@ -8859,7 +8867,7 @@ impl ImageApp {
     fn do_convert(&mut self, targets: Vec<PathBuf>, settings: ConvertSettings, force_overwrite: Option<u8>) {
         let mut uniq: Vec<PathBuf> = Vec::new();
         for p in targets {
-            if p.is_file() && !uniq.contains(&p) { uniq.push(p); }
+            if p.is_file() && is_image(&p) && !uniq.contains(&p) { uniq.push(p); }
         }
         let fmt = convert_format(settings.format_idx);
         if uniq.is_empty() {
@@ -9415,7 +9423,7 @@ impl ImageApp {
         if dropped.is_empty() { return; }
         let pos = pos.unwrap_or_else(|| ctx.screen_rect().center());
         if self.basket_drop_rect.map_or(false, |r| r.contains(pos)) {
-            let images: Vec<PathBuf> = dropped.into_iter().filter(|p| p.is_file() && is_image(p)).collect();
+            let images: Vec<PathBuf> = dropped.into_iter().filter(|p| p.is_file() && is_viewable(p)).collect();
             if images.is_empty() {
                 self.set_status("The basket holds images — drop image files on it".to_string());
             } else {
@@ -9574,6 +9582,7 @@ impl ImageApp {
 
     fn view_texture(&mut self, ctx: &Context, path: &Path) -> Option<TextureHandle> {
         if let Some(h) = self.view_cache.get(path) { return Some(h.clone()); }
+        if pdf::is_pdf(path) { return None; }
         let started = Instant::now();
         let img = thumbnails::open_image(path).ok()?;
         // Same upright orientation as the thumbnails, so View shows the
@@ -9604,6 +9613,61 @@ impl ImageApp {
         texture.or(still)
     }
 
+    fn pdf_view_texture(&mut self, ctx: &Context, path: &Path, viewport: Vec2, holding: bool) -> Option<TextureHandle> {
+        if !self.view_pdf.as_ref().is_some_and(|v| v.is_for(path)) {
+            self.view_pdf = Some(pdf::View::new(path, ctx));
+            self.pdf_password.clear();
+        }
+        let natural = self.view_pdf.as_ref().and_then(|v| v.natural()).unwrap_or(Vec2::new(816.0, 1056.0));
+        let zoom = if holding { 1.0 } else {
+            match self.view_zoom_mode {
+                ZoomMode::FitImage => fitted_zoom(viewport, natural),
+                ZoomMode::FullSize => 1.0,
+                ZoomMode::FitWidth => fit_width_zoom(viewport, natural),
+                ZoomMode::FitHeight => fit_height_zoom(viewport, natural),
+                ZoomMode::Custom => self.view_zoom.unwrap_or_else(|| fitted_zoom(viewport, natural)),
+            }
+        };
+        let texture = self.view_pdf.as_mut()?.poll(ctx, zoom, ctx.pixels_per_point());
+        texture.or_else(|| {
+            if self.view_pdf.as_ref().is_some_and(|v| v.page() == 0) { self.thumbnails.texture(path).cloned() } else { None }
+        })
+    }
+
+    fn pdf_page_step(&mut self, delta: isize) {
+        if let Some(view) = &mut self.view_pdf {
+            let page = (view.page() as isize + delta).max(0) as usize;
+            view.set_page(page);
+        }
+    }
+
+    fn pdf_controls(&mut self, ui: &mut egui::Ui, ctx: &Context, rect: egui::Rect) {
+        let Some(view) = &self.view_pdf else { return; };
+        let Some(pages) = view.pages() else { return; };
+        let page = view.page();
+        let mut change = None;
+        let mut rotate = 0i8;
+        egui::Area::new(egui::Id::new("pdf-page-controls")).fixed_pos(egui::pos2(rect.center().x - 148.0, rect.top() + 10.0)).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(page > 0, egui::Button::new("◀")).on_hover_text("Previous PDF page (Page Up)").clicked() { change = Some(page - 1); }
+                    ui.label(format!("Page {} / {}", page + 1, pages));
+                    if ui.add_enabled(page + 1 < pages, egui::Button::new("▶")).on_hover_text("Next PDF page (Page Down)").clicked() { change = Some(page + 1); }
+                    ui.separator();
+                    if ui.button("⟲").on_hover_text("Rotate this PDF left (stays for this viewing session)").clicked() { rotate = -1; }
+                    if ui.button("⟳").on_hover_text("Rotate this PDF right (stays for this viewing session)").clicked() { rotate = 1; }
+                });
+            });
+        });
+        if let Some(page) = change { self.view_pdf.as_mut().unwrap().set_page(page); ctx.request_repaint(); }
+        if rotate != 0 {
+            if let Some(view) = &mut self.view_pdf {
+                if rotate < 0 { view.rotate_left(); } else { view.rotate_right(); }
+            }
+            ctx.request_repaint();
+        }
+    }
+
     /// Apply the saved per-type file associations to Windows.
     fn apply_viewer_assoc_from_settings(&mut self) {
         #[cfg(target_os = "windows")]
@@ -9624,6 +9688,7 @@ impl ImageApp {
     /// so the grid scrolls it into view.
     fn note_mode_transition(&mut self) {
         if self.mode != Mode::View { self.view_animation = None; }
+        if self.mode != Mode::View { self.view_pdf = None; }
         if self.last_mode == Mode::View && self.mode == Mode::Manage {
             self.reveal_selected_in_manage = true;
         }
@@ -9774,7 +9839,7 @@ impl ImageApp {
                 ui.menu_button(RichText::new("File").color(TXT).size(12.5), |ui| {
                     if ui.button("Open Folder...    Ctrl+O").clicked() { if let Some(p) = rfd::FileDialog::new().pick_folder() { self.navigate_to(p); } ui.close_menu(); }
                     if ui.button("Open Image...").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["jpg", "jpeg", "png", "bmp", "gif", "webp"]).pick_file() {
+                        if let Some(p) = rfd::FileDialog::new().add_filter("Images and PDFs", &["jpg", "jpeg", "png", "bmp", "gif", "webp", "pdf"]).pick_file() {
                             if let Some(par) = p.parent().map(|x| x.to_path_buf()) {
                                 if par != self.folder { self.folder = par; self.load_folder(); }
                                 if let Some(i) = self.photos.iter().position(|x| x.path == p) { self.open_in_view(i); }
@@ -11174,7 +11239,7 @@ impl ImageApp {
             // or while open (see flatten_menu_buttons).
             let filter_resp = ui.menu_button(RichText::new(format!("Filter{}   ", if self.ext_filter.is_empty() { String::new() } else { format!(": {}", self.ext_filter.to_uppercase()) })).color(TXT), |ui| {
                 if ui.selectable_label(self.ext_filter.is_empty(), "All images").clicked() { self.ext_filter.clear(); ui.close_menu(); }
-                for e in ["jpg", "png", "bmp", "gif", "webp"] {
+                for e in ["jpg", "png", "bmp", "gif", "webp", "pdf"] {
                     if ui.selectable_label(self.ext_filter == e, e.to_uppercase()).clicked() { self.ext_filter = e.to_string(); ui.close_menu(); }
                 }
                 ui.separator();
@@ -12091,11 +12156,13 @@ impl ImageApp {
     fn photo_tile_context_menu(&mut self, ui: &mut egui::Ui, idx: usize) {
             if !self.selected.contains(&idx) { self.selected_folders.clear(); self.selected = vec![idx]; self.focused = Some(idx); }
             let name = self.photos.get(idx).map(|p| p.name.clone()).unwrap_or_default();
+            let is_pdf = self.photos.get(idx).is_some_and(photo_is_pdf);
             ui.label(RichText::new(name).strong().color(TXT));
-            if ui.button("View Image    Enter").clicked() { self.open_in_view(idx); ui.close_menu(); }
+            if ui.button(if is_pdf { "View PDF    Enter" } else { "View Image    Enter" }).clicked() { self.open_in_view(idx); ui.close_menu(); }
             ui.separator();
             if ui.button("Add to Image Basket    Ctrl+B").clicked() { self.add_selected_to_basket(); ui.close_menu(); }
             if ui.button("Remove from Image Basket    Alt+X").clicked() { self.remove_selected_from_basket(); ui.close_menu(); }
+            if !is_pdf {
             if ui.button("Auto Describe Photo...").clicked() {
                 let p = self.photos.get(idx).map(|ph| ph.path.clone());
                 ui.close_menu();
@@ -12135,6 +12202,7 @@ impl ImageApp {
                 if ui.button("Convert...    Ctrl+Alt+F").clicked() { self.open_convert(false); ui.close_menu(); }
                 if ui.button("Last Used Settings").clicked() { let t = self.image_target_paths(); let s = self.convert.clone(); self.do_convert(t, s, None); ui.close_menu(); }
             });
+            }
             ui.separator();
             if ui.button("Cut    Ctrl+X").clicked() { let t = self.target_paths(); self.set_file_clipboard(t, true); ui.close_menu(); }
             if ui.button("Copy    Ctrl+C").clicked() { let t = self.target_paths(); self.set_file_clipboard(t, false); ui.close_menu(); }
@@ -12280,7 +12348,9 @@ impl ImageApp {
         // `zoom`/`natural` are inside view_mode's texture block, so
         // the menu reads the last painted frame's values instead.
         let cur_zoom = self.view_effective_zoom;
-        let nat = Vec2::new(photo.width as f32, photo.height as f32);
+        let nat = if photo_is_pdf(photo) {
+            self.view_pdf.as_ref().and_then(|v| v.natural()).unwrap_or(Vec2::new(photo.width as f32, photo.height as f32))
+        } else { Vec2::new(photo.width as f32, photo.height as f32) };
         if ui.button("Full Screen    F").clicked() { self.fullscreen = !self.fullscreen; ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen)); ui.close_menu(); }
         // The Zoom submenu, exactly as pictured (picture-21): the
         // current sizing mode carries the tick.
@@ -12289,9 +12359,14 @@ impl ImageApp {
         ui.separator();
         if ui.button("Previous Image").clicked() { self.step_photo(-1); ui.close_menu(); }
         if ui.button("Next Image").clicked() { self.step_photo(1); ui.close_menu(); }
+        if photo_is_pdf(photo) {
+            if ui.button("Previous PDF Page    Page Up").clicked() { self.pdf_page_step(-1); ui.close_menu(); }
+            if ui.button("Next PDF Page    Page Down").clicked() { self.pdf_page_step(1); ui.close_menu(); }
+        }
         ui.separator();
         if ui.button("Add to Image Basket    Ctrl+B").clicked() { self.add_selected_to_basket(); ui.close_menu(); }
         if ui.button("Remove from Image Basket    Alt+X").clicked() { self.remove_selected_from_basket(); ui.close_menu(); }
+        if !photo_is_pdf(photo) {
         if ui.button("Auto Describe Photo...").clicked() { let p = photo.path.clone(); ui.close_menu(); self.start_auto_describe_photo(p); }
         ui.menu_button("Description", |ui| {
             if ui.button("Edit Description...").clicked() {
@@ -12326,6 +12401,7 @@ impl ImageApp {
             if ui.button("Convert...    Ctrl+Alt+F").clicked() { self.open_convert(false); ui.close_menu(); }
             if ui.button("Last Used Settings").clicked() { let t = self.image_target_paths(); let s = self.convert.clone(); self.do_convert(t, s, None); ui.close_menu(); }
         });
+        }
         ui.separator();
         if ui.button("Copy    Ctrl+C").clicked() { let t = self.target_paths(); self.set_file_clipboard(t, false); ui.close_menu(); }
         if ui.button("Paste    Ctrl+V").clicked() { self.paste_clipboard(); ui.close_menu(); }
@@ -12944,10 +13020,13 @@ impl ImageApp {
         let idx = match self.current_photo().and_then(|i| self.photos.get(i).map(|_| i))
             .or_else(|| if self.photos.is_empty() { None } else { Some(0) }) { Some(i) => i, None => {
             self.view_animation = None;
+            self.view_pdf = None;
             ui.centered_and_justified(|ui| ui.label(RichText::new("No image to show").color(MUTED).size(16.0)));
             return;
         }};
         let photo = self.photos[idx].clone();
+        let is_pdf = photo_is_pdf(&photo);
+        if !is_pdf { self.view_pdf = None; }
         // Screenshot staging (--crop-demo): start cropping the
         // photo being shown so the dimmed rectangle and its
         // floating toolbar can be photographed.
@@ -13015,8 +13094,17 @@ impl ImageApp {
         // wheel zoom, or fit-to-window (shrink only, never past 100%).
         let mut effective_zoom: Option<f32> = None;
         let mut face_img_rect: Option<egui::Rect> = None;
-        if let Some(h) = self.animated_view_texture(ctx, &photo.path, drawing_face) {
-            let natural = h.size_vec2();
+        let handle = if is_pdf {
+            self.pdf_view_texture(ctx, &photo.path, rect.size(), self.view_hold_saved.is_some())
+        } else {
+            self.animated_view_texture(ctx, &photo.path, drawing_face)
+        };
+        let natural = if is_pdf {
+            self.view_pdf.as_ref().and_then(|v| v.natural()).or_else(|| {
+                if photo.width > 0 && photo.height > 0 { Some(Vec2::new(photo.width as f32, photo.height as f32)) } else { None }
+            }).or_else(|| handle.as_ref().map(|h| h.size_vec2()))
+        } else { handle.as_ref().map(|h| h.size_vec2()) };
+        if let Some((h, natural)) = handle.as_ref().zip(natural) {
             let fit = fitted_zoom(rect.size(), natural);
             let holding = self.view_hold_saved.is_some();
             // Zoom modes (the person's Zoom menu): Fit Image shrinks to
@@ -13081,7 +13169,10 @@ impl ImageApp {
                     // Never even start the peek timer while drawing a
                     // face box: that drag is a hold too, and the peek
                     // jumping to 100% mid-draw was the reported bug.
-                    None => { if !drawing_face { self.view_press_since = Some(Instant::now()); } }
+                    // A drag is not a hold: never start the peek timer once
+                    // the pointer has moved, so zoomed panning works in any
+                    // mode (for photos and PDF pages alike).
+                    None => { if !drawing_face && !resp.dragged() { self.view_press_since = Some(Instant::now()); } }
                     Some(since) if hold_peek_due(drawing_face, Some(since.elapsed())) => {
                         if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
                             self.view_hold_saved = Some((self.view_zoom, self.view_pan, self.view_zoom_mode));
@@ -13100,10 +13191,33 @@ impl ImageApp {
                     self.view_zoom = saved_zoom; self.view_pan = saved_pan; self.view_zoom_mode = saved_mode;
                 }
             }
+        } else if is_pdf {
+            let error = self.view_pdf.as_ref().and_then(|v| v.error()).map(str::to_string);
+            if let Some(error) = error {
+                painter.text(rect.center(), Align2::CENTER_CENTER, &error, FontId::proportional(16.0), MUTED);
+                if error.contains("password") {
+                    let mut password = self.pdf_password.clone();
+                    let mut retry = false;
+                    egui::Area::new(egui::Id::new("pdf-password")).fixed_pos(rect.center() + Vec2::new(-120.0, 25.0)).show(ui.ctx(), |ui| {
+                        ui.horizontal(|ui| {
+                            let response = ui.add(egui::TextEdit::singleline(&mut password).password(true).hint_text("PDF password").desired_width(170.0));
+                            retry = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            retry |= ui.button("Open").clicked();
+                        });
+                    });
+                    self.pdf_password = password.clone();
+                    if retry { if let Some(view) = &mut self.view_pdf { view.retry(ctx, password); } }
+                }
+            } else {
+                let loading = self.view_pdf.as_ref().is_some_and(|v| v.is_loading());
+                painter.text(rect.center(), Align2::CENTER_CENTER, if loading { "Loading PDF..." } else { "Rendering PDF page..." }, FontId::proportional(16.0), MUTED);
+            }
+            self.view_scale_pct = 0;
         } else {
             painter.text(rect.center(), Align2::CENTER_CENTER, "Could not load this image", FontId::proportional(16.0), MUTED);
             self.view_scale_pct = 0;
         }
+        if is_pdf { self.pdf_controls(ui, ctx, rect); }
         // Description caption strip along the bottom of the big
         // view: the quality badges, then the photo's description
         // (Bulk-Photo-Descriptor sidecar when there is one) wrapped
@@ -13187,7 +13301,9 @@ impl ImageApp {
         // would drag the image along with the box being drawn).
         if resp.dragged() && !drawing_face {
             if self.view_hold_saved.is_some() { self.view_hold_pan += resp.drag_delta(); }
-            else if self.view_zoom.is_some() { self.view_pan += resp.drag_delta(); }
+            // Pan in every zoom mode (including Fit Width / Fit Height and
+            // PDF pages); clamp_pan keeps an image that still fits centred.
+            else { self.view_pan += resp.drag_delta(); }
         }
         if resp.double_clicked() && !drawing_face {
             self.view_press_since = None; self.view_hold_saved = None; self.view_hold_pan = Vec2::ZERO;
@@ -13244,12 +13360,12 @@ impl ImageApp {
         // and the right-click menu (no arrows painted over the
         // photo any more); Enter/Esc or double-click returns to
         // the folder view.
-        if let Some(ir) = face_img_rect {
+        if !is_pdf { if let Some(ir) = face_img_rect {
             // Face boxes over the photo (faces.rs, design 11.1):
             // confirmed / suggested / unknown styling, click a box
             // to name or confirm it in the strip below-left.
             self.face_overlay(ui, ctx, rect, ir, &photo);
-        }
+        } }
         // Never step to the next photo mid-draw either: the box being
         // dragged is measured against this photo's rect.
         if !drawing_face && self.slideshow && slideshow_due(self.slideshow_last.elapsed(), self.settings.slideshow_secs_per_slide) {
@@ -14337,7 +14453,7 @@ impl ImageApp {
             self.set_status("Please wait for the current operation to finish first".to_string());
             return;
         }
-        let paths: Vec<PathBuf> = self.photos.iter().map(|p| p.path.clone()).collect();
+        let paths: Vec<PathBuf> = self.photos.iter().map(|p| p.path.clone()).filter(|p| is_image(p)).collect();
         let todo = autodescribe::undescribed(&paths);
         if todo.is_empty() {
             if self.photos.is_empty() {
@@ -14354,6 +14470,7 @@ impl ImageApp {
     /// faces are read as already recognised; an existing
     /// description asks first (`describe_replace_for`).
     pub fn start_auto_describe_photo(&mut self, path: PathBuf) {
+        if pdf::is_pdf(&path) { self.set_status("Auto Describe is available for images, not PDFs".to_string()); return; }
         if self.describe_busy() {
             self.set_status("Please wait for the current operation to finish first".to_string());
             return;
@@ -14366,6 +14483,7 @@ impl ImageApp {
         self.spawn_auto_describe(vec![item], false, false);
     }
     fn start_auto_describe_photo_replace(&mut self, path: PathBuf) {
+        if pdf::is_pdf(&path) { return; }
         let item = self.describe_item_for(&path);
         self.spawn_auto_describe(vec![item], false, true);
     }
@@ -18367,6 +18485,11 @@ impl ImageApp {
         if ctrl_b { self.add_selected_to_basket(); }
         if alt_x { self.remove_selected_from_basket(); }
         if typing { return; }
+        if self.mode == Mode::View && self.view_pdf.is_some() {
+            let (up, down) = ctx.input(|i| (i.key_pressed(egui::Key::PageUp), i.key_pressed(egui::Key::PageDown)));
+            if up { self.pdf_page_step(-1); return; }
+            if down { self.pdf_page_step(1); return; }
+        }
         // Face shortcuts in the viewer (Tab cycles faces, Enter
         // confirms the selected suggestion, Ctrl+Z undoes the last
         // face change) — faces.rs design 11.1.
@@ -18670,11 +18793,19 @@ fn reveal_scroll_offset(target_row: usize, row_h: f32, view_h: f32) -> f32 {
     (target_row as f32 * row_h - (view_h - row_h).max(0.0) / 2.0).max(0.0)
 }
 fn is_image(path: &Path) -> bool {
+    photo_extension(path) && !pdf::is_pdf(path)
+}
+fn photo_extension(path: &Path) -> bool {
     // The Convert File Format list (picture-44) plus a few extra
     // picture files, so those files are shown in the folder
     // (PCX/WBMP via the small codecs in thumbnails.rs).
     matches!(path.extension().and_then(|s| s.to_str()).map(|s| s.to_lowercase()).as_deref(),
         Some("jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp" | "gif" | "webp" | "tga" | "tif" | "tiff" | "pcx" | "wbmp" | "jp2" | "psd"))
+}
+fn is_viewable(path: &Path) -> bool { photo_extension(path) || pdf::is_pdf(path) }
+fn photo_is_pdf(photo: &Photo) -> bool {
+    if photo.format_code == Some("PDF") || photo.ext.eq_ignore_ascii_case("pdf") { return true; }
+    photo.format_code.is_none() && pdf::is_pdf(&photo.path)
 }
 fn ext_of(name: &str) -> String { name.rsplit('.').next().unwrap_or("IMG").to_uppercase() }
 fn shorten(s: &str, max: usize) -> String {
@@ -18685,7 +18816,9 @@ fn shorten(s: &str, max: usize) -> String {
 /// file header at load (orientation-adjusted), never the size the
 /// picture happens to be drawn at on screen.
 fn photo_dims_label(p: &Photo) -> String {
-    if p.width > 0 && p.height > 0 { format!("{}x{}x24b", p.width, p.height) } else { "—".to_string() }
+    if p.width > 0 && p.height > 0 {
+        if photo_is_pdf(p) { format!("{}x{} px", p.width, p.height) } else { format!("{}x{}x24b", p.width, p.height) }
+    } else { "—".to_string() }
 }
 fn fmt_size(b: u64) -> String {
     if b >= 1024 * 1024 { format!("{:.1} MB", b as f64 / 1048576.0) }
@@ -21565,6 +21698,29 @@ mod folder_selection_tests {
 
     fn photo_by_name(app: &ImageApp, name: &str) -> Photo {
         app.photos.iter().find(|p| p.name == name).expect("photo listed").clone()
+    }
+
+    #[test]
+    fn pdf_is_listed_and_viewable_but_not_a_photo_edit_target() {
+        let root = temp_root("pdf_view");
+        let path = root.join("document.pdf");
+        fs::write(&path, pdf::fixture(&[("72 36", ""), ("36 72", "")])).unwrap();
+        let mut app = ImageApp::new(Some(root.clone()), Some(path.clone()), None, None);
+        assert_eq!(app.photos.len(), 1);
+        assert_eq!(app.photos[0].type_label(), "PDF");
+        assert_eq!(app.photos[0].width, 96);
+        assert_eq!(app.photos[0].height, 48);
+        assert!(is_viewable(&path));
+        assert!(!is_image(&path));
+        assert!(app.image_target_paths().is_empty());
+        app.start_crop(path.clone());
+        assert!(app.crop.is_none());
+        app.start_straighten(path.clone());
+        assert!(app.straighten.is_none());
+        let ctx = Context::default();
+        app.pdf_view_texture(&ctx, &path, Vec2::new(800.0, 600.0), false);
+        assert!(app.view_pdf.as_ref().unwrap().is_for(&path));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -27036,6 +27192,71 @@ mod folder_selection_tests {
         assert!(after <= 60_000, "written photo fits: {after}");
         assert!(app.smart_done_msg.contains("1 written"), "{}", app.smart_done_msg);
         assert!(app.smart_rows[0].candidate.is_none(), "encoded bytes are dropped once written");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pdf_zoom_pans_and_rerenders_like_photos() {
+        let root = temp_root("pdf_zoom");
+        let path = root.join("doc.pdf");
+        fs::write(&path, pdf::fixture(&[("612 792", "0 0 1 rg 0 0 612 792 re f")])).unwrap();
+        let mut app = ImageApp::new(Some(root.clone()), None, None, None);
+        poll_until_loaded(&mut app);
+        app.face_store = None;
+        let i = app.photos.iter().position(|p| p.name == "doc.pdf").expect("doc.pdf listed");
+        app.open_in_view(i);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let mut frame = |app: &mut ImageApp, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.events = events;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| app.view_mode(ui, ctx));
+            });
+        };
+        for _ in 0..200 {
+            frame(&mut app, vec![]);
+            if app.view_effective_zoom > 0.0 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let fit = app.view_effective_zoom;
+        assert!(fit > 0.0 && fit < 1.0);
+        // Num + zooms in and the page re-renders at the larger size.
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        input.events = vec![egui::Event::Key {
+            key: egui::Key::Plus, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }];
+        let _ = ctx.run(input, |ctx| app.handle_keys(ctx));
+        for _ in 0..100 {
+            frame(&mut app, vec![]);
+            if app.view_pdf.as_ref().and_then(|v| v.rendered_size()).is_some_and(|s| s.0 > 309) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.view_effective_zoom > fit, "Num + zooms the PDF: {fit} -> {}", app.view_effective_zoom);
+        assert_eq!(app.view_pdf.as_ref().and_then(|v| v.rendered_size()), Some((408, 528)));
+        // Dragging pans in Fit Width (PDF pages are often read this way).
+        let btn = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        app.view_zoom_mode = ZoomMode::FitWidth; app.view_zoom = None; app.view_pan = Vec2::ZERO;
+        frame(&mut app, vec![]);
+        let center = egui::pos2(250.0, 200.0);
+        frame(&mut app, vec![egui::Event::PointerMoved(center)]);
+        frame(&mut app, vec![btn(true, center)]);
+        frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(200.0, 160.0))]);
+        frame(&mut app, vec![]);
+        assert_eq!(app.view_pan, Vec2::new(0.0, -40.0), "drag pans a Fit Width PDF page vertically (width fills the window)");
+        // Click-and-hold still shows 100%.
+        app.view_zoom_mode = ZoomMode::Custom; app.view_zoom = Some(0.5); app.view_pan = Vec2::ZERO;
+        frame(&mut app, vec![egui::Event::PointerMoved(center)]);
+        frame(&mut app, vec![btn(true, center)]);
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        assert!(app.view_hold_saved.is_some());
+        assert_eq!(app.view_scale_pct, 100, "click-and-hold shows the PDF at 100%");
         let _ = fs::remove_dir_all(&root);
     }
 }

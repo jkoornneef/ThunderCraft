@@ -486,7 +486,7 @@ pub fn info_for(path: &Path) -> Json {
     let mut pairs = vec![
         ("path", jstr(path.display().to_string())),
         ("name", jstr(name)),
-        ("type", jstr(if is_dir { "folder" } else if crate::is_image(path) { "image" } else { "file" })),
+        ("type", jstr(if is_dir { "folder" } else if crate::pdf::is_pdf(path) { "pdf" } else if crate::is_image(path) { "image" } else { "file" })),
         ("extension", jstr(ext)),
         ("size_bytes", jnum(meta.as_ref().map(|m| m.len()).unwrap_or(0) as f64)),
         ("width", jnum(width as f64)),
@@ -507,18 +507,18 @@ pub fn info_for(path: &Path) -> Json {
             let paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
             let stems: std::collections::HashSet<String> = paths
                 .iter()
-                .filter(|p| crate::is_image(p))
+                .filter(|p| crate::is_viewable(p))
                 .map(|p| crate::descriptions::sidecar_stem_key(p))
                 .collect();
             for p in &paths {
                 if crate::descriptions::is_description_of(p, &stems) { continue; }
                 count += 1;
-                if crate::is_image(p) { images += 1; }
+                if crate::is_viewable(p) { images += 1; }
             }
         }
         pairs.push(("entries", jnum(count as f64)));
         pairs.push(("images", jnum(images as f64)));
-    } else if crate::is_image(path) {
+    } else if crate::is_viewable(path) {
         // Place names from the file's own EXIF/IPTC metadata only
         // (the cache's rule — never invented from GPS), plus the
         // camera basics search can filter on.
@@ -939,7 +939,7 @@ pub fn list_folder_filtered(folder: &Path, include_all: bool, filter: &crate::se
         // with include_all: it is part of its photo's info.
         let stems: std::collections::HashSet<String> = paths
             .iter()
-            .filter(|p| crate::is_image(p))
+            .filter(|p| crate::is_viewable(p))
             .map(|p| crate::descriptions::sidecar_stem_key(p))
             .collect();
         for p in paths {
@@ -947,7 +947,7 @@ pub fn list_folder_filtered(folder: &Path, include_all: bool, filter: &crate::se
                 if !images_only { entries.push(p.clone()); }
                 if filter.recursive { stack.push(p); }
             } else if !crate::descriptions::is_description_of(&p, &stems)
-                && (include_all || crate::is_image(&p))
+                && (include_all || crate::is_viewable(&p))
             {
                 entries.push(p);
             }

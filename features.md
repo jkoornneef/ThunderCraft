@@ -10,6 +10,13 @@ the changes in the working tree).
   on the left.
 - **Big single-photo View:** yes. Enter or double-click opens it.
   Enter / Esc goes back to the folder.
+- **PDF viewing:** yes. PDFs appear in folders; thumbnails and
+  previews show page 1. In the big View, Page Up / Page Down or the
+  page buttons navigate pages. Zoom works as for photos (Num + / Num -,
+  full size, fit width/height, Zoom To, click-and-hold, drag to pan) and
+  re-renders the page sharper.
+  PDFs are not photo-editing targets; PDF forms and links are not
+  interactive.
 - **Move between photos:** yes. Arrow keys or the mouse wheel (one
   wheel notch = one photo).
 - **Zoom:** yes. Num + / Num - step through set percentages
@@ -379,9 +386,7 @@ the changes in the working tree).
 - **Same search in window, CLI and MCP:** yes.
 
 ## Missing or limited (quick list)
-
-- No PDF viewing support.
- Sync and duplicate removals use quarantine.
+### These are not necessarily planned for support
 - No video or audio.
 - No RAW, HEIC/AVIF, or `.jp2`/`.psd` decoding.
 - No general Undo for file changes.

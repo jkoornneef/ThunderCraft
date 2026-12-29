@@ -39,6 +39,13 @@ OpenStreetMap view, and a time-progression timeline.
   full-file SHA-256 matches. It deliberately does not infer backup
   intent from names or timestamps, and no removal is selected by
   default.
+- **PDF viewing, built in** — PDFs appear in the folder grid with a
+  page-1 thumbnail and preview. The big View supports multipage
+  navigation with Page Up/Page Down or on-screen buttons, password
+  prompts, and zoom that re-renders pages for sharp text. Rendering
+  is handled entirely in Rust by Hayro, with no external PDF engine
+  or native DLL required. PDFs remain separate from photo edits;
+  forms and links are not interactive.
 
 - **Face recognition (People tab)** — everything stays on your
   computer. Faces are fingerprinted once and stored in a local

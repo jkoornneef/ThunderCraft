@@ -4064,7 +4064,7 @@ impl crate::ImageApp {
         self.face_ui.index_rx = Some(spawn_index(self.face_ui.db_path.clone(), reqs, force));
     }
     fn face_index_reqs(&self, paths: &[PathBuf]) -> Vec<IndexReq> {
-        paths.iter().map(|p| {
+        paths.iter().filter(|p| crate::is_image(p)).map(|p| {
             let (taken, modified) = self.photos.iter().find(|ph| &ph.path == p)
                 .map(|ph| (ph.taken, ph.modified)).unwrap_or((0, 0));
             IndexReq { path: p.clone(), capture_secs: if taken > 0 { Some(taken as i64) } else { None }, date_reliable: taken > 0 && taken != modified }

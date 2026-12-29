@@ -170,6 +170,7 @@ pub(crate) fn sniff_format_code(path: &Path) -> Option<&'static str> {
     let mut f = std::fs::File::open(path).ok()?;
     let n = f.read(&mut head).ok()?;
     let h = &head[..n];
+    if h.starts_with(b"%PDF-") { return Some("PDF"); }
     if h.len() >= 8 && &h[..8] == b"\x89PNG\r\n\x1a\n" { return Some("PNG"); }
     if h.len() >= 3 && h[0] == 0xFF && h[1] == 0xD8 && h[2] == 0xFF { return Some("JPG"); }
     if h.len() >= 6 && (&h[..6] == b"GIF87a" || &h[..6] == b"GIF89a") { return Some("GIF"); }
@@ -233,6 +234,7 @@ pub(crate) fn open_image(path: &Path) -> Result<image::DynamicImage, String> {
 /// still reports its size. Falls back to a full decode for formats
 /// whose header reader is missing (PCX/WBMP).
 pub(crate) fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    if crate::pdf::is_pdf(path) { return crate::pdf::dimensions(path); }
     if let Ok(r) = image::ImageReader::open(path) {
         if let Ok(r) = r.with_guessed_format() {
             if let Ok(d) = r.into_dimensions() {
@@ -575,6 +577,7 @@ fn render_thumbnail(
     } else { None };
     let opened = match embedded {
         Some(img) => Ok(img),
+        None if crate::pdf::is_pdf(path) => crate::pdf::thumbnail(path, box_w, box_h),
         None => open_image(path),
     };
     let image = opened?;
